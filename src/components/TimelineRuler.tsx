@@ -1,4 +1,6 @@
 import { useEffect, useRef } from 'react'
+import { useProjectStore } from '../state/projectStore'
+import { getAudioEngine } from '../audio/AudioEngine'
 
 interface Props {
   totalDuration: number
@@ -65,7 +67,21 @@ export function TimelineRuler({ totalDuration, pxPerSecond, width, scrollLeft }:
     }
   }, [totalDuration, pxPerSecond, width, scrollLeft])
 
-  return <canvas ref={ref} />
+  const handleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const canvas = ref.current
+    if (!canvas) return
+    const rect = canvas.getBoundingClientRect()
+    const xInCanvas = e.clientX - rect.left
+    const t = Math.max(0, xInCanvas / pxPerSecond)
+
+    const state = useProjectStore.getState()
+    state.setCurrentTime(t)
+    const tracks = state.project.tracks
+    const clips = state.project.clips
+    void getAudioEngine().seek(tracks, clips, t)
+  }
+
+  return <canvas ref={ref} onClick={handleClick} style={{ cursor: 'pointer' }} />
 }
 
 function formatTime(seconds: number): string {

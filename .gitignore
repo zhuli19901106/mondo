@@ -1,3 +1,5 @@
+tmp/**
+
 # Build output
 out/
 dist/

@@ -1,6 +1,14 @@
 # mondo
 
-AI 驱动的音乐工作站 (DAW)。当前迭代：**Level 1** —— Electron + React + Web Audio 的最小可演示骨架，聚焦「能加载 wav、能播放、能同步双视图」。
+AI 驱动的音乐工作站 (DAW)。当前迭代：**Level 8** —— 在前 7 个 level 之上加入「拍号 / 调号 / 节拍器」+「PianoRoll（MIDI 编辑器）」。L7 已经覆盖 arrangement、mixing、instrumentation、equalization。
+
+## 已完成的 Level 概览
+
+| Level | 主题 | 验收 |
+|-------|------|------|
+| L1-L6 | 基础 DAW（加载 wav、播放、剪辑、混音、自动化） | ✅ |
+| L7 | Arrangement + 混音 + 配器 + 均衡 | ✅ |
+| **L8** | **拍号 / 调号 / 节拍器 / PianoRoll** | **[docs/specs/260625-pianoroll-and-tempo/](./docs/specs/260625-pianoroll-and-tempo/)** |
 
 ## 目录结构
 
@@ -53,5 +61,20 @@ pnpm build       # 生产构建到 out/
 5. 在 Detail 视图点波形任意位置可跳转
 6. 能加载多个 wav 到不同轨道同时播放
 7. UI 整体暗色，参考 Cubase 风格
+
+## Level 8 验收（最新）
+
+详见 [docs/specs/260625-pianoroll-and-tempo/e2e-acceptance-checklist.md](./docs/specs/260625-pianoroll-and-tempo/e2e-acceptance-checklist.md) — 32 条端到端验收全绿。
+
+主要新增能力：
+- **节拍器**：M 键切换，按 tempo + 拍号自动出 1+重拍（4/4、3/4、6/8、7/8）
+- **拍号 + 调号**：菜单 Transport → Time Signature / Key 子菜单 + TransportBar 下拉
+- **PianoRoll**：双击 MIDI clip 进 DetailView，看到真正的钢琴卷帘编辑器
+- **三工具**：Select（拖动 / 框选 / Shift/Ctrl 加减选） / Draw（点击创建） / Erase（点击删除）
+- **多选 + 量化**：4 档（Bar / Beat / Half / Sixteenth），Q / Shift+Q 快捷键
+- **Scale Highlight**：调外音灰红显示
+- **力度调整**：选中后 status bar 出现 slider
+- **复制粘贴 note**：Cmd/Ctrl+C / Cmd/Ctrl+V（+1 beat 偏移）
+- **持久化 v7**：timeSignature / key / metronomeEnabled 全部保存，v6 自动迁移到 v7
 
 详细路线规划见 `.cursor/plans/`。
