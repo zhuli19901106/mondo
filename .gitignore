@@ -1,0 +1,36 @@
+tmp/**
+
+# Build output
+out/
+dist/
+*.tsbuildinfo
+
+# Dependencies
+node_modules/
+
+# Logs
+*.log
+logs/
+
+# IDE
+.idea/
+.vscode/
+.cursor/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Env
+.env
+.env.local
+.env.*.local
+
+# Cache
+.cache/
+.eslintcache
+
+# Python (legacy, kept until old env fully removed)
+.venv/
+__pycache__/
+*.py[cod]
