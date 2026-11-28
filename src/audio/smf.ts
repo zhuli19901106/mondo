@@ -225,42 +225,44 @@ export function dumpMidi(file: MidiFile): Uint8Array {
   // MTrk
   for (const tr of file.tracks) {
     const trackBody: number[] = []
+    const pushBody = (...bs: number[]) => trackBody.push(...bs)
+    const pushBodyBytes = (bs: Uint8Array) => trackBody.push(...bs)
     // 按 tick 排序
     const sortedEvents = [...tr.events].sort((a, b) => a.tick - b.tick)
     let lastTick = 0
     for (const ev of sortedEvents) {
       const delta = ev.tick - lastTick
       lastTick = ev.tick
-      pushBytes(writeVLQ(delta))
+      pushBodyBytes(writeVLQ(delta))
 
       if (ev.kind === 'noteOn' || ev.kind === 'noteOff') {
         const statusByte = ev.kind === 'noteOn' ? 0x90 : 0x80
-        push((statusByte | (ev.channel & 0x0f)) & 0xff)
-        push(ev.pitch & 0x7f)
-        push(ev.velocity & 0x7f)
+        pushBody((statusByte | (ev.channel & 0x0f)) & 0xff)
+        pushBody(ev.pitch & 0x7f)
+        pushBody(ev.velocity & 0x7f)
       } else if (ev.kind === 'tempo') {
-        push(0xff, 0x51, 0x03)
+        pushBody(0xff, 0x51, 0x03)
         const us = ev.microsecondsPerQuarter!
-        push((us >> 16) & 0xff, (us >> 8) & 0xff, us & 0xff)
+        pushBody((us >> 16) & 0xff, (us >> 8) & 0xff, us & 0xff)
       } else if (ev.kind === 'timeSignature') {
-        push(0xff, 0x58, 0x04)
-        push(ev.numerator! & 0xff)
+        pushBody(0xff, 0x58, 0x04)
+        pushBody(ev.numerator! & 0xff)
         const denomPow = Math.round(Math.log2(ev.denominator!))
-        push(denomPow & 0xff)
-        push(24, 8) // metronome / 32nd notes per quarter
+        pushBody(denomPow & 0xff)
+        pushBody(24, 8) // metronome / 32nd notes per quarter
       } else if (ev.kind === 'trackName') {
         const nameBytes = enc.encode(ev.name ?? tr.name ?? '')
-        push(0xff, 0x03)
-        pushBytes(writeVLQ(nameBytes.length))
-        pushBytes(nameBytes)
+        pushBody(0xff, 0x03)
+        pushBodyBytes(writeVLQ(nameBytes.length))
+        pushBodyBytes(nameBytes)
       } else if (ev.kind === 'endOfTrack') {
-        push(0xff, 0x2f, 0x00)
+        pushBody(0xff, 0x2f, 0x00)
       }
     }
     // 若没显式 endOfTrack，补一个
     if (!sortedEvents.some((e) => e.kind === 'endOfTrack')) {
-      pushBytes(writeVLQ(0))
-      push(0xff, 0x2f, 0x00)
+      pushBodyBytes(writeVLQ(0))
+      pushBody(0xff, 0x2f, 0x00)
     }
 
     // MTrk 头

@@ -405,18 +405,19 @@ export function PianoRoll({ clip, track }: Props) {
     )
   }
 
-  const rulerInfo = `${tempo} BPM · ${timeSig} · ${key.root} ${key.mode}`
+  const rulerInfo = `${tempo} BPM · ${timeSig} · ${key.root} ${key.mode === 'major' ? '大调' : '小调'}`
   const statusInfo = (() => {
     const total = clip.notes.length
     const sel = selection?.noteIds.length ?? 0
-    if (!mousePos) return `${total} notes · ${sel} selected · ${key.root} ${key.mode}`
+    const mode = key.mode === 'major' ? '大调' : '小调'
+    if (!mousePos) return `${total} 个音符 · 已选 ${sel} · ${key.root} ${mode}`
     const { time, pitch } = xyToTimePitch(mousePos.x, mousePos.y)
     const secPerBeat = 60 / tempo
     const beatsPerBar = parseInt(timeSig.split('/')[0] ?? '4', 10)
     const barSec = secPerBeat * beatsPerBar
     const bar = Math.floor(time / barSec) + 1
     const beat = ((time % barSec) / secPerBeat + 1).toFixed(2)
-    return `${total} notes · ${sel} selected · ${key.root} ${key.mode} · bar ${bar} beat ${beat} · pitch ${pitchToName(pitch)}`
+    return `${total} 个音符 · 已选 ${sel} · ${key.root} ${mode} · 小节 ${bar} 拍 ${beat} · 音高 ${pitchToName(pitch)}`
   })()
 
   return (
@@ -425,37 +426,37 @@ export function PianoRoll({ clip, track }: Props) {
         <button
           className={`piano-roll-tool-btn ${tool === 'select' ? 'active' : ''}`}
           onClick={() => useProjectStore.getState().setPianoRollTool('select')}
-          title="Select tool (V)"
+          title="选择工具（V）"
         >
-          Select
+          选择
         </button>
         <button
           className={`piano-roll-tool-btn ${tool === 'draw' ? 'active' : ''}`}
           onClick={() => useProjectStore.getState().setPianoRollTool('draw')}
-          title="Draw tool (D)"
+          title="绘制工具（D）"
         >
-          Draw
+          绘制
         </button>
         <button
           className={`piano-roll-tool-btn ${tool === 'erase' ? 'active' : ''}`}
           onClick={() => useProjectStore.getState().setPianoRollTool('erase')}
-          title="Erase tool (E)"
+          title="擦除工具（E）"
         >
-          Erase
+          擦除
         </button>
         <span className="toolbar-sep" />
         <button
           className={`piano-roll-tool-btn ${scaleHighlight ? 'active' : ''}`}
           onClick={() => useProjectStore.getState().toggleScaleHighlight()}
-          title="Scale Highlight (Shift+H)"
+          title="音阶高亮（Shift+H）"
         >
-          Scale HL
+          音阶高亮
         </button>
         <span className="toolbar-sep" />
         <span className="piano-roll-tool-info">
-          {tool === 'select' && '点击 note 选中 · 拖动移动 · 拖右边缘改时长'}
-          {tool === 'draw' && '点击空白创建 note'}
-          {tool === 'erase' && '点击 note 删除'}
+          {tool === 'select' && '点击音符选中 · 拖动移动 · 拖右边缘改时长'}
+          {tool === 'draw' && '点击空白创建音符'}
+          {tool === 'erase' && '点击音符删除'}
         </span>
       </div>
 
@@ -489,7 +490,7 @@ export function PianoRoll({ clip, track }: Props) {
           )
           return (
             <span className="velocity-control">
-              <span className="velocity-label">vel</span>
+              <span className="velocity-label">力度</span>
               <input
                 type="range"
                 min={1}

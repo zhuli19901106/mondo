@@ -1,10 +1,18 @@
 // 把工程（或一段区间）用 OfflineAudioContext 渲染成 AudioBuffer。
-// 然后调 encodeWavFromBuffer 得到 ArrayBuffer，可写盘 / 落 IPC。
+// M1：与实时播放共用 graph.ts 的构建逻辑，包含效果链 / send / SF2 / 淡入淡出 / master。
 
-import type { Project, AudioTrack, AnyClip } from './Clip'
-import { isAudioClip } from './Clip'
+import type { Project, AudioTrack, MidiClip, MidiNote } from './Clip'
+import { isAudioClip, isMidiClip } from './Clip'
 import { getAudioEngine } from './AudioEngine'
-import { getSynthEngine } from './SynthEngine'
+import { getSynthEngine, DEFAULT_SYNTH, type SynthParams } from './SynthEngine'
+import { SoundFontPlayer, resolveBuiltInSynthParams } from './SoundFontLoader'
+import { triggerSampleNote } from './Sampler'
+import {
+  applyClipFade,
+  buildMasterGraph,
+  buildReverbGraph,
+  buildTrackGraph,
+} from './graph'
 import { encodeWavFromBuffer } from './wavEncoder'
 
 export interface BounceOptions {
@@ -13,6 +21,8 @@ export interface BounceOptions {
   sampleRate?: number
   channels?: number
   includeMidi?: boolean
+  reverbEnabled?: boolean
+  reverbLevel?: number
 }
 
 export async function bounceProject(
@@ -28,83 +38,131 @@ export async function bounceProject(
     length: lengthSamples,
     sampleRate,
   })
-  const master = offline.createGain()
-  master.gain.value = 1
-  master.connect(offline.destination)
 
-  // 构造 per-track gain/panner（与 live engine 同构）
-  const trackNodes = new Map<string, { gain: GainNode; panner: StereoPannerNode }>()
+  const master = buildMasterGraph(offline, offline.destination, project.masterGain ?? 1)
+  const reverb = buildReverbGraph(
+    offline,
+    master.gain,
+    options.reverbLevel ?? 1,
+    options.reverbEnabled ?? true,
+  )
+
+  // 轨道图（与实时播放同构）
+  const trackGraphs = new Map<string, ReturnType<typeof buildTrackGraph>>()
   for (const track of project.tracks) {
-    const g = offline.createGain()
-    const p = offline.createStereoPanner()
-    g.gain.value = computeTrackGain(track, project.tracks)
-    p.pan.value = track.pan
-    g.connect(p)
-    p.connect(master)
-    trackNodes.set(track.id, { gain: g, panner: p })
+    const graph = buildTrackGraph(offline, track, project.tracks, master.gain)
+    trackGraphs.set(track.id, graph)
+    const send = track.sends?.reverb ?? 0
+    if (send > 0) {
+      const sendGain = offline.createGain()
+      sendGain.gain.value = send
+      graph.analyser.connect(sendGain)
+      sendGain.connect(reverb.input)
+    }
   }
 
-  // 调度 audio clip
-  const engine = getAudioEngine()
+  const from = options.startSec
+  const to = options.endSec
+
+  // 音频 clip
   for (const clip of project.clips) {
     if (!isAudioClip(clip)) continue
-    const tn = trackNodes.get(clip.trackId)
-    if (!tn) continue
-    const buf = clip.buffer ?? engine.getBuffer(clip.filePath)
+    const graph = trackGraphs.get(clip.trackId)
+    if (!graph) continue
+    const buf = clip.buffer ?? getAudioEngine().getBuffer(clip.filePath)
     if (!buf) continue
-    const clipStart = clip.startTime
-    const clipEnd = clipStart + clip.duration
-    if (clipEnd <= options.startSec || clipStart >= options.endSec) continue
+    const clipEnd = clip.startTime + clip.duration
+    if (clipEnd <= from || clip.startTime >= to) continue
+
+    const playStart = Math.max(clip.startTime, from)
+    const playEnd = Math.min(clipEnd, to)
+    const duration = playEnd - playStart
+    if (duration <= 0) continue
+    const offset = clip.offset + (playStart - clip.startTime)
+    if (offset >= buf.duration) continue
+    const playDuration = Math.min(duration, buf.duration - offset)
+    if (playDuration <= 0) continue
 
     const src = offline.createBufferSource()
     src.buffer = buf
-    const cg = offline.createGain()
-    cg.gain.value = clip.gain
-    src.connect(cg)
-    cg.connect(tn.gain)
-
-    let when = Math.max(0, clipStart - options.startSec)
-    let offsetInBuffer = clip.offset
-    let playDuration = clip.duration
-    if (options.startSec > clipStart) {
-      offsetInBuffer = clip.offset + (options.startSec - clipStart)
-      playDuration = clipEnd - options.startSec
-    }
-    if (options.endSec < clipEnd) {
-      playDuration -= clipEnd - options.endSec
-    }
-    src.start(when, offsetInBuffer, Math.max(0, playDuration))
+    const clipGain = offline.createGain()
+    applyClipFade(
+      clipGain.gain,
+      playStart - from,
+      playDuration,
+      clip.gain,
+      playStart - clip.startTime,
+      clip.duration,
+      clip.fadeIn ?? 0,
+      clip.fadeOut ?? 0,
+    )
+    src.connect(clipGain)
+    clipGain.connect(graph.input)
+    src.start(playStart - from, offset, playDuration)
   }
 
-  // 调度 midi clip（用 SynthEngine 的 triggerNote：注意它会创建 osc，
-  // 但 offline 模式 osc 也能用 Web Audio 正常调度）
+  // MIDI clip
   if (options.includeMidi !== false) {
-    const synth = getSynthEngine()
     for (const clip of project.clips) {
-      if (clip.kind !== 'midi') continue
-      const tn = trackNodes.get(clip.trackId)
-      if (!tn) continue
-      for (const note of clip.notes) {
-        const absoluteStart = clip.startTime + note.startSec
-        if (absoluteStart + note.durationSec <= options.startSec) continue
-        if (absoluteStart >= options.endSec) continue
-        const localStart = Math.max(0, absoluteStart - options.startSec)
-        // 缩短：如果超出 endSec，按比例裁
-        const endAbs = absoluteStart + note.durationSec
-        const effectiveDur = Math.max(0.01, endAbs - Math.max(absoluteStart, options.startSec))
-        const adjustedNote = { ...note, durationSec: effectiveDur }
-        synth.triggerNote(offline, tn.gain, adjustedNote, localStart)
-      }
+      if (!isMidiClip(clip)) continue
+      const track = project.tracks.find((t) => t.id === clip.trackId)
+      const graph = trackGraphs.get(clip.trackId)
+      if (!track || !graph) continue
+      scheduleMidiClipOffline(offline, clip, track, graph.input, from, to)
     }
   }
 
   return offline.startRendering()
 }
 
-function computeTrackGain(track: AudioTrack, all: AudioTrack[]): number {
-  const anySolo = all.some((t) => t.solo)
-  const effective = anySolo ? track.solo : !track.muted
-  return effective ? track.gain : 0
+function scheduleMidiClipOffline(
+  ctx: OfflineAudioContext,
+  clip: MidiClip,
+  track: AudioTrack,
+  dest: AudioNode,
+  from: number,
+  to: number,
+): void {
+  const synth = getSynthEngine()
+  let sfPlayer: SoundFontPlayer | null = null
+  let builtinParams: SynthParams = DEFAULT_SYNTH
+  const sampler = track.sampler
+  const sampleBuffer = sampler
+    ? getAudioEngine().getBuffer(sampler.sampleMediaId ?? sampler.sampleFile) ?? null
+    : null
+  if (track.instrument && !sampler) {
+    if (track.instrument.source.startsWith('built-in:')) {
+      const p = resolveBuiltInSynthParams(track.instrument.source)
+      if (p) builtinParams = p
+    } else {
+      const sf = getAudioEngine().getInstrument(track.instrument.source)
+      if (sf) sfPlayer = new SoundFontPlayer(sf)
+    }
+  }
+
+  for (const note of clip.notes) {
+    const absStart = clip.startTime + note.startSec
+    const absEnd = absStart + note.durationSec
+    const playStart = Math.max(absStart, from)
+    const playEnd = Math.min(absEnd, to)
+    if (playEnd <= playStart) continue
+    const adjusted: MidiNote = { ...note, durationSec: playEnd - playStart }
+    const when = playStart - from
+    if (sampler && sampleBuffer) {
+      triggerSampleNote(ctx, dest, sampleBuffer, sampler, {
+        pitch: note.pitch,
+        velocity: note.velocity,
+        when,
+        durationSec: playEnd - playStart,
+      })
+    } else if (sfPlayer) {
+      sfPlayer.triggerNote(ctx, dest, adjusted, when, {
+        program: track.instrument?.program ?? 0,
+      })
+    } else {
+      synth.triggerNote(ctx, dest, adjusted, when, builtinParams)
+    }
+  }
 }
 
 export async function bounceToWav(

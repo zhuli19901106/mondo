@@ -39,6 +39,164 @@ export interface OpenMidiResult {
   bytes: ArrayBuffer
 }
 
+export interface ProjectTreeEntry {
+  name: string
+  path: string
+  relativePath: string
+  kind: 'file' | 'directory'
+  size: number
+  mtimeMs: number
+  children?: ProjectTreeEntry[]
+}
+
+export interface ProjectEntryResult {
+  ok: boolean
+  path?: string
+  error?: string
+}
+
+/** ~/.mondo/state.json 中的最近工程条目。 */
+export interface RecentProjectEntry {
+  path: string
+  name: string
+  openedAt: number
+}
+
+export interface MondoWindowState {
+  x?: number
+  y?: number
+  width: number
+  height: number
+  maximized: boolean
+}
+
+export interface MondoSettings {
+  /** 启动时自动打开上次的工程 */
+  restoreLastProject: boolean
+}
+
+export interface MondoUserState {
+  version: number
+  recent: RecentProjectEntry[]
+  lastProjectPath: string | null
+  lastOpenedAt: number | null
+  window: MondoWindowState | null
+  settings: MondoSettings
+}
+
+// ===== 内置 AI 助手 =====
+export interface AiPublicConfig {
+  baseUrl: string
+  model: string
+  temperature: number
+  maxTokens: number
+  systemPrompt: string
+  hasApiKey: boolean
+  stream: boolean
+}
+
+export interface AiConfigPatch {
+  baseUrl?: string
+  model?: string
+  temperature?: number
+  maxTokens?: number
+  systemPrompt?: string
+  apiKey?: string
+  clearApiKey?: boolean
+  stream?: boolean
+}
+
+export interface AiModelEntry {
+  id: string
+  name?: string
+  contextWindow?: number
+}
+
+export interface AiModelListResult {
+  ok: boolean
+  models: AiModelEntry[]
+  message?: string
+}
+
+export interface SkillEntry {
+  id: string
+  name: string
+  description: string
+  summary?: string
+}
+
+export interface SkillContent extends SkillEntry {
+  content: string
+}
+
+export interface AiChatToolCall {
+  id: string
+  type: 'function'
+  function: { name: string; arguments: string }
+}
+
+export interface AiChatMessage {
+  role: 'system' | 'user' | 'assistant' | 'tool'
+  content: string
+  tool_calls?: AiChatToolCall[]
+  tool_call_id?: string
+  name?: string
+}
+
+export interface AiToolDefinition {
+  type: 'function'
+  function: {
+    name: string
+    description: string
+    parameters: Record<string, unknown>
+  }
+}
+
+export interface AiChatRequest {
+  requestId: string
+  messages: AiChatMessage[]
+  tools: AiToolDefinition[]
+}
+
+export type AiStreamEvent =
+  | { requestId: string; type: 'text'; text: string }
+  | {
+      requestId: string
+      type: 'done'
+      content: string
+      toolCalls: AiChatToolCall[]
+      finishReason: string
+      usage?: unknown
+      aborted?: boolean
+    }
+  | { requestId: string; type: 'error'; message: string }
+
+export interface AiStoredMessage {
+  id: string
+  role: 'user' | 'assistant' | 'tool'
+  content: string
+  toolCalls?: AiChatToolCall[]
+  toolCallId?: string
+  toolName?: string
+  toolArgs?: string
+  toolResult?: string
+  createdAt: number
+}
+
+export interface AiStoredSession {
+  id: string
+  title: string
+  createdAt: number
+  updatedAt: number
+  messages: AiStoredMessage[]
+}
+
+export interface AiSessionsPayload {
+  version: number
+  activeSessionId: string | null
+  sessions: AiStoredSession[]
+}
+
 export interface MondoApi {
   openWav: () => Promise<OpenFileResult | null>
   readFile: (filePath: string) => Promise<ArrayBuffer>
@@ -49,13 +207,24 @@ export interface MondoApi {
     mediaBuffers: MediaBufferPayload[],
   ) => Promise<{ ok: boolean; dirPath: string }>
   loadProject: (dirPath: string) => Promise<LoadResult>
+  setProjectDir: (dirPath: string | null) => Promise<boolean>
   listMedia: (dirPath: string) => Promise<MediaListEntry[]>
+  listProjectTree: () => Promise<ProjectTreeEntry[]>
+  renameProjectEntry: (entryPath: string, newName: string) => Promise<ProjectEntryResult>
+  deleteProjectEntry: (entryPath: string) => Promise<ProjectEntryResult>
+  copyProjectEntry: (entryPath: string) => Promise<ProjectEntryResult>
+  createProjectFolder: (name: string) => Promise<ProjectEntryResult>
+  revealProjectEntry: (entryPath: string) => Promise<boolean>
+  openProjectEntry: (entryPath: string) => Promise<boolean>
   setTitle: (title: string) => Promise<boolean>
   setDirty: (dirty: boolean) => Promise<boolean>
   onMenuAction: (cb: (action: string, payload?: unknown) => void) => () => void
 
   // ===== L5 =====
   saveWavDialog: (defaultName: string) => Promise<string | null>
+  saveMp3Dialog: (defaultName: string) => Promise<string | null>
+  encodeMp3: (wav: ArrayBuffer, bitrate?: number) => Promise<ArrayBuffer>
+  savePreviewMp3: (mp3: ArrayBuffer) => Promise<string>
   openMusicXmlDialog: () => Promise<OpenMusicXmlResult | null>
   saveMusicXmlDialog: (defaultName: string) => Promise<string | null>
   writeFile: (filePath: string, contents: string | ArrayBuffer) => Promise<boolean>
@@ -68,6 +237,29 @@ export interface MondoApi {
   // L6.5 Favorites / View 同步给主进程
   setMenuFavorites: (ids: string[]) => Promise<boolean>
   setMenuEnableSnapshot: (snapshot: string) => Promise<boolean>
+
+  // 用户级状态（~/.mondo/state.json）
+  getUserState: () => Promise<MondoUserState>
+  getRecentProjects: () => Promise<RecentProjectEntry[]>
+  addRecentProject: (path: string) => Promise<RecentProjectEntry[]>
+  clearRecentProjects: () => Promise<RecentProjectEntry[]>
+  setLastProject: (path: string | null) => Promise<boolean>
+  setUserSettings: (patch: Partial<MondoSettings>) => Promise<MondoUserState>
+  getMondoHome: () => Promise<string>
+  openMondoHome: () => Promise<boolean>
+
+  // 内置 AI 助手
+  aiGetConfig: () => Promise<AiPublicConfig>
+  aiSaveConfig: (patch: AiConfigPatch) => Promise<AiPublicConfig>
+  aiTestConnection: () => Promise<{ ok: boolean; message: string }>
+  aiListModels: () => Promise<AiModelListResult>
+  skillsList: () => Promise<SkillEntry[]>
+  skillsRead: (id: string) => Promise<SkillContent | null>
+  aiChat: (request: AiChatRequest) => Promise<boolean>
+  aiAbort: (requestId: string) => Promise<boolean>
+  onAiEvent: (cb: (event: AiStreamEvent) => void) => () => void
+  aiLoadSessions: () => Promise<AiSessionsPayload>
+  aiSaveSessions: (payload: AiSessionsPayload) => Promise<boolean>
 
   // L6.6 Window / Help
   newWindow: () => Promise<boolean>

@@ -5,12 +5,22 @@ import { commandBus } from './bus'
 import { CMD } from './ids'
 import { useProjectStore } from '../state/projectStore'
 import { getAudioEngine } from '../audio/AudioEngine'
+import { detailClipContext, playDetailClip, seekDetailClip } from '../audio/detailTransport'
 import { encodeWavFromBuffer } from '../audio/wavEncoder'
 import { sliceAudioBuffer } from '../audio/bufferOps'
 import { parseMidi, toMidiNotes, dumpMidi, fromMidiNotes } from '../audio/smf'
 import { parseMusicXml, buildMusicXml } from '../audio/musicXml'
 import type { MidiNote } from '../audio/Clip'
 import { createTrack } from '../audio/Clip'
+import { METRONOME_SOUNDS } from '../audio/Metronome'
+import { useAssistantStore } from '../state/assistantStore'
+
+function parentDir(projectPath: string): string {
+  const sep = projectPath.includes('\\') ? '\\' : '/'
+  const parts = projectPath.split(/[\\/]/).filter(Boolean)
+  parts.pop()
+  return parts.join(sep) || projectPath
+}
 
 // ---------- File ----------
 
@@ -48,9 +58,9 @@ export function registerFileCommands(): void {
       if (recents.length === 0) {
         return [{ id: '__empty__', label: '（无最近工程）', enabled: false }]
       }
-      const items = recents.map((p) => ({
-        id: `file:openPath|${p}`,
-        label: p.split(/[\\/]/).pop() ?? p,
+      const items = recents.map((project) => ({
+        id: `file:openPath|${project.path}`,
+        label: `${project.name}  —  ${parentDir(project.path)}`,
         enabled: true,
       }))
       items.push({ id: '__sep__', label: '---', enabled: false })
@@ -75,8 +85,8 @@ export function registerFileCommands(): void {
   commandBus.register({
     id: CMD.FILE_CLEAR_RECENT,
     label: '清空最近',
-    run: () => {
-      useProjectStore.setState({ recentProjects: [] })
+    run: async () => {
+      await useProjectStore.getState().clearRecentProjects()
       try {
         localStorage.removeItem('mondo.recentProjects')
       } catch {
@@ -112,7 +122,9 @@ export function registerFileCommands(): void {
     label: 'Save As...',
     shortcut: 'Ctrl+Shift+S',
     run: async () => {
-      await useProjectStore.getState().saveProject(undefined)
+      const dir = await window.mondo.pickProjectDirectory('save')
+      if (!dir) return
+      await useProjectStore.getState().saveProject(dir)
     },
   })
 
@@ -166,11 +178,12 @@ export function registerFileCommands(): void {
       const meta = await window.mondo.openMusicXmlDialog()
       if (!meta) return
       const score = parseMusicXml(meta.content)
-      const part = score.parts[0]
-      if (!part) return
-      const notes = part.notes
-      const duration = computeDuration(notes)
-      ensureMidiTrackAndImport(meta.fileName, notes, duration)
+      if (score.parts.length === 0) return
+      for (const part of score.parts) {
+        if (part.notes.length === 0) continue
+        const duration = computeDuration(part.notes)
+        ensureMidiTrackAndImport(meta.fileName, part.notes, duration, part.name)
+      }
     },
   })
 
@@ -212,13 +225,50 @@ export function registerFileCommands(): void {
         window.alert('当前工程为空，无可导出的音频')
         return
       }
-      const target = await window.mondo.saveWavDialog(s.project.name || 'bounce')
+      const target = await window.mondo.saveWavDialog(s.project.name || '未命名')
       if (!target) return
       try {
-        const wav = await s.bounceProjectToWav({ startSec: 0, endSec: end, sampleRate: 48000, channels: 2 })
+        const wav = await s.bounceProjectToWav({
+          startSec: 0,
+          endSec: end + 2,
+          sampleRate: 48000,
+          channels: 2,
+        })
         await window.mondo.writeFile(target, wav)
       } catch (e) {
-        window.alert('Bounce 失败：' + (e instanceof Error ? e.message : String(e)))
+        window.alert('导出失败：' + (e instanceof Error ? e.message : String(e)))
+      }
+    },
+  })
+
+  commandBus.register({
+    id: CMD.FILE_BOUNCE_MP3,
+    label: 'Bounce to MP3...',
+    enabled: () => !useProjectStore.getState().isBouncing,
+    run: async () => {
+      const s = useProjectStore.getState()
+      let end = 0
+      for (const c of s.project.clips) {
+        const v = c.startTime + c.duration
+        if (v > end) end = v
+      }
+      if (end === 0) {
+        window.alert('当前工程为空，无可导出的音频')
+        return
+      }
+      const target = await window.mondo.saveMp3Dialog(s.project.name || '未命名')
+      if (!target) return
+      try {
+        const mp3 = await s.bounceProjectToMp3({
+          startSec: 0,
+          endSec: end + 2,
+          sampleRate: 48000,
+          channels: 2,
+          bitrate: 192,
+        })
+        await window.mondo.writeFile(target, mp3)
+      } catch (e) {
+        window.alert('导出失败：' + (e instanceof Error ? e.message : String(e)))
       }
     },
   })
@@ -291,7 +341,8 @@ export function registerEditCommands(): void {
   commandBus.register({
     id: CMD.EDIT_REDO,
     label: 'Redo',
-    shortcut: 'Ctrl+Shift+Z',
+    shortcut: 'Ctrl+Y',
+    shortcutAlt: 'Ctrl+Shift+Z',
     enabled: () => useProjectStore.getState().canRedo(),
     run: () => {
       useProjectStore.getState().redo()
@@ -302,11 +353,16 @@ export function registerEditCommands(): void {
     id: CMD.EDIT_CUT,
     label: 'Cut',
     shortcut: 'Ctrl+X',
-    enabled: () => hasEditableSelection(),
+    enabled: () => hasSelectedClips() || hasEditableSelection(),
     run: () => {
       const s = useProjectStore.getState()
-      s.copySelection()
-      s.deleteSelection()
+      if (hasSelectedClips()) {
+        s.copySelectedClips()
+        s.deleteSelectedClips()
+      } else {
+        s.copySelection()
+        s.deleteSelection()
+      }
     },
   })
 
@@ -314,9 +370,11 @@ export function registerEditCommands(): void {
     id: CMD.EDIT_COPY,
     label: 'Copy',
     shortcut: 'Ctrl+C',
-    enabled: () => hasEditableSelection(),
+    enabled: () => hasSelectedClips() || hasEditableSelection(),
     run: () => {
-      useProjectStore.getState().copySelection()
+      const s = useProjectStore.getState()
+      if (hasSelectedClips()) s.copySelectedClips()
+      else s.copySelection()
     },
   })
 
@@ -324,9 +382,14 @@ export function registerEditCommands(): void {
     id: CMD.EDIT_PASTE,
     label: 'Paste',
     shortcut: 'Ctrl+V',
-    enabled: () => useProjectStore.getState().clipboard !== null,
+    enabled: () =>
+      useProjectStore.getState().clipClipboard !== null ||
+      useProjectStore.getState().clipboard !== null,
     run: () => {
-      useProjectStore.getState().pasteAtPlayhead()
+      const s = useProjectStore.getState()
+      if (s.ui.view === 'detail' && s.clipboard) s.pasteAtPlayhead()
+      else if (s.clipClipboard) s.pasteClipsAtPlayhead()
+      else s.pasteAtPlayhead()
     },
   })
 
@@ -334,9 +397,11 @@ export function registerEditCommands(): void {
     id: CMD.EDIT_DELETE,
     label: 'Delete',
     shortcut: 'Delete',
-    enabled: () => hasEditableSelection(),
+    enabled: () => hasSelectedClips() || hasEditableSelection(),
     run: () => {
-      useProjectStore.getState().deleteSelection()
+      const s = useProjectStore.getState()
+      if (hasSelectedClips()) s.deleteSelectedClips()
+      else s.deleteSelection()
     },
   })
 
@@ -357,8 +422,8 @@ export function registerEditCommands(): void {
     enabled: () => useProjectStore.getState().project.clips.length > 0,
     run: () => {
       const s = useProjectStore.getState()
-      const first = s.project.clips[0]
-      if (first) s.selectClip(first.id)
+      const ids = s.project.clips.map((c) => c.id)
+      s.selectClips(ids, 'replace')
     },
   })
 
@@ -392,6 +457,12 @@ function hasEditableSelection(): boolean {
   return !!clip && clip.kind === 'audio' && !!clip.buffer
 }
 
+function hasSelectedClips(): boolean {
+  const s = useProjectStore.getState()
+  if (s.ui.view === 'detail' && hasEditableSelection()) return false
+  return s.selectedClipIds.length > 0 || !!s.currentClipId
+}
+
 // ---------- Multitrack (阶段 2) ----------
 
 export function registerMultitrackCommands(): void {
@@ -401,7 +472,7 @@ export function registerMultitrackCommands(): void {
     run: () => {
       const state = useProjectStore.getState()
       const idx = state.project.tracks.length
-      const track = createTrack(idx, 'audio', `Audio ${idx + 1}`)
+      const track = createTrack(idx, 'audio', `音频 ${idx + 1}`)
       useProjectStore.setState((s) => ({
         project: { ...s.project, tracks: [...s.project.tracks, track] },
       }))
@@ -495,13 +566,62 @@ export function registerMultitrackCommands(): void {
   })
 
   commandBus.register({
-    id: CMD.MULTITRACK_MIXER,
-    label: 'Track Mixer...',
-    enabled: () => false, // 占位
+    id: CMD.MULTITRACK_METRONOME,
+    label: '节拍器',
+    submenu: () => {
+      const project = useProjectStore.getState().project
+      return [
+        {
+          id: CMD.TRANSPORT_TOGGLE_METRONOME,
+          label: '启用节拍器',
+          shortcut: 'Shift+M',
+          checked: project.metronomeEnabled === true,
+        },
+        {
+          id: CMD.TRANSPORT_TOGGLE_METRONOME_MUTE,
+          label: '静音节拍器',
+          shortcut: 'M',
+          checked: project.metronomeMuted === true,
+          enabled: project.metronomeEnabled === true,
+        },
+        {
+          id: CMD.METRONOME_EDIT_PATTERN,
+          label: '编辑模式…',
+        },
+        {
+          id: 'metronome:changeSound',
+          label: '更改声音类型',
+          submenu: METRONOME_SOUNDS.map((sound) => ({
+            id: `${CMD.METRONOME_SOUND_PREFIX}${sound.id}`,
+            label: sound.label,
+            checked: project.metronomeSound === sound.id,
+          })),
+        },
+      ]
+    },
     run: () => {
-      window.dispatchEvent(new CustomEvent('mondo:openTrackMixer'))
+      // 子菜单容器，自身不执行
     },
   })
+
+  commandBus.register({
+    id: CMD.METRONOME_EDIT_PATTERN,
+    label: '编辑节拍器模式…',
+    run: () => {
+      window.dispatchEvent(new CustomEvent('mondo:openMetronomePattern'))
+    },
+  })
+
+  for (const sound of METRONOME_SOUNDS) {
+    commandBus.register({
+      id: `${CMD.METRONOME_SOUND_PREFIX}${sound.id}`,
+      label: sound.label,
+      checked: () => useProjectStore.getState().project.metronomeSound === sound.id,
+      run: () => {
+        useProjectStore.getState().setMetronomeSound(sound.id)
+      },
+    })
+  }
 }
 
 export function registerAllCommands(): void {
@@ -513,6 +633,7 @@ export function registerAllCommands(): void {
   registerViewCommands()
   registerWindowCommands()
   registerHelpCommands()
+  registerAssistantCommands()
   registerInstrumentCommands()
   registerLoopCommands()
   registerViewSwitchCommands()
@@ -532,11 +653,17 @@ function computeDuration(notes: MidiNote[]): number {
   return notes.reduce((m, n) => Math.max(m, n.startSec + n.durationSec), 0) || 1
 }
 
-function ensureMidiTrackAndImport(name: string, notes: MidiNote[], duration: number): void {
+function ensureMidiTrackAndImport(
+  name: string,
+  notes: MidiNote[],
+  duration: number,
+  trackNameOverride?: string,
+): void {
   const s = useProjectStore.getState()
-  let track = s.project.tracks.find((t) => t.kind === 'midi')
-  if (!track) track = s.addMidiTrack()
-  s.importMidiClip(track.id, name.replace(/\.[^.]+$/, ''), notes, duration)
+  const trackName = trackNameOverride || name.replace(/\.[^.]+$/, '')
+  // 每次导入都建一条新轨；否则连续导入多个分轨 MIDI 会全部叠在第一条 MIDI 轨上。
+  const track = s.addMidiTrack(trackName)
+  s.importMidiClip(track.id, trackName, notes, duration)
 }
 
 function hasMidiClip(): boolean {
@@ -602,8 +729,105 @@ export function registerClipCommands(): void {
   commandBus.register({
     id: CMD.CLIP_SPLIT_AT_PLAYHEAD,
     label: 'Split at Playhead',
+    shortcut: 'Ctrl+K',
+    shortcutAlt: 'Ctrl+B',
     enabled: () => hasCurrentClip(),
     run: () => useProjectStore.getState().splitSelectedAtPlayhead(),
+  })
+
+  commandBus.register({
+    id: CMD.CLIP_SPLIT_ALL_AT_PLAYHEAD,
+    label: '在播放头分割所有片段',
+    shortcut: 'Ctrl+Alt+Shift+K',
+    enabled: () => useProjectStore.getState().project.clips.length > 0,
+    run: () => useProjectStore.getState().splitAllAtPlayhead(),
+  })
+
+  commandBus.register({
+    id: CMD.CLIP_RENDER_MIDI_TO_AUDIO,
+    label: '把 MIDI 片段转为音频',
+    enabled: () => {
+      const s = useProjectStore.getState()
+      if (!s.currentClipId || s.isBouncing) return false
+      const clip = s.project.clips.find((c) => c.id === s.currentClipId)
+      return !!clip && clip.kind === 'midi'
+    },
+    run: async () => {
+      const s = useProjectStore.getState()
+      const id = s.currentClipId
+      if (!id) return
+      try {
+        await s.renderMidiClipToAudio(id)
+      } catch (e) {
+        window.alert('渲染 MIDI 失败：' + (e instanceof Error ? e.message : String(e)))
+      }
+    },
+  })
+
+  commandBus.register({
+    id: CMD.CLIP_CREATE_SAMPLER,
+    label: '从片段创建采样乐器…',
+    enabled: () => {
+      const s = useProjectStore.getState()
+      if (!s.currentClipId) return false
+      const clip = s.project.clips.find((c) => c.id === s.currentClipId)
+      return !!clip && clip.kind === 'audio'
+    },
+    run: () => {
+      const s = useProjectStore.getState()
+      const id = s.currentClipId
+      if (!id) return
+      const clip = s.project.clips.find((c) => c.id === id)
+      if (!clip || clip.kind !== 'audio') return
+      const track = s.createSamplerTrack({ filePath: clip.filePath, name: clip.name })
+      s.selectTrack(track.id)
+      s.setCurrentTime(clip.startTime)
+      window.dispatchEvent(
+        new CustomEvent('mondo:openSamplerEditor', { detail: { trackId: track.id } }),
+      )
+    },
+  })
+
+  commandBus.register({
+    id: CMD.CLIP_NUDGE_LEFT,
+    label: '向左微移',
+    shortcut: 'Alt+,',
+    enabled: () => hasSelectedClips(),
+    run: () => {
+      const s = useProjectStore.getState()
+      s.nudgeSelectedClips(-1 / s.pxPerSecond, 0)
+    },
+  })
+
+  commandBus.register({
+    id: CMD.CLIP_NUDGE_RIGHT,
+    label: '向右微移',
+    shortcut: 'Alt+.',
+    enabled: () => hasSelectedClips(),
+    run: () => {
+      const s = useProjectStore.getState()
+      s.nudgeSelectedClips(1 / s.pxPerSecond, 0)
+    },
+  })
+
+  commandBus.register({
+    id: CMD.CLIP_NUDGE_UP,
+    label: '向上微移',
+    shortcut: 'Alt+ArrowUp',
+    enabled: () => hasSelectedClips(),
+    run: () => {
+      useProjectStore.getState().nudgeSelectedClips(0, -1)
+    },
+  })
+
+  commandBus.register({
+    id: CMD.CLIP_NUDGE_DOWN,
+    label: '向下微移',
+    shortcut: 'Alt+ArrowDown',
+    enabled: () => hasSelectedClips(),
+    run: () => {
+      useProjectStore.getState().nudgeSelectedClips(0, 1)
+    },
   })
 
   commandBus.register({
@@ -750,6 +974,14 @@ export function registerEffectsCommands(): void {
     label: 'Toggle Effect Rack',
     run: () => useProjectStore.getState().toggleEffectRack(),
   })
+
+  commandBus.register({
+    id: CMD.EFFECTS_ANALYZE_MIX,
+    label: '分析混音…',
+    run: () => {
+      window.dispatchEvent(new CustomEvent('mondo:openMixAnalysis'))
+    },
+  })
 }
 
 // ---------- View (阶段 5) ----------
@@ -788,7 +1020,8 @@ export function registerViewCommands(): void {
   commandBus.register({
     id: CMD.VIEW_ZOOM_IN,
     label: 'Zoom In',
-    shortcut: 'Ctrl+=',
+    shortcut: '=',
+    shortcutAlt: 'Ctrl+=',
     enabled: () => useProjectStore.getState().pxPerSecond < ZOOM_MAX,
     run: () => {
       const cur = useProjectStore.getState().pxPerSecond
@@ -799,7 +1032,8 @@ export function registerViewCommands(): void {
   commandBus.register({
     id: CMD.VIEW_ZOOM_OUT,
     label: 'Zoom Out',
-    shortcut: 'Ctrl+-',
+    shortcut: '-',
+    shortcutAlt: 'Ctrl+-',
     enabled: () => useProjectStore.getState().pxPerSecond > ZOOM_MIN,
     run: () => {
       const cur = useProjectStore.getState().pxPerSecond
@@ -971,6 +1205,38 @@ export function registerHelpCommands(): void {
     label: 'Open Logs Folder',
     run: () => void window.mondo.openLogsFolder(),
   })
+  commandBus.register({
+    id: CMD.HELP_OPEN_USER_DATA,
+    label: 'Open Mondo Home Folder',
+    run: () => void window.mondo.openMondoHome(),
+  })
+}
+
+// ---------- AI Assistant ----------
+
+export function registerAssistantCommands(): void {
+  commandBus.register({
+    id: CMD.ASSISTANT_TOGGLE,
+    label: '打开 / 收起 AI 助手',
+    shortcut: 'Ctrl+Shift+A',
+    run: () => useAssistantStore.getState().toggle(),
+  })
+  commandBus.register({
+    id: CMD.ASSISTANT_SETTINGS,
+    label: '模型 API 设置…',
+    run: () => {
+      const store = useAssistantStore.getState()
+      store.setOpen(true)
+      store.setView('settings')
+    },
+  })
+  commandBus.register({
+    id: CMD.ASSISTANT_CLEAR,
+    label: '清空助手对话',
+    run: () => {
+      void useAssistantStore.getState().clear()
+    },
+  })
 }
 
 // ---------- Instruments (阶段 1) ----------
@@ -1055,11 +1321,6 @@ export function registerViewSwitchCommands(): void {
     run: () => useProjectStore.getState().setView('detail'),
   })
   commandBus.register({
-    id: CMD.VIEW_SWITCH_MIXER,
-    label: 'View · Mixer',
-    run: () => useProjectStore.getState().setView('mixer'),
-  })
-  commandBus.register({
     id: CMD.REVERB_BUS_TOGGLE,
     label: 'Toggle Reverb Bus',
     run: () => {
@@ -1072,6 +1333,156 @@ export function registerViewSwitchCommands(): void {
 // ---------- Transport (L8.1) ----------
 
 export function registerTransportCommands(): void {
+  commandBus.register({
+    id: CMD.TRANSPORT_PLAY_PAUSE,
+    label: '播放 / 暂停',
+    shortcut: 'Space',
+    run: async () => {
+      const s = useProjectStore.getState()
+      const engine = getAudioEngine()
+      if (s.ui.view === 'detail') {
+        if (engine.isPlaying) {
+          engine.pause()
+          s.setPlaying(false)
+          s.setPaused(true)
+        } else {
+          await playDetailClip()
+        }
+        return
+      }
+      if (engine.isPlaying) {
+        engine.pause()
+        s.setPlaying(false)
+        s.setPaused(true)
+        return
+      }
+      await engine.play(s.project.tracks, s.project.clips, s.currentTime, {
+        tempoBpm: s.project.tempo,
+        timeSig: s.project.timeSignature,
+        loopStart: s.loopStart,
+        loopEnd: s.loopEnd,
+      })
+      s.setPlaying(true)
+      s.setPaused(false)
+      s.setPlayStartMarker(s.currentTime)
+    },
+  })
+
+  commandBus.register({
+    id: CMD.TRANSPORT_STOP,
+    label: '停止',
+    run: () => {
+      const s = useProjectStore.getState()
+      const engine = getAudioEngine()
+      const t = engine.getCurrentTime()
+      engine.stop()
+      s.setCurrentTime(t)
+      s.setPlaying(false)
+      s.setPaused(false)
+    },
+  })
+
+  commandBus.register({
+    id: CMD.TRANSPORT_GO_START,
+    label: '回到开头',
+    shortcut: 'Home',
+    run: () => {
+      const s = useProjectStore.getState()
+      if (s.ui.view === 'detail') {
+        const ctx = detailClipContext()
+        if (ctx) {
+          seekDetailClip(0)
+          return
+        }
+      }
+      s.setCurrentTime(0)
+      s.setPaused(false)
+      s.clearPlayStartMarker()
+      void getAudioEngine().seek(s.project.tracks, s.project.clips, 0)
+    },
+  })
+
+  commandBus.register({
+    id: CMD.TRANSPORT_GO_END,
+    label: '跳到结尾',
+    shortcut: 'End',
+    run: () => {
+      const s = useProjectStore.getState()
+      if (s.ui.view === 'detail') {
+        const ctx = detailClipContext()
+        if (ctx) {
+          seekDetailClip(ctx.clip.duration)
+          return
+        }
+      }
+      let max = 0
+      for (const c of s.project.clips) max = Math.max(max, c.startTime + c.duration)
+      s.setCurrentTime(max)
+      s.setPaused(false)
+      s.clearPlayStartMarker()
+      void getAudioEngine().seek(s.project.tracks, s.project.clips, max)
+    },
+  })
+
+  commandBus.register({
+    id: CMD.TRANSPORT_PREV_EDGE,
+    label: '上一个片段边缘',
+    shortcut: 'Ctrl+ArrowLeft',
+    run: () => {
+      const s = useProjectStore.getState()
+      if (s.ui.view === 'detail') {
+        const ctx = detailClipContext()
+        if (ctx) {
+          seekDetailClip(0)
+          return
+        }
+      }
+      const edges = new Set<number>([0, s.currentTime])
+      for (const c of s.project.clips) {
+        edges.add(c.startTime)
+        edges.add(c.startTime + c.duration)
+      }
+      if (s.loopStart !== null) edges.add(s.loopStart)
+      if (s.loopEnd !== null) edges.add(s.loopEnd)
+      const sorted = Array.from(edges).sort((a, b) => a - b)
+      const prev = [...sorted].reverse().find((t) => t < s.currentTime - 0.001) ?? 0
+      s.setCurrentTime(prev)
+      s.setPaused(false)
+      s.clearPlayStartMarker()
+      void getAudioEngine().seek(s.project.tracks, s.project.clips, prev)
+    },
+  })
+
+  commandBus.register({
+    id: CMD.TRANSPORT_NEXT_EDGE,
+    label: '下一个片段边缘',
+    shortcut: 'Ctrl+ArrowRight',
+    run: () => {
+      const s = useProjectStore.getState()
+      if (s.ui.view === 'detail') {
+        const ctx = detailClipContext()
+        if (ctx) {
+          seekDetailClip(ctx.clip.duration)
+          return
+        }
+      }
+      const edges = new Set<number>([])
+      for (const c of s.project.clips) {
+        edges.add(c.startTime)
+        edges.add(c.startTime + c.duration)
+      }
+      if (s.loopStart !== null) edges.add(s.loopStart)
+      if (s.loopEnd !== null) edges.add(s.loopEnd)
+      const sorted = Array.from(edges).sort((a, b) => a - b)
+      const next = sorted.find((t) => t > s.currentTime + 0.001)
+      if (next === undefined) return
+      s.setCurrentTime(next)
+      s.setPaused(false)
+      s.clearPlayStartMarker()
+      void getAudioEngine().seek(s.project.tracks, s.project.clips, next)
+    },
+  })
+
   commandBus.register({
     id: CMD.TRANSPORT_SET_TEMPO,
     label: 'Set Tempo',
@@ -1205,10 +1616,21 @@ export function registerTransportCommands(): void {
   commandBus.register({
     id: CMD.TRANSPORT_TOGGLE_METRONOME,
     label: 'Toggle Metronome',
-    shortcut: 'M',
+    shortcut: 'Shift+M',
     checked: () => useProjectStore.getState().project.metronomeEnabled === true,
     run: () => {
       useProjectStore.getState().toggleMetronome()
+    },
+  })
+
+  commandBus.register({
+    id: CMD.TRANSPORT_TOGGLE_METRONOME_MUTE,
+    label: '静音节拍器',
+    shortcut: 'M',
+    enabled: () => useProjectStore.getState().project.metronomeEnabled === true,
+    checked: () => useProjectStore.getState().project.metronomeMuted === true,
+    run: () => {
+      useProjectStore.getState().toggleMetronomeMute()
     },
   })
 }

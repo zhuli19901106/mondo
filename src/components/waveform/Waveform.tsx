@@ -7,25 +7,24 @@ interface Props {
   viewport: { startLocal: number; endLocal: number }
   selection: { clipId: string; startLocal: number; endLocal: number } | null
   playheadLocal: number
-  tool: 'select' | 'razor' | 'zoom'
   onSeek: (localTime: number) => void
   onSetSelection: (start: number, end: number) => void
   onClearSelection: () => void
-  onSplitAt: (localTime: number) => void
   onSetViewport: (start: number, end: number) => void
 }
 
-// 主波形：立体声分两个水平带；dB 刻度；选区 / 播放头叠加；
-// 按 tool 区分指针行为。
+type DragMode = 'select' | 'resize-start' | 'resize-end'
+
+// 主波形：点击定位；拖动框选；选区两端可拖动改边界。
+// 不再依赖“选择 / 剃刀 / 缩放”工具模式。
 export function Waveform(p: Props) {
   const wrapRef = useRef<HTMLDivElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
-  const dragRef = useRef<null | 'select' | 'zoom-rect' | 'razor'>(null)
+  const dragRef = useRef<DragMode | null>(null)
   const dragStartRef = useRef<{ x: number; local: number } | null>(null)
   const [pendingSelection, setPendingSelection] = useState<{ start: number; end: number } | null>(null)
-  const [pendingZoom, setPendingZoom] = useState<{ start: number; end: number } | null>(null)
+  const [cursor, setCursor] = useState('text')
 
-  // 把 clientX 换算成 local time
   const xToLocal = (clientX: number): number => {
     const rect = wrapRef.current?.getBoundingClientRect()
     if (!rect) return 0
@@ -35,7 +34,23 @@ export function Waveform(p: Props) {
     return Math.max(0, Math.min(p.clip.duration, p.viewport.startLocal + (x / w) * dur))
   }
 
-  // 绘制
+  const localToX = (local: number): number => {
+    const dur = p.viewport.endLocal - p.viewport.startLocal
+    return ((local - p.viewport.startLocal) / dur) * (wrapRef.current?.clientWidth ?? 0)
+  }
+
+  const edgeAt = (clientX: number): 'start' | 'end' | null => {
+    if (!p.selection || p.selection.clipId !== p.clip.id) return null
+    const rect = wrapRef.current?.getBoundingClientRect()
+    if (!rect) return null
+    const x = clientX - rect.left
+    const sx = localToX(p.selection.startLocal)
+    const ex = localToX(p.selection.endLocal)
+    if (Math.abs(x - sx) <= 7) return 'start'
+    if (Math.abs(x - ex) <= 7) return 'end'
+    return null
+  }
+
   useEffect(() => {
     const canvas = canvasRef.current
     if (!canvas || !p.clip.buffer) return
@@ -102,119 +117,109 @@ export function Waveform(p: Props) {
       drawDbGrid(ctx, cssWidth, bandH, { midline: bandH / 2, amplitude: 0.9 })
     }
 
-    // 选区填充
+    const drawRange = (start: number, end: number, alpha: number) => {
+      const dur = p.viewport.endLocal - p.viewport.startLocal
+      const s = Math.max(p.viewport.startLocal, start)
+      const e = Math.min(p.viewport.endLocal, end)
+      const sx = ((s - p.viewport.startLocal) / dur) * cssWidth
+      const sw = Math.max(0, ((e - s) / dur) * cssWidth)
+      ctx.fillStyle = `rgba(90, 143, 208, ${alpha})`
+      ctx.fillRect(sx, 0, sw, cssHeight)
+      return { sx, sw }
+    }
+
     if (p.selection && p.selection.clipId === p.clip.id) {
-      const s = Math.max(p.viewport.startLocal, p.selection.startLocal)
-      const e = Math.min(p.viewport.endLocal, p.selection.endLocal)
-      const dur = p.viewport.endLocal - p.viewport.startLocal
-      const sx = ((s - p.viewport.startLocal) / dur) * cssWidth
-      const sw = ((e - s) / dur) * cssWidth
-      ctx.fillStyle = 'rgba(90, 143, 208, 0.28)'
-      ctx.fillRect(sx, 0, sw, cssHeight)
+      const { sx, sw } = drawRange(p.selection.startLocal, p.selection.endLocal, 0.28)
+      // 选区边界把手
+      ctx.fillStyle = 'rgba(160, 205, 255, 0.95)'
+      ctx.fillRect(sx - 0.5, 0, 1, cssHeight)
+      ctx.fillRect(sx + sw - 0.5, 0, 1, cssHeight)
+      ctx.fillRect(sx - 3, 0, 6, 4)
+      ctx.fillRect(sx + sw - 3, 0, 6, 4)
+      ctx.fillRect(sx - 3, cssHeight - 4, 6, 4)
+      ctx.fillRect(sx + sw - 3, cssHeight - 4, 6, 4)
     }
 
-    // 拖拽中的 select 预览
     if (pendingSelection) {
-      const s = Math.max(p.viewport.startLocal, pendingSelection.start)
-      const e = Math.min(p.viewport.endLocal, pendingSelection.end)
-      const dur = p.viewport.endLocal - p.viewport.startLocal
-      const sx = ((s - p.viewport.startLocal) / dur) * cssWidth
-      const sw = ((e - s) / dur) * cssWidth
-      ctx.fillStyle = 'rgba(90, 143, 208, 0.18)'
-      ctx.fillRect(sx, 0, sw, cssHeight)
+      drawRange(pendingSelection.start, pendingSelection.end, 0.16)
     }
 
-    // 拖拽中的 zoom-rect
-    if (pendingZoom) {
-      const dur = p.viewport.endLocal - p.viewport.startLocal
-      const a = ((pendingZoom.start - p.viewport.startLocal) / dur) * cssWidth
-      const b = ((pendingZoom.end - p.viewport.startLocal) / dur) * cssWidth
-      ctx.strokeStyle = 'rgba(255, 214, 78, 0.7)'
-      ctx.fillStyle = 'rgba(255, 214, 78, 0.10)'
-      ctx.fillRect(Math.min(a, b), 0, Math.abs(b - a), cssHeight)
-      ctx.strokeRect(Math.min(a, b) + 0.5, 0.5, Math.abs(b - a) - 1, cssHeight - 1)
-    }
-
-    // 播放头
     const phClamped = Math.max(p.viewport.startLocal, Math.min(p.viewport.endLocal, p.playheadLocal))
     const phX = ((phClamped - p.viewport.startLocal) / (p.viewport.endLocal - p.viewport.startLocal)) * cssWidth
     ctx.fillStyle = '#ff5e5e'
     ctx.fillRect(phX, 0, 1, cssHeight)
-  }, [p.clip, p.viewport, p.selection, p.playheadLocal, pendingSelection, pendingZoom])
+    ctx.beginPath()
+    ctx.moveTo(phX - 4, 0)
+    ctx.lineTo(phX + 4, 0)
+    ctx.lineTo(phX, 6)
+    ctx.closePath()
+    ctx.fill()
+  }, [p.clip, p.viewport, p.selection, p.playheadLocal, pendingSelection])
 
   const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!p.clip.buffer) return
     const local = xToLocal(e.clientX)
+    const edge = edgeAt(e.clientX)
     ;(e.target as HTMLElement).setPointerCapture(e.pointerId)
     dragStartRef.current = { x: e.clientX, local }
-    if (p.tool === 'select') {
+    if (edge === 'start') {
+      dragRef.current = 'resize-start'
+    } else if (edge === 'end') {
+      dragRef.current = 'resize-end'
+    } else {
       dragRef.current = 'select'
-    } else if (p.tool === 'razor') {
-      dragRef.current = 'razor'
-      p.onSplitAt(local)
-    } else if (p.tool === 'zoom') {
-      dragRef.current = 'zoom-rect'
+      setPendingSelection({ start: local, end: local })
+      p.onSeek(local)
     }
   }
 
   const onPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const local = xToLocal(e.clientX)
     const ds = dragStartRef.current
+    if (!dragRef.current) {
+      setCursor(edgeAt(e.clientX) ? 'col-resize' : 'text')
+      return
+    }
     if (!ds) return
     if (dragRef.current === 'select') {
-      const a = Math.min(ds.local, local)
-      const b = Math.max(ds.local, local)
-      setPendingSelection({ start: a, end: b })
-    } else if (dragRef.current === 'zoom-rect') {
-      const a = Math.min(ds.local, local)
-      const b = Math.max(ds.local, local)
-      setPendingZoom({ start: a, end: b })
+      setPendingSelection({ start: Math.min(ds.local, local), end: Math.max(ds.local, local) })
+    } else if (dragRef.current === 'resize-start' && p.selection) {
+      p.onSetSelection(Math.min(local, p.selection.endLocal), p.selection.endLocal)
+    } else if (dragRef.current === 'resize-end' && p.selection) {
+      p.onSetSelection(p.selection.startLocal, Math.max(local, p.selection.startLocal))
     }
   }
 
   const onPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     if (dragRef.current) {
-      try { (e.target as HTMLElement).releasePointerCapture(e.pointerId) } catch { /* */ }
+      try {
+        ;(e.target as HTMLElement).releasePointerCapture(e.pointerId)
+      } catch {
+        /* ignore */
+      }
       const local = xToLocal(e.clientX)
       const ds = dragStartRef.current
       if (dragRef.current === 'select' && ds) {
         const a = Math.min(ds.local, local)
         const b = Math.max(ds.local, local)
-        if (b - a < 0.005) {
-          p.onClearSelection()
-        } else {
-          p.onSetSelection(a, b)
-        }
-      } else if (dragRef.current === 'zoom-rect' && ds) {
-        const a = Math.min(ds.local, local)
-        const b = Math.max(ds.local, local)
-        if (b - a > 0.05) {
-          p.onSetViewport(a, b)
-        } else {
-          const cur = p.viewport.endLocal - p.viewport.startLocal
-          const half = cur / 4
-          let s = local - half
-          s = Math.max(0, Math.min(p.clip.duration - 2 * half, s))
-          p.onSetViewport(s, s + 2 * half)
-        }
+        if (b - a < 0.005) p.onClearSelection()
+        else p.onSetSelection(a, b)
       }
       dragRef.current = null
       dragStartRef.current = null
       setPendingSelection(null)
-      setPendingZoom(null)
-    } else {
-      const local = xToLocal(e.clientX)
-      p.onSeek(local)
     }
   }
 
   return (
     <div
       ref={wrapRef}
-      className={`waveform tool-${p.tool}`}
+      className="waveform"
+      style={{ cursor }}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
+      onPointerLeave={() => setCursor('text')}
     >
       <canvas ref={canvasRef} />
     </div>

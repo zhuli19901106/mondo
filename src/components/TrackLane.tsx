@@ -7,6 +7,7 @@ import { AudioClip, MidiClip, isAudioClip } from '../audio/Clip'
 import { MidiClipPreview } from './waveform/MidiClipPreview'
 import { snapTime } from '../state/snap'
 import { TRACK_HEIGHT_PX } from '../state/projectStore'
+import { getAudioEngine } from '../audio/AudioEngine'
 
 interface Props {
   trackId: string
@@ -57,11 +58,12 @@ function ClipBlock({ clip, pxPerSecond, trackColor }: ClipBlockProps) {
   const moveClip = useProjectStore((s) => s.moveClip)
   const resizeClipLeft = useProjectStore((s) => s.resizeClipLeft)
   const resizeClipRight = useProjectStore((s) => s.resizeClipRight)
-  const splitClipAt = useProjectStore((s) => s.splitClipAt)
+  const setClipFade = useProjectStore((s) => s.setClipFade)
   const tracks = useProjectStore((s) => s.project.tracks)
   const groupColor = useGroupColor(clip.id)
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const buffer = clip.buffer
+  const fadeDrag = useRef<{ edge: 'in' | 'out'; startX: number; initial: number } | null>(null)
 
   const dragState = useRef<{
     mode: DragMode
@@ -71,6 +73,7 @@ function ClipBlock({ clip, pxPerSecond, trackColor }: ClipBlockProps) {
     initialDuration: number
     initialOffset: number
   } | null>(null)
+  const lastMoveTs = useRef(0)
 
   useEffect(() => {
     const canvas = canvasRef.current
@@ -141,12 +144,18 @@ function ClipBlock({ clip, pxPerSecond, trackColor }: ClipBlockProps) {
   const onPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const ds = dragState.current
     if (!ds || !ds.mode) return
+    const now = performance.now()
+    if (now - lastMoveTs.current < 12) return
+    lastMoveTs.current = now
     const dx = e.clientX - ds.startX
     const dt = dx / pxPerSecond
 
     if (ds.mode === 'move') {
       const rawStart = Math.max(0, ds.initialStartTime + dt)
-      const snapCtx = buildSnapContext(pxPerSecond)
+      const snapCtx = buildSnapContext(pxPerSecond, clip.id, [
+        ds.initialStartTime,
+        ds.initialStartTime + ds.initialDuration,
+      ])
       const newStart = snapTime(rawStart, snapCtx)
       const laneEl = e.currentTarget.closest('.lanes')
       if (laneEl) {
@@ -154,8 +163,10 @@ function ClipBlock({ clip, pxPerSecond, trackColor }: ClipBlockProps) {
         const yInLanes = e.clientY - laneRect.top + (laneEl.scrollTop ?? 0)
         const curHeight = useProjectStore.getState().ui.trackHeight
         const step = curHeight === 'S' ? 40 : curHeight === 'L' ? 120 : 72
-        const trackIndex = Math.max(0, Math.floor(yInLanes / step))
-        const targetTrack = tracks[Math.min(trackIndex, tracks.length - 1)]
+        // 第一行是节拍器特殊轨道，普通轨道从第二行开始
+        const trackIndex = Math.floor((yInLanes - step) / step)
+        const targetTrack =
+          trackIndex >= 0 && trackIndex < tracks.length ? tracks[trackIndex] : undefined
         if (targetTrack) {
           moveClip(clip.id, newStart, targetTrack.id)
         } else {
@@ -165,13 +176,28 @@ function ClipBlock({ clip, pxPerSecond, trackColor }: ClipBlockProps) {
         moveClip(clip.id, newStart)
       }
     } else if (ds.mode === 'resize-left') {
-      const newStart = Math.max(0, ds.initialStartTime + dt)
-      const deltaT = newStart - ds.initialStartTime
+      const rawStart = Math.max(0, ds.initialStartTime + dt)
+      const snappedStart = snapTime(
+        rawStart,
+        buildSnapContext(pxPerSecond, clip.id, [
+          ds.initialStartTime,
+          ds.initialStartTime + ds.initialDuration,
+        ]),
+      )
+      const deltaT = snappedStart - ds.initialStartTime
       const newDuration = Math.max(0.05, ds.initialDuration - deltaT)
       const newOffset = Math.max(0, ds.initialOffset + deltaT)
-      resizeClipLeft(clip.id, newOffset, newDuration, newStart)
+      resizeClipLeft(clip.id, newOffset, newDuration, snappedStart)
     } else if (ds.mode === 'resize-right') {
-      const newDuration = Math.max(0.05, ds.initialDuration + dt)
+      const rawEnd = ds.initialStartTime + ds.initialDuration + dt
+      const snappedEnd = snapTime(
+        rawEnd,
+        buildSnapContext(pxPerSecond, clip.id, [
+          ds.initialStartTime,
+          ds.initialStartTime + ds.initialDuration,
+        ]),
+      )
+      const newDuration = Math.max(0.05, snappedEnd - ds.initialStartTime)
       resizeClipRight(clip.id, newDuration)
     }
   }
@@ -183,14 +209,41 @@ function ClipBlock({ clip, pxPerSecond, trackColor }: ClipBlockProps) {
     }
   }
 
+  const handleFadePointerDown = (e: React.PointerEvent, edge: 'in' | 'out') => {
+    e.stopPropagation()
+    e.preventDefault()
+    if (isLocked) return
+    const startX = e.clientX
+    const initial = edge === 'in' ? clip.fadeIn ?? 0 : clip.fadeOut ?? 0
+    fadeDrag.current = { edge, startX, initial }
+    const onMove = (ev: PointerEvent) => {
+      const drag = fadeDrag.current
+      if (!drag) return
+      const delta = (ev.clientX - drag.startX) / pxPerSecond
+      const next = drag.edge === 'in' ? drag.initial + delta : drag.initial - delta
+      setClipFade(clip.id, drag.edge, Math.max(0, next))
+    }
+    const onUp = () => {
+      fadeDrag.current = null
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+    }
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+  }
+
   const handleClick = (e: React.MouseEvent) => {
     e.stopPropagation()
+    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
+    const atTime = Math.max(0, clip.startTime + (e.clientX - rect.left) / pxPerSecond)
+    const store = useProjectStore.getState()
     if (e.ctrlKey || e.metaKey) {
       selectClips([clip.id], 'toggle')
     } else if (e.shiftKey && currentClipId) {
       // 范围选：从 currentClipId 到本 clip，按 startTime 排序
-      const s = useProjectStore.getState()
-      const list = s.project.clips.filter((c) => c.trackId === clip.trackId).sort((a, b) => a.startTime - b.startTime)
+      const list = store.project.clips
+        .filter((c) => c.trackId === clip.trackId)
+        .sort((a, b) => a.startTime - b.startTime)
       const a = list.findIndex((c) => c.id === currentClipId)
       const b = list.findIndex((c) => c.id === clip.id)
       if (a >= 0 && b >= 0) {
@@ -202,6 +255,10 @@ function ClipBlock({ clip, pxPerSecond, trackColor }: ClipBlockProps) {
     } else {
       selectClip(clip.id)
     }
+    store.setCurrentTime(atTime)
+    store.setPaused(false)
+    store.clearPlayStartMarker()
+    void getAudioEngine().seek(store.project.tracks, store.project.clips, atTime)
   }
 
   const left = clip.startTime * pxPerSecond
@@ -217,27 +274,37 @@ function ClipBlock({ clip, pxPerSecond, trackColor }: ClipBlockProps) {
       onContextMenu={(e) => {
         e.preventDefault()
         e.stopPropagation()
-        selectClip(clip.id)
+        const s = useProjectStore.getState()
+        if (!s.selectedClipIds.includes(clip.id)) s.selectClip(clip.id)
         window.dispatchEvent(new CustomEvent('mondo:openTrackContextMenu', { detail: { trackId: clip.trackId, clipId: clip.id, x: e.clientX, y: e.clientY } }))
       }}
       onDoubleClick={(e) => {
         e.stopPropagation()
-        if (isLocked) {
-          selectClip(clip.id)
-          return
-        }
-        const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
-        const xInClip = e.clientX - rect.left
-        const localT = xInClip / pxPerSecond
-        const atTime = clip.startTime + localT
-        splitClipAt(clip.id, atTime)
+        const store = useProjectStore.getState()
+        store.clearPlayStartMarker()
+        store.setPaused(false)
+        store.selectClip(clip.id)
+        store.setSelection(clip.id, 0, clip.duration)
+        store.setView('detail')
       }}
       onPointerDown={(e) => onPointerDown(e, 'move')}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
-      title={`${clip.name}${isLocked ? ' (locked)' : ''}\nDouble-click to split at click position`}
+      title={`${clip.name}${isLocked ? '（已锁定）' : ''}\n单击：定位并选中 · 双击：选中整段波形`}
     >
       <canvas ref={canvasRef} />
+      {(clip.fadeIn ?? 0) > 0 && (
+        <div
+          className="clip-fade-overlay in"
+          style={{ width: Math.max(0, (clip.fadeIn ?? 0) * pxPerSecond) }}
+        />
+      )}
+      {(clip.fadeOut ?? 0) > 0 && (
+        <div
+          className="clip-fade-overlay out"
+          style={{ width: Math.max(0, (clip.fadeOut ?? 0) * pxPerSecond) }}
+        />
+      )}
       <div className="label">{clip.name}</div>
       {selection && selection.clipId === clip.id && (
         <>
@@ -259,6 +326,18 @@ function ClipBlock({ clip, pxPerSecond, trackColor }: ClipBlockProps) {
         </>
       )}
       {isLocked && <div className="lock-indicator">🔒</div>}
+      <div
+        className="fade-handle in"
+        style={{ left: Math.max(0, (clip.fadeIn ?? 0) * pxPerSecond) }}
+        onPointerDown={(e) => handleFadePointerDown(e, 'in')}
+        title="拖动设置淡入"
+      />
+      <div
+        className="fade-handle out"
+        style={{ right: Math.max(0, (clip.fadeOut ?? 0) * pxPerSecond) }}
+        onPointerDown={(e) => handleFadePointerDown(e, 'out')}
+        title="拖动设置淡出"
+      />
       <div
         className="resize-handle left"
         onPointerDown={(e) => onPointerDown(e, 'resize-left')}
@@ -294,6 +373,7 @@ function MidiClipBlock({ clip, pxPerSecond, trackColor }: MidiClipBlockProps) {
   const [height, setHeight] = useState(52)
   const ref = useRef<HTMLDivElement | null>(null)
   const drag = useRef<{ startX: number; startY: number; initialStart: number } | null>(null)
+  const lastMoveTs = useRef(0)
 
   useEffect(() => {
     setWidth(clip.duration * pxPerSecond)
@@ -328,9 +408,15 @@ function MidiClipBlock({ clip, pxPerSecond, trackColor }: MidiClipBlockProps) {
   }
   const onPointerMove = (e: React.PointerEvent) => {
     if (!drag.current || isLocked) return
+    const now = performance.now()
+    if (now - lastMoveTs.current < 12) return
+    lastMoveTs.current = now
     const dx = e.clientX - drag.current.startX
     const rawStart = Math.max(0, drag.current.initialStart + dx / pxPerSecond)
-    const snapCtx = buildSnapContext(pxPerSecond)
+    const snapCtx = buildSnapContext(pxPerSecond, clip.id, [
+      drag.current.initialStart,
+      drag.current.initialStart + clip.duration,
+    ])
     const newStart = snapTime(rawStart, snapCtx)
     moveClip(clip.id, newStart)
   }
@@ -341,11 +427,15 @@ function MidiClipBlock({ clip, pxPerSecond, trackColor }: MidiClipBlockProps) {
 
   const handleClick = (e: React.MouseEvent) => {
     e.stopPropagation()
+    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
+    const atTime = Math.max(0, clip.startTime + (e.clientX - rect.left) / pxPerSecond)
+    const store = useProjectStore.getState()
     if (e.ctrlKey || e.metaKey) {
       selectClips([clip.id], 'toggle')
     } else if (e.shiftKey && currentClipId) {
-      const s = useProjectStore.getState()
-      const list = s.project.clips.filter((c) => c.trackId === clip.trackId).sort((a, b) => a.startTime - b.startTime)
+      const list = store.project.clips
+        .filter((c) => c.trackId === clip.trackId)
+        .sort((a, b) => a.startTime - b.startTime)
       const a = list.findIndex((c) => c.id === currentClipId)
       const b = list.findIndex((c) => c.id === clip.id)
       if (a >= 0 && b >= 0) {
@@ -357,6 +447,10 @@ function MidiClipBlock({ clip, pxPerSecond, trackColor }: MidiClipBlockProps) {
     } else {
       selectClip(clip.id)
     }
+    store.setCurrentTime(atTime)
+    store.setPaused(false)
+    store.clearPlayStartMarker()
+    void getAudioEngine().seek(store.project.tracks, store.project.clips, atTime)
   }
 
   const selected = currentClipId === clip.id || selectedClipIds.includes(clip.id)
@@ -373,10 +467,27 @@ function MidiClipBlock({ clip, pxPerSecond, trackColor }: MidiClipBlockProps) {
         outlineColor: groupColor ?? undefined,
       }}
       onClick={handleClick}
+      onContextMenu={(e) => {
+        e.preventDefault()
+        e.stopPropagation()
+        const s = useProjectStore.getState()
+        if (!s.selectedClipIds.includes(clip.id)) s.selectClip(clip.id)
+        window.dispatchEvent(
+          new CustomEvent('mondo:openTrackContextMenu', {
+            detail: { trackId: clip.trackId, clipId: clip.id, x: e.clientX, y: e.clientY },
+          }),
+        )
+      }}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
-      onDoubleClick={() => selectClip(clip.id)}
+      onDoubleClick={() => {
+        const store = useProjectStore.getState()
+        store.clearPlayStartMarker()
+        store.setPaused(false)
+        store.selectClip(clip.id)
+        store.setView('detail')
+      }}
       title={`${clip.name} (MIDI)${isLocked ? ' (locked)' : ''}`}
     >
       <div className="clip-name">{clip.name}</div>
@@ -392,22 +503,29 @@ function MidiClipBlock({ clip, pxPerSecond, trackColor }: MidiClipBlockProps) {
   )
 }
 
-function buildSnapContext(pxPerSecond: number): {
+function buildSnapContext(
+  pxPerSecond: number,
+  excludeClipId?: string,
+  extraBoundaries: number[] = [],
+): {
   snapping: ReturnType<typeof useProjectStore.getState>['snapping']
   pxPerSecond: number
   tempo: number
+  timeSignature: string
   currentTime: number
   otherClipBoundaries: number[]
 } {
   const s = useProjectStore.getState()
-  const bounds: number[] = []
+  const bounds: number[] = [...extraBoundaries]
   for (const c of s.project.clips) {
+    if (excludeClipId && c.id === excludeClipId) continue
     bounds.push(c.startTime, c.startTime + c.duration)
   }
   return {
     snapping: s.snapping,
     pxPerSecond,
     tempo: s.project.tempo,
+    timeSignature: s.project.timeSignature,
     currentTime: s.currentTime,
     otherClipBoundaries: bounds,
   }

@@ -10,13 +10,17 @@
 
 | 主题 | 目录 | 状态 |
 |---|---|---|
-| 基础架子（FastAPI + Vite） | [260621-project-bootstrap](260621-project-bootstrap/) | 已完成（未精验收） |
-| Electron 主体 + Arrange / Detail 双视图 | [260622-electron-arrange-detail](260622-electron-arrange-detail/) | 已完成（未精验收） |
-| 工程持久化 + Undo + 媒体浏览器 | [260623-persistence-undo-media](260623-persistence-undo-media/) | 已完成（未精验收） |
-| 单文件波形编辑器 | [260624-single-file-editor](260624-single-file-editor/) | 已完成（未精验收） |
-| MIDI + MusicXML + 录音 + 导出 | [260625-midi-mxml-record-export](260625-midi-mxml-record-export/) | 计划中（未开工） |
+| 基础架子（FastAPI + Vite） | [260621-project-bootstrap](260621-project-bootstrap/) | 历史（已被 L2 重构） |
+| Electron 主体 + Arrange / Detail 双视图 | [260622-electron-arrange-detail](260622-electron-arrange-detail/) | 已完成 |
+| 工程持久化 + Undo + 媒体浏览器 | [260623-persistence-undo-media](260623-persistence-undo-media/) | 已完成 |
+| 单文件波形编辑器 | [260624-single-file-editor](260624-single-file-editor/) | 已完成 |
+| MIDI + MusicXML + 录音 + 导出 | [260625-midi-mxml-record-export](260625-midi-mxml-record-export/) | 已完成 |
+| PianoRoll + 拍号 / 调号 / 节拍器 | [260625-pianoroll-and-tempo](260625-pianoroll-and-tempo/) | 已完成 |
+| Mixer + 乐器 | [260627-mixer-and-instruments](260627-mixer-and-instruments/) | 已完成 |
+| **M1 手工可用（当前）** | [../discuss/20261128-AI原生重构规划.md](../discuss/20261128-AI原生重构规划.md) | **进行中** |
 
-> L1~L4 都在 2026-06-22~24 之间集中完成，所以日期落在 260621~260624 区间。具体对话日期以 24 号为基准向前推。如需追溯，参考 [agent-transcripts](../../../../Users/zhuli/.cursor/projects/d-code-mondo/agent-transcripts/) 对话记录。
+> L1~L8 是 2026-06 期间的功能堆叠；2026-11 起转为 **M1 手工可用** 的收口阶段。
+> 验收清单只记录「人工走过」的项，未勾选不代表功能不存在。
 
 ## 全局验收
 

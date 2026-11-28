@@ -16,6 +16,7 @@ export const CMD = {
   FILE_IMPORT_MUSICXML: 'file:importMusicXml',
   FILE_EXPORT_SELECTION_WAV: 'file:exportSelectionWav',
   FILE_BOUNCE_WAV: 'file:bounceWav',
+  FILE_BOUNCE_MP3: 'file:bounceMp3',
   FILE_EXPORT_MIDI_SMF: 'file:exportMidiSmf',
   FILE_EXPORT_MUSICXML: 'file:exportMusicXml',
   FILE_PROJECT_SETTINGS: 'file:projectSettings',
@@ -43,7 +44,11 @@ export const CMD = {
   MULTITRACK_UNMUTE_ALL: 'multitrack:unmuteAll',
   MULTITRACK_UNSOLO_ALL: 'multitrack:unsoloAll',
   MULTITRACK_ARM: 'multitrack:arm',
-  MULTITRACK_MIXER: 'multitrack:mixer',
+  MULTITRACK_METRONOME: 'multitrack:metronome',
+
+  // Metronome
+  METRONOME_EDIT_PATTERN: 'metronome:editPattern',
+  METRONOME_SOUND_PREFIX: 'metronome:sound:',
 
   // Clip
   CLIP_RENAME: 'clip:rename',
@@ -52,6 +57,13 @@ export const CMD = {
   CLIP_PROPERTIES: 'clip:properties',
   CLIP_SPLIT_AT_PLAYHEAD: 'clip:splitAtPlayhead',
   CLIP_SPLIT_AT_SELECTION: 'clip:splitAtSelection',
+  CLIP_NUDGE_LEFT: 'clip:nudgeLeft',
+  CLIP_NUDGE_RIGHT: 'clip:nudgeRight',
+  CLIP_NUDGE_UP: 'clip:nudgeUp',
+  CLIP_NUDGE_DOWN: 'clip:nudgeDown',
+  CLIP_SPLIT_ALL_AT_PLAYHEAD: 'clip:splitAllAtPlayhead',
+  CLIP_RENDER_MIDI_TO_AUDIO: 'clip:renderMidiToAudio',
+  CLIP_CREATE_SAMPLER: 'clip:createSampler',
   CLIP_GROUP: 'clip:group',
   CLIP_UNGROUP: 'clip:ungroup',
   CLIP_LOCK: 'clip:lock',
@@ -65,6 +77,7 @@ export const CMD = {
   EFFECTS_BYPASS_ALL: 'effects:bypassAll',
   EFFECTS_REMOVE_ALL: 'effects:removeAll',
   EFFECTS_TOGGLE_RACK: 'effects:toggleRack',
+  EFFECTS_ANALYZE_MIX: 'effects:analyzeMix',
 
   // View
   VIEW_ZOOM_IN: 'view:zoomIn',
@@ -94,6 +107,12 @@ export const CMD = {
   HELP_SHORTCUTS: 'help:shortcuts',
   HELP_ABOUT: 'help:about',
   HELP_OPEN_LOGS: 'help:openLogs',
+  HELP_OPEN_USER_DATA: 'help:openUserData',
+
+  // AI Assistant
+  ASSISTANT_TOGGLE: 'assistant:toggle',
+  ASSISTANT_SETTINGS: 'assistant:settings',
+  ASSISTANT_CLEAR: 'assistant:clear',
 
   // Instruments (L7.1)
   INSTRUMENTS_PICK: 'instruments:pick',
@@ -112,7 +131,6 @@ export const CMD = {
   // View / Reverb Bus (L7.4)
   VIEW_SWITCH_ARRANGE: 'view:switchArrange',
   VIEW_SWITCH_DETAIL: 'view:switchDetail',
-  VIEW_SWITCH_MIXER: 'view:switchMixer',
   REVERB_BUS_TOGGLE: 'reverbBus:toggle',
 
   // Transport (L8.1)
@@ -134,6 +152,13 @@ export const CMD = {
   TRANSPORT_SET_KEY_D_MIN: 'transport:setKey-D-minor',
   TRANSPORT_SET_KEY_G_MIN: 'transport:setKey-G-minor',
   TRANSPORT_TOGGLE_METRONOME: 'transport:toggleMetronome',
+  TRANSPORT_TOGGLE_METRONOME_MUTE: 'transport:toggleMetronomeMute',
+  TRANSPORT_PLAY_PAUSE: 'transport:playPause',
+  TRANSPORT_STOP: 'transport:stop',
+  TRANSPORT_GO_START: 'transport:goStart',
+  TRANSPORT_GO_END: 'transport:goEnd',
+  TRANSPORT_PREV_EDGE: 'transport:prevEdge',
+  TRANSPORT_NEXT_EDGE: 'transport:nextEdge',
 
   // Piano Roll (L8.2 / L8.3)
   PIANOROLL_TOOL_SELECT: 'pianoRoll:toolSelect',

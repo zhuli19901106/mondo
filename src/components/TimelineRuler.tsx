@@ -29,10 +29,10 @@ export function TimelineRuler({ totalDuration, pxPerSecond, width, scrollLeft }:
     ctx.fillStyle = '#1f232a'
     ctx.fillRect(0, 0, width, cssHeight)
 
-    const targetTickPx = 80
-    const rawInterval = targetTickPx / pxPerSecond
-
-    const niceSteps = [0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600]
+    // 绝对时间刻度：秒 / 毫秒
+    const niceSteps = [0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600]
+    const targetPx = 80
+    const rawInterval = targetPx / pxPerSecond
     let interval = niceSteps[niceSteps.length - 1]!
     for (const s of niceSteps) {
       if (s >= rawInterval) {
@@ -41,29 +41,27 @@ export function TimelineRuler({ totalDuration, pxPerSecond, width, scrollLeft }:
       }
     }
 
+    const end = Math.min(totalDuration, width / pxPerSecond)
+    ctx.textBaseline = 'middle'
+    ctx.font = '10px -apple-system, "Segoe UI", sans-serif'
+
     ctx.strokeStyle = '#4a525f'
     ctx.fillStyle = '#a0a5b0'
-    ctx.font = '10px -apple-system, sans-serif'
-    ctx.textBaseline = 'middle'
-    ctx.lineWidth = 1
-
-    const end = Math.min(totalDuration, width / pxPerSecond)
-    for (let t = 0; t <= end + 0.001; t += interval) {
+    for (let t = 0; t <= end + 1e-6; t += interval) {
       const x = t * pxPerSecond
       ctx.beginPath()
-      ctx.moveTo(x + 0.5, cssHeight - 10)
+      ctx.moveTo(x + 0.5, cssHeight - 11)
       ctx.lineTo(x + 0.5, cssHeight)
       ctx.stroke()
-
-      const label = formatTime(t)
-      ctx.fillText(label, x + 4, 10)
+      ctx.fillText(formatAbsTime(t, interval), x + 4, 10)
     }
 
-    for (let t = 0; t <= end + 0.001; t += interval / 5) {
+    // 细分刻度
+    ctx.fillStyle = '#6c7280'
+    const minor = interval / 5
+    for (let t = 0; t <= end + 1e-6; t += minor) {
       const x = t * pxPerSecond
-      ctx.fillStyle = '#6c7280'
       ctx.fillRect(x, cssHeight - 4, 1, 3)
-      ctx.fillStyle = '#a0a5b0'
     }
   }, [totalDuration, pxPerSecond, width, scrollLeft])
 
@@ -72,7 +70,7 @@ export function TimelineRuler({ totalDuration, pxPerSecond, width, scrollLeft }:
     if (!canvas) return
     const rect = canvas.getBoundingClientRect()
     const xInCanvas = e.clientX - rect.left
-    const t = Math.max(0, xInCanvas / pxPerSecond)
+    const t = Math.max(0, (xInCanvas + scrollLeft) / pxPerSecond)
 
     const state = useProjectStore.getState()
     state.setCurrentTime(t)
@@ -81,11 +79,22 @@ export function TimelineRuler({ totalDuration, pxPerSecond, width, scrollLeft }:
     void getAudioEngine().seek(tracks, clips, t)
   }
 
-  return <canvas ref={ref} onClick={handleClick} style={{ cursor: 'pointer' }} />
+  return (
+    <canvas
+      ref={ref}
+      onClick={handleClick}
+      style={{
+        cursor: 'pointer',
+        transform: `translateX(${-scrollLeft}px)`,
+      }}
+    />
+  )
 }
 
-function formatTime(seconds: number): string {
-  if (seconds < 60) return `${seconds.toFixed(seconds < 10 ? 1 : 0)}s`
+function formatAbsTime(seconds: number, step: number): string {
+  if (step < 0.1) return `${Math.round(seconds * 1000)}ms`
+  if (step < 1) return `${seconds.toFixed(2)}s`
+  if (seconds < 60) return `${seconds.toFixed(0)}s`
   const m = Math.floor(seconds / 60)
   const s = Math.floor(seconds % 60)
   return `${m}:${s.toString().padStart(2, '0')}`

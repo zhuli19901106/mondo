@@ -45,10 +45,10 @@ export interface BuiltInInstrument {
 }
 
 export const BUILT_IN_INSTRUMENTS: BuiltInInstrument[] = [
-  { id: 'builtin-sine',     source: 'built-in:sine',     program: 80, name: 'Sine Lead',     waveform: 'sine' },
-  { id: 'builtin-square',   source: 'built-in:square',   program: 81, name: 'Square Lead',   waveform: 'square' },
-  { id: 'builtin-sawtooth', source: 'built-in:sawtooth', program: 82, name: 'Saw Lead',      waveform: 'sawtooth' },
-  { id: 'builtin-triangle', source: 'built-in:triangle', program: 83, name: 'Triangle Lead', waveform: 'triangle' },
+  { id: 'builtin-sine',     source: 'built-in:sine',     program: 80, name: '正弦主音', waveform: 'sine' },
+  { id: 'builtin-square',   source: 'built-in:square',   program: 81, name: '方波主音', waveform: 'square' },
+  { id: 'builtin-sawtooth', source: 'built-in:sawtooth', program: 82, name: '锯齿主音', waveform: 'sawtooth' },
+  { id: 'builtin-triangle', source: 'built-in:triangle', program: 83, name: '三角主音', waveform: 'triangle' },
 ]
 
 /**
@@ -190,6 +190,18 @@ export class SoundFontPlayer {
 
     src.connect(gain)
     gain.connect(dest)
+    src.onended = () => {
+      try {
+        src.disconnect()
+      } catch {
+        /* */
+      }
+      try {
+        gain.disconnect()
+      } catch {
+        /* */
+      }
+    }
     src.start(when)
     src.stop(when + note.durationSec + 0.06)
   }

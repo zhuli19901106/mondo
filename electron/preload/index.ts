@@ -4,9 +4,21 @@ import type {
   MediaBufferPayload,
   LoadResult,
   MediaListEntry,
+  MondoSettings,
+  MondoUserState,
   OpenFileResult,
   OpenMusicXmlResult,
   OpenMidiResult,
+  RecentProjectEntry,
+  ProjectTreeEntry,
+  ProjectEntryResult,
+  AiChatRequest,
+  AiConfigPatch,
+  AiStreamEvent,
+  AiModelListResult,
+  SkillEntry,
+  SkillContent,
+  AiSessionsPayload,
 } from '../../src/api/mondoApi'
 
 const api: MondoApi = {
@@ -23,6 +35,22 @@ const api: MondoApi = {
     ipcRenderer.invoke('project:save', dirPath, projectJson, mediaBuffers),
   loadProject: (dirPath: string): Promise<LoadResult> =>
     ipcRenderer.invoke('project:load', dirPath),
+  setProjectDir: (dirPath: string | null): Promise<boolean> =>
+    ipcRenderer.invoke('project:setDir', dirPath),
+  listProjectTree: (): Promise<ProjectTreeEntry[]> =>
+    ipcRenderer.invoke('project:tree'),
+  renameProjectEntry: (entryPath: string, newName: string): Promise<ProjectEntryResult> =>
+    ipcRenderer.invoke('project:entryRename', entryPath, newName),
+  deleteProjectEntry: (entryPath: string): Promise<ProjectEntryResult> =>
+    ipcRenderer.invoke('project:entryDelete', entryPath),
+  copyProjectEntry: (entryPath: string): Promise<ProjectEntryResult> =>
+    ipcRenderer.invoke('project:entryCopy', entryPath),
+  createProjectFolder: (name: string): Promise<ProjectEntryResult> =>
+    ipcRenderer.invoke('project:entryMkdir', name),
+  revealProjectEntry: (entryPath: string): Promise<boolean> =>
+    ipcRenderer.invoke('project:entryReveal', entryPath),
+  openProjectEntry: (entryPath: string): Promise<boolean> =>
+    ipcRenderer.invoke('project:entryOpen', entryPath),
   listMedia: (dirPath: string): Promise<MediaListEntry[]> =>
     ipcRenderer.invoke('fs:listMedia', dirPath),
   setTitle: (title: string): Promise<boolean> => ipcRenderer.invoke('app:setTitle', title),
@@ -35,6 +63,12 @@ const api: MondoApi = {
 
   saveWavDialog: (defaultName: string): Promise<string | null> =>
     ipcRenderer.invoke('dialog:saveWav', defaultName),
+  saveMp3Dialog: (defaultName: string): Promise<string | null> =>
+    ipcRenderer.invoke('dialog:saveMp3', defaultName),
+  encodeMp3: (wav: ArrayBuffer, bitrate = 192): Promise<ArrayBuffer> =>
+    ipcRenderer.invoke('audio:encodeMp3', wav, bitrate),
+  savePreviewMp3: (mp3: ArrayBuffer): Promise<string> =>
+    ipcRenderer.invoke('ai:savePreviewMp3', mp3),
   openMusicXmlDialog: (): Promise<OpenMusicXmlResult | null> =>
     ipcRenderer.invoke('dialog:openMusicXml'),
   saveMusicXmlDialog: (defaultName: string): Promise<string | null> =>
@@ -55,6 +89,38 @@ const api: MondoApi = {
     ipcRenderer.invoke('menu:setFavorites', ids),
   setMenuEnableSnapshot: (snapshot: string): Promise<boolean> =>
     ipcRenderer.invoke('menu:setEnableSnapshot', snapshot),
+
+  // 用户级状态（~/.mondo/state.json）
+  getUserState: (): Promise<MondoUserState> => ipcRenderer.invoke('user:getState'),
+  getRecentProjects: (): Promise<RecentProjectEntry[]> => ipcRenderer.invoke('user:getRecent'),
+  addRecentProject: (path: string): Promise<RecentProjectEntry[]> =>
+    ipcRenderer.invoke('user:addRecent', path),
+  clearRecentProjects: (): Promise<RecentProjectEntry[]> =>
+    ipcRenderer.invoke('user:clearRecent'),
+  setLastProject: (path: string | null): Promise<boolean> =>
+    ipcRenderer.invoke('user:setLastProject', path),
+  setUserSettings: (patch: Partial<MondoSettings>): Promise<MondoUserState> =>
+    ipcRenderer.invoke('user:setSettings', patch),
+  getMondoHome: (): Promise<string> => ipcRenderer.invoke('app:getMondoHome'),
+  openMondoHome: (): Promise<boolean> => ipcRenderer.invoke('shell:openMondoHome'),
+
+  // 内置 AI 助手
+  aiGetConfig: () => ipcRenderer.invoke('ai:getConfig'),
+  aiSaveConfig: (patch: AiConfigPatch) => ipcRenderer.invoke('ai:saveConfig', patch),
+  aiTestConnection: () => ipcRenderer.invoke('ai:test'),
+  aiListModels: (): Promise<AiModelListResult> => ipcRenderer.invoke('ai:listModels'),
+  skillsList: (): Promise<SkillEntry[]> => ipcRenderer.invoke('skills:list'),
+  skillsRead: (id: string): Promise<SkillContent | null> => ipcRenderer.invoke('skills:read', id),
+  aiChat: (request: AiChatRequest) => ipcRenderer.invoke('ai:chat', request),
+  aiAbort: (requestId: string) => ipcRenderer.invoke('ai:abort', requestId),
+  onAiEvent: (cb: (event: AiStreamEvent) => void) => {
+    const listener = (_e: unknown, event: AiStreamEvent) => cb(event)
+    ipcRenderer.on('ai:event', listener)
+    return () => ipcRenderer.removeListener('ai:event', listener)
+  },
+  aiLoadSessions: (): Promise<AiSessionsPayload> => ipcRenderer.invoke('ai:loadSessions'),
+  aiSaveSessions: (payload: AiSessionsPayload): Promise<boolean> =>
+    ipcRenderer.invoke('ai:saveSessions', payload),
 
   // L6.6 Window / Help
   newWindow: (): Promise<boolean> => ipcRenderer.invoke('window:newProject'),

@@ -1,24 +1,45 @@
-import { AnyClip, AudioClip, AudioTrack, isAudioClip, isMidiClip, type TimeSignature } from './Clip'
-import { getSynthEngine, DEFAULT_SYNTH } from './SynthEngine'
-import { buildEffectChain, type EffectNode } from './effects'
-import { SoundFontPlayer, resolveBuiltInSynthParams, loadSf2, type SoundFont } from './SoundFontLoader'
-
-interface TrackNodes {
-  gain: GainNode
-  panner: StereoPannerNode
-  analyser: AnalyserNode
-  muted: boolean
-  solo: boolean
-  /** L6 effect chain：source → chain.input → chain.output → trackNodes.gain */
-  effectNodes: EffectNode[]
-  effectInput: AudioNode | null
-  effectOutput: AudioNode | null
-}
+import {
+  AnyClip,
+  AudioClip,
+  AudioTrack,
+  isAudioClip,
+  isMidiClip,
+  type MidiClip,
+  type MidiNote,
+  type TimeSignature,
+} from './Clip'
+import { getSynthEngine, DEFAULT_SYNTH, type SynthParams } from './SynthEngine'
+import { triggerSampleNote } from './Sampler'
+import {
+  SoundFontPlayer,
+  resolveBuiltInSynthParams,
+  loadSf2,
+  type SoundFont,
+} from './SoundFontLoader'
+import {
+  applyClipFade,
+  buildMasterGraph,
+  buildReverbGraph,
+  buildTrackGraph,
+  computeTrackGain,
+  projectEndSec,
+  type ReverbGraph,
+  type TrackGraph,
+} from './graph'
+import { metronomeClicks, transportPosition } from './transportMath'
+import {
+  defaultMetronomePattern,
+  metronomeBeatsPerBar,
+  METRONOME_SOUND_SPECS,
+  type MetronomeAccent,
+  type MetronomeSettings,
+  type MetronomeSoundId,
+} from './Metronome'
 
 interface ActiveSource {
   source: AudioBufferSourceNode
   clipGain: GainNode
-  clip: AudioClip
+  clipId: string
   trackId: string
 }
 
@@ -27,33 +48,67 @@ interface LoadedBuffer {
   name: string
 }
 
+export interface PlayOptions {
+  tempoBpm?: number
+  timeSig?: TimeSignature
+  loopStart?: number | null
+  loopEnd?: number | null
+}
+
+const SCHEDULE_AHEAD_SEC = 2
+const LOOP_TICK_MS = 250
+const START_DELAY_SEC = 0.08
+
 class AudioEngine {
   private ctx: AudioContext | null = null
-  private masterGain: GainNode | null = null
-  private masterAnalyser: AnalyserNode | null = null
-  private trackNodes = new Map<string, TrackNodes>()
-  private active = new Map<string, ActiveSource>()
+  private master: ReturnType<typeof buildMasterGraph> | null = null
+  private trackNodes = new Map<string, TrackGraph>()
+  private active = new Map<string, ActiveSource[]>()
+  private midiClipGains = new Map<string, GainNode[]>()
   private buffers = new Map<string, LoadedBuffer>()
-  /** L7: 用户加载的 SoundFont 缓存（key = instrument.source） */
   private sfCache = new Map<string, SoundFont>()
-  /** L7: Reverb Bus */
-  private reverbConvolver: ConvolverNode | null = null
-  private reverbInput: GainNode | null = null
-  private reverbLevel: GainNode | null = null
+  private effectSignatures = new Map<string, string>()
+
+  private reverb: ReverbGraph | null = null
   private reverbEnabled = true
-  private trackSendNodes = new Map<string, GainNode>()
-  /** L8: Metronome bus —— 独立于主输出，方便静音 */
+  private reverbLevel = 0.5
+
   private metronomeBus: GainNode | null = null
   private metronomeEnabled = false
+  private metronomePattern: MetronomeAccent[] = defaultMetronomePattern('4/4')
+  private metronomeSound: MetronomeSoundId = 'beep'
+  private metronomeGain = 0.6
+
+  private masterGainValue = 1
+  private trackSendAmounts = new Map<string, number>()
 
   private startCtxTime = 0
-  private projectOffset = 0
+  private startProjectTime = 0
+  private lastPosition = 0
   private playing = false
   private paused = false
-  private pausedAtProjectTime = 0
+  private pausedAt = 0
   private _hasEnded = false
+
   private endTimer: number | null = null
-  // L4：play 结束时（自然结束 / 强制 stop / playRange 到点）调用
+  private loopTimer: number | null = null
+  private metronomeTimer: number | null = null
+  private rollingMetronome = false
+  private nextMetronomeProject = 0
+  private playbackEndProject: number | null = null
+  private nextLoopCtx = 0
+  private loopStart = 0
+  private loopEnd = 0
+  private loopLen = 0
+
+  private scrubSource: AudioBufferSourceNode | null = null
+  private scrubGain: GainNode | null = null
+  private clickNodes = new Set<OscillatorNode>()
+  private clickBuffers = new Set<AudioBufferSourceNode>()
+
+  private tracksSnapshot: AudioTrack[] = []
+  private clipsSnapshot: AnyClip[] = []
+  private lastPlayOpts: PlayOptions = {}
   private _onEndedListener: (() => void) | null = null
 
   get isPlaying(): boolean {
@@ -78,148 +133,286 @@ class AudioEngine {
       window.AudioContext ||
       (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
     this.ctx = new Ctx({ latencyHint: 'interactive' })
-    this.masterGain = this.ctx.createGain()
-    this.masterGain.gain.value = 1
-    this.masterAnalyser = this.ctx.createAnalyser()
-    this.masterAnalyser.fftSize = 1024
-    this.masterGain.connect(this.masterAnalyser)
-    this.masterAnalyser.connect(this.ctx.destination)
-    // L8: Metronome bus —— 接在 masterAnalyser 之前，关闭时只把 gain 拉到 0
+    this.master = buildMasterGraph(this.ctx, this.ctx.destination, this.masterGainValue)
     this.metronomeBus = this.ctx.createGain()
-    this.metronomeBus.gain.value = this.metronomeEnabled ? 0.6 : 0
-    this.metronomeBus.connect(this.masterGain)
-    // L7: 初始化 Reverb Bus
-    this.initReverbBus()
+    this.metronomeBus.gain.value = this.metronomeEnabled ? this.metronomeGain : 0
+    this.metronomeBus.connect(this.master.gain)
+    this.reverb = buildReverbGraph(
+      this.ctx,
+      this.master.gain,
+      this.reverbLevel,
+      this.reverbEnabled,
+    )
     return this.ctx
   }
 
-  /** L7: 合成指数衰减 impulse response（1 秒） */
-  private buildImpulseResponse(ctx: BaseAudioContext, durationSec = 1, decay = 4): AudioBuffer {
-    const rate = ctx.sampleRate
-    const length = rate * durationSec
-    const buf = ctx.createBuffer(2, length, rate)
-    for (let ch = 0; ch < 2; ch++) {
-      const data = buf.getChannelData(ch)
-      for (let i = 0; i < length; i++) {
-        const t = i / length
-        data[i] = (Math.random() * 2 - 1) * Math.pow(1 - t, decay)
-      }
-    }
-    return buf
-  }
-
-  /** L7: 初始化 Reverb Bus（合成 IR + ConvolverNode + Level GainNode） */
+  // ===== Reverb =====
   initReverbBus(level = 0.5): void {
-    if (!this.ctx || !this.masterGain) return
-    if (this.reverbConvolver) return
-    this.reverbConvolver = this.ctx.createConvolver()
-    this.reverbConvolver.buffer = this.buildImpulseResponse(this.ctx, 1, 4)
-    this.reverbInput = this.ctx.createGain()
-    this.reverbInput.gain.value = 1
-    this.reverbLevel = this.ctx.createGain()
-    this.reverbLevel.gain.value = level
-    this.reverbInput.connect(this.reverbConvolver)
-    this.reverbConvolver.connect(this.reverbLevel)
-    this.reverbLevel.connect(this.masterGain)
-  }
-
-  /** L7: 设置单轨 Send 量（0~1） */
-  setTrackSend(trackId: string, amount: number): void {
-    if (!this.ctx) return
-    if (!this.reverbConvolver) this.initReverbBus()
-    let send = this.trackSendNodes.get(trackId)
-    if (!send) {
-      send = this.ctx.createGain()
-      send.gain.value = 0
-      const nodes = this.trackNodes.get(trackId)
-      if (nodes) {
-        nodes.effectOutput?.connect(send)
-        this.trackSendNodes.set(trackId, send)
-        send.connect(this.reverbInput!)
-      } else {
-        return
-      }
+    this.reverbLevel = level
+    if (!this.ctx || !this.master) return
+    if (!this.reverb) {
+      this.reverb = buildReverbGraph(this.ctx, this.master.gain, level, this.reverbEnabled)
     }
-    send.gain.setTargetAtTime(amount, this.ctx.currentTime, 0.01)
   }
 
-  /** L7: Reverb Bus 总开关 */
+  setTrackSend(trackId: string, amount: number): void {
+    this.trackSendAmounts.set(trackId, amount)
+    const graph = this.trackNodes.get(trackId)
+    if (!graph || !this.ctx || !this.reverb) return
+    const send = this.getOrCreateSend(trackId, graph)
+    if (send) send.gain.setTargetAtTime(amount, this.ctx.currentTime, 0.01)
+  }
+
+  private getOrCreateSend(trackId: string, graph: TrackGraph): GainNode | null {
+    if (!this.ctx || !this.reverb) return null
+    const existing = this.sendNodes.get(trackId)
+    if (existing) return existing
+    const send = this.ctx.createGain()
+    const amount = this.trackSendAmounts.get(trackId) ?? 0
+    send.gain.value = amount
+    graph.analyser.connect(send)
+    send.connect(this.reverb.input)
+    this.sendNodes.set(trackId, send)
+    return send
+  }
+
+  private sendNodes = new Map<string, GainNode>()
+
   setReverbBusEnabled(enabled: boolean): void {
     this.reverbEnabled = enabled
-    if (!this.reverbLevel || !this.ctx) return
-    this.reverbLevel.gain.setTargetAtTime(enabled ? 1 : 0, this.ctx.currentTime, 0.01)
+    if (!this.reverb) return
+    this.reverb.setEnabled(enabled, this.reverbLevel)
   }
 
-  /** L7: Reverb Bus 全局电平 */
   setReverbBusLevel(level: number): void {
-    if (!this.reverbLevel || !this.ctx) return
-    this.reverbLevel.gain.setTargetAtTime(level, this.ctx.currentTime, 0.01)
+    this.reverbLevel = level
+    if (!this.reverb) return
+    this.reverb.setLevel(level)
+    this.reverb.setEnabled(this.reverbEnabled, level)
   }
 
-  /** L8: Metronome 总开关 */
+  setMasterGain(value: number): void {
+    this.masterGainValue = Math.max(0, Math.min(4, value))
+    if (!this.master || !this.ctx) return
+    this.master.gain.gain.setTargetAtTime(this.masterGainValue, this.ctx.currentTime, 0.01)
+  }
+
+  getMasterGain(): number {
+    return this.masterGainValue
+  }
+
+  // ===== Metronome =====
+  setMetronomeConfig(settings: MetronomeSettings): void {
+    const wasEnabled = this.metronomeEnabled
+    this.metronomeEnabled = settings.enabled
+    this.metronomePattern = settings.pattern.length
+      ? settings.pattern
+      : defaultMetronomePattern('4/4')
+    this.metronomeSound = settings.sound
+    this.metronomeGain = Math.max(0, Math.min(1.5, settings.gain))
+    if (this.metronomeBus && this.ctx) {
+      this.metronomeBus.gain.setTargetAtTime(
+        this.metronomeEnabled ? this.metronomeGain : 0,
+        this.ctx.currentTime,
+        0.01,
+      )
+    }
+    if (!this.playing || !this.rollingMetronome) return
+    if (this.metronomeEnabled) {
+      if (!wasEnabled || this.metronomeTimer === null) {
+        this.startRollingMetronome(this.lastPlayOpts)
+      }
+    } else if (this.metronomeTimer !== null) {
+      clearInterval(this.metronomeTimer)
+      this.metronomeTimer = null
+    }
+  }
+
   setMetronomeEnabled(enabled: boolean): void {
-    this.metronomeEnabled = enabled
-    if (!this.metronomeBus) return
-    this.metronomeBus.gain.setTargetAtTime(enabled ? 0.6 : 0, this.ctx?.currentTime ?? 0, 0.01)
+    this.setMetronomeConfig({
+      enabled,
+      pattern: this.metronomePattern,
+      sound: this.metronomeSound,
+      gain: this.metronomeGain,
+    })
+  }
+
+  /** 立即（或指定 ctx 时间）播一声节拍，用于录音预备拍。 */
+  playClickAt(when?: number, strong = true, viaMetronomeBus = false): void {
+    if (!this.ctx) return
+    const at = when ?? this.ctx.currentTime
+    const osc = this.ctx.createOscillator()
+    const g = this.ctx.createGain()
+    osc.type = strong ? 'square' : 'sine'
+    osc.frequency.value = strong ? 1000 : 800
+    const peak = strong ? 0.4 : 0.2
+    g.gain.setValueAtTime(peak, at)
+    g.gain.exponentialRampToValueAtTime(0.001, at + 0.04)
+    const dest = viaMetronomeBus
+      ? this.metronomeBus ?? this.master?.gain ?? this.ctx.destination
+      : this.master?.gain ?? this.ctx.destination
+    osc.connect(g).connect(dest)
+    this.clickNodes.add(osc)
+    osc.onended = () => {
+      this.clickNodes.delete(osc)
+      try {
+        osc.disconnect()
+      } catch {
+        /* */
+      }
+      try {
+        g.disconnect()
+      } catch {
+        /* */
+      }
+    }
+    osc.start(at)
+    osc.stop(at + 0.06)
+  }
+
+  /** 采样乐器试听：按轨道当前的 sampler 设置触发一个音。 */
+  previewSamplerNote(track: AudioTrack, pitch: number, durationSec = 0.5): void {
+    const sampler = track.sampler
+    if (!sampler) return
+    const ctx = this.ensureContext()
+    if (ctx.state === 'suspended') void ctx.resume()
+    const buffer = this.getBuffer(sampler.sampleMediaId ?? sampler.sampleFile)
+    if (!buffer) return
+    const dest = ctx.createGain()
+    dest.gain.value = 1
+    dest.connect(this.master?.gain ?? ctx.destination)
+    triggerSampleNote(ctx, dest, buffer, sampler, {
+      pitch,
+      velocity: 110,
+      when: ctx.currentTime + 0.02,
+      durationSec,
+    })
+    window.setTimeout(() => {
+      try {
+        dest.disconnect()
+      } catch {
+        /* ignore */
+      }
+    }, (durationSec + sampler.release + 0.5) * 1000)
   }
 
   /**
-   * L8: 编辑 MIDI clip 时调用，更新内部缓存。
-   * v1 简化：仅在 playing 时重建该 clip 的 OSC 调度。
-   * 不在 playing 时，notes 已经写到 store，下次 play() 用新值。
+   * 试听节拍器音色：按当前速度和拍号连续播放几拍。
+   * 走独立的临时 bus，不改变工程里的节拍器音量/开关。
    */
-  updateMidiClip(trackId: string, clipId: string, notes: import('./Clip').MidiNote[], duration: number): void {
-    if (!this.playing) return
-    // v1 简化：杀掉 active 中该 clip 的 source（midiclip 当前不在 active 里，no-op）；
-    // 同时记下来，下次 scheduleMidi 重新算 OSC
-    void trackId
-    void clipId
-    void notes
-    void duration
-  }
-
-  /** L8: 在 [fromTime, toTime] 区间按 tempo + 拍号排程节拍器 click */
-  scheduleMetronomeClicks(
-    fromTime: number,
-    toTime: number,
+  previewMetronomeSound(
+    sound: MetronomeSoundId,
+    gain: number,
     tempoBpm: number,
-    timeSig: TimeSignature,
+    timeSignature: string,
+    seconds = 3,
   ): void {
-    if (!this.metronomeEnabled || !this.ctx || !this.metronomeBus) return
-    if (tempoBpm <= 0 || toTime <= fromTime) return
-    const ctx = this.ctx
-    const secPerBeat = 60 / tempoBpm
-    // 6/8 按 8 分音符间隔；其他拍号按 1/4 音符
-    const interval = timeSig === '6/8' ? secPerBeat / 2 : secPerBeat
-    const beatsPerBar = parseInt(timeSig.split('/')[0] ?? '4', 10)
-    const isStrong = (idxInBar: number): boolean => {
-      if (timeSig === '6/8') return idxInBar === 0 || idxInBar === 3
-      return idxInBar === 0
+    const ctx = this.ensureContext()
+    if (ctx.state === 'suspended') void ctx.resume()
+    const dest = ctx.createGain()
+    dest.gain.value = Math.max(0, Math.min(1.5, gain))
+    dest.connect(this.master?.gain ?? ctx.destination)
+    const tempo = tempoBpm > 0 ? tempoBpm : 120
+    const beats = metronomeBeatsPerBar(timeSignature)
+    const interval = timeSignature === '6/8' ? 60 / tempo / 2 : 60 / tempo
+    const count = Math.max(1, Math.min(24, Math.ceil(seconds / interval)))
+    const start = ctx.currentTime + 0.06
+    for (let i = 0; i < count; i++) {
+      this.playMetronomeClick(start + i * interval, i % beats === 0 ? 'strong' : 'weak', sound, dest)
     }
-    const startAt = ctx.currentTime + 0.05
-    const totalSec = toTime - fromTime
-    const totalClicks = Math.ceil(totalSec / interval)
-    for (let i = 0; i < totalClicks; i++) {
-      const sec = fromTime + i * interval
-      if (sec < fromTime) continue
-      const when = startAt + (sec - fromTime)
-      const idxInBar = i % beatsPerBar
-      const strong = isStrong(idxInBar)
-      const osc = ctx.createOscillator()
-      const g = ctx.createGain()
-      osc.type = strong ? 'square' : 'sine'
-      osc.frequency.value = strong ? 1000 : 800
-      const peak = strong ? 0.4 : 0.2
-      g.gain.setValueAtTime(peak, when)
-      g.gain.exponentialRampToValueAtTime(0.001, when + 0.04)
-      osc.connect(g).connect(this.metronomeBus)
-      osc.start(when)
-      osc.stop(when + 0.06)
+    window.setTimeout(() => {
+      try {
+        dest.disconnect()
+      } catch {
+        /* ignore */
+      }
+    }, (count * interval + 0.6) * 1000)
+  }
+
+  // ===== Scrub preview =====
+  /**
+   * 播放头拖动时的小段试听。只发 60-80ms 的片段，不进入 transport 调度。
+   * 会先停掉上一段，避免快速拖动时叠音。
+   */
+  scrubAt(tracks: AudioTrack[], clips: AnyClip[], time: number, durationSec = 0.08): void {
+    const ctx = this.ensureContext()
+    this.stopScrub()
+    const trackMap = new Map(tracks.map((t) => [t.id, t]))
+    for (const clip of clips) {
+      if (!isAudioClip(clip)) continue
+      const start = clip.startTime
+      const end = clip.startTime + clip.duration
+      if (time < start || time >= end) continue
+      const track = trackMap.get(clip.trackId)
+      if (!track || computeTrackGain(track, tracks) <= 0) continue
+      const buffer = clip.buffer ?? this.getBuffer(clip.filePath)
+      if (!buffer) continue
+      const offset = clip.offset + (time - clip.startTime)
+      if (offset < 0 || offset >= buffer.duration) continue
+      const playDuration = Math.min(durationSec, buffer.duration - offset)
+      if (playDuration <= 0.002) continue
+
+      const source = ctx.createBufferSource()
+      source.buffer = buffer
+      const gain = ctx.createGain()
+      source.connect(gain)
+      gain.connect(this.master?.gain ?? ctx.destination)
+      const now = ctx.currentTime
+      const level = 0.22
+      gain.gain.setValueAtTime(0, now)
+      gain.gain.linearRampToValueAtTime(level, now + 0.004)
+      gain.gain.setValueAtTime(level, now + Math.max(0.005, playDuration - 0.006))
+      gain.gain.linearRampToValueAtTime(0, now + playDuration)
+      source.start(now, offset, playDuration)
+      source.onended = () => {
+        try {
+          source.disconnect()
+        } catch {
+          /* */
+        }
+        try {
+          gain.disconnect()
+        } catch {
+          /* */
+        }
+        if (this.scrubSource === source) {
+          this.scrubSource = null
+          this.scrubGain = null
+        }
+      }
+      this.scrubSource = source
+      this.scrubGain = gain
+      return
     }
   }
 
+  stopScrub(): void {
+    if (this.scrubSource) {
+      try {
+        this.scrubSource.stop()
+      } catch {
+        /* */
+      }
+      try {
+        this.scrubSource.disconnect()
+      } catch {
+        /* */
+      }
+      this.scrubSource = null
+    }
+    if (this.scrubGain) {
+      try {
+        this.scrubGain.disconnect()
+      } catch {
+        /* */
+      }
+      this.scrubGain = null
+    }
+  }
+
+  // ===== Analysers / buffers =====
   getMasterAnalyser(): AnalyserNode | null {
-    return this.masterAnalyser
+    return this.master?.analyser ?? null
   }
 
   getTrackAnalyser(trackId: string): AnalyserNode | null {
@@ -250,15 +443,10 @@ class AudioEngine {
     this.buffers.delete(key)
   }
 
-  /** L7: 加载 SF2 文件到缓存。sourceKey 形如 'file:MyLib.sf2' */
   async loadInstrumentFile(sourceKey: string, absPath: string): Promise<void> {
     const ctx = this.ensureContext()
     const buf = await fetch(absPath).then((r) => r.arrayBuffer()).catch(() => null)
-    if (!buf) {
-      // fallback: 从文件系统读取（electron 主进程）
-      // 这里暂未启用 IPC，由 caller 自行处理；保留接口
-      throw new Error('loadInstrumentFile: failed to fetch ' + absPath)
-    }
+    if (!buf) throw new Error('loadInstrumentFile: failed to fetch ' + absPath)
     const sf = await loadSf2(ctx, buf)
     this.sfCache.set(sourceKey, sf)
   }
@@ -272,63 +460,45 @@ class AudioEngine {
     return this.sfCache.get(source) ?? null
   }
 
-  /** 手动注入已加载的 SF（供 main 进程加载后的 preload 桥接使用） */
   setInstrument(sourceKey: string, sf: SoundFont): void {
     this.sfCache.set(sourceKey, sf)
   }
 
-  private getOrCreateTrackNodes(track: AudioTrack): TrackNodes {
+  // ===== Track graph =====
+  private getOrCreateTrackGraph(track: AudioTrack): TrackGraph {
     const ctx = this.ensureContext()
-    let nodes = this.trackNodes.get(track.id)
-    if (nodes) return nodes
-    const gain = ctx.createGain()
-    gain.gain.value = track.gain
-    const panner = ctx.createStereoPanner()
-    panner.pan.value = track.pan
-    const analyser = ctx.createAnalyser()
-    analyser.fftSize = 1024
-    analyser.smoothingTimeConstant = 0.6
-    gain.connect(panner)
-    panner.connect(analyser)
-    analyser.connect(this.masterGain!)
-    // L6 effect chain：source → effect chain → track gain
-    const chain = buildEffectChain(ctx, track.effects ?? [])
-    nodes = {
-      gain,
-      panner,
-      analyser,
-      muted: track.muted,
-      solo: track.solo,
-      effectNodes: chain.nodes,
-      effectInput: chain.input,
-      effectOutput: chain.output,
+    let graph = this.trackNodes.get(track.id)
+    if (graph) return graph
+    graph = buildTrackGraph(ctx, track, this.tracksSnapshot, this.master!.gain)
+    this.trackNodes.set(track.id, graph)
+    if (track.sends?.reverb !== undefined) {
+      this.trackSendAmounts.set(track.id, track.sends.reverb)
     }
-    this.trackNodes.set(track.id, nodes)
-    return nodes
+    this.getOrCreateSend(track.id, graph)
+    return graph
   }
 
-  /** L6: 当 track.effects 改变时调用此方法，重建 effect chain */
   rebuildEffects(track: AudioTrack): void {
-    const ctx = this.ctx
-    if (!ctx) return
-    const existing = this.trackNodes.get(track.id)
-    if (!existing) {
-      this.getOrCreateTrackNodes(track)
+    if (!this.ctx) return
+    const graph = this.trackNodes.get(track.id)
+    if (!graph) {
+      this.getOrCreateTrackGraph(track)
       return
     }
-    // 释放旧 nodes
-    for (const n of existing.effectNodes) n.dispose()
-    const chain = buildEffectChain(ctx, track.effects ?? [])
-    existing.effectNodes = chain.nodes
-    existing.effectInput = chain.input
-    existing.effectOutput = chain.output
+    const signature = JSON.stringify(track.effects ?? [])
+    if (this.effectSignatures.get(track.id) === signature) {
+      // 结构没变，只同步参数，避免每次播放都重建整条效果链
+      this.syncEffectParams(track)
+      return
+    }
+    graph.rebuildEffects(track.effects ?? [])
+    this.effectSignatures.set(track.id, signature)
   }
 
-  /** L6: 当 effect param 变化时即时同步节点 */
   syncEffectParams(track: AudioTrack): void {
-    const existing = this.trackNodes.get(track.id)
-    if (!existing) return
-    const map = new Map(existing.effectNodes.map((n) => [n.instance.id, n]))
+    const graph = this.trackNodes.get(track.id)
+    if (!graph) return
+    const map = new Map(graph.effects.map((n) => [n.instance.id, n]))
     for (const inst of track.effects ?? []) {
       if (!inst.enabled) continue
       const node = map.get(inst.id)
@@ -338,242 +508,729 @@ class AudioEngine {
 
   applyTrackState(track: AudioTrack): void {
     if (!this.ctx) return
-    const nodes = this.getOrCreateTrackNodes(track)
-    const ctxTime = this.ctx.currentTime
-    nodes.gain.gain.cancelScheduledValues(ctxTime)
-    nodes.gain.gain.setTargetAtTime(this.computeTrackGain(track), ctxTime, 0.01)
-    nodes.panner.pan.setTargetAtTime(track.pan, ctxTime, 0.01)
-    nodes.muted = track.muted
-    nodes.solo = track.solo
+    const graph = this.getOrCreateTrackGraph(track)
+    const t = this.ctx.currentTime
+    graph.gain.gain.cancelScheduledValues(t)
+    graph.gain.gain.setTargetAtTime(
+      computeTrackGain(track, this.tracksSnapshot.length ? this.tracksSnapshot : [track]),
+      t,
+      0.01,
+    )
+    graph.panner.pan.setTargetAtTime(track.pan, t, 0.01)
   }
 
-  private computeTrackGain(track: AudioTrack, allTracks?: AudioTrack[]): number {
-    if (track.muted) return 0
-    const tracks = allTracks ?? []
-    const anySolo = tracks.some((t) => t.solo)
-    if (anySolo && !track.solo) return 0
-    return track.gain
-  }
-
-  private recomputeAllTrackGains(tracks: AudioTrack[]): void {
+  private applyAllTrackGains(tracks: AudioTrack[]): void {
     if (!this.ctx) return
     for (const track of tracks) {
-      const nodes = this.trackNodes.get(track.id)
-      if (!nodes) continue
-      const ctxTime = this.ctx.currentTime
-      nodes.gain.gain.cancelScheduledValues(ctxTime)
-      nodes.gain.gain.setTargetAtTime(this.computeTrackGain(track, tracks), ctxTime, 0.01)
-      nodes.muted = track.muted
-      nodes.solo = track.solo
+      const graph = this.trackNodes.get(track.id)
+      if (!graph) continue
+      const t = this.ctx.currentTime
+      graph.gain.gain.cancelScheduledValues(t)
+      graph.gain.gain.setTargetAtTime(computeTrackGain(track, tracks), t, 0.01)
+      graph.panner.pan.setTargetAtTime(track.pan, t, 0.01)
     }
   }
 
+  // ===== Transport =====
   async play(
     tracks: AudioTrack[],
     clips: AnyClip[],
     fromTime: number,
-    opts?: { tempoBpm?: number; timeSig?: TimeSignature },
+    opts?: PlayOptions,
   ): Promise<void> {
     const ctx = this.ensureContext()
     if (ctx.state === 'suspended') await ctx.resume()
 
-    this.stop()
+    this.stopInternal(false)
+    this.tracksSnapshot = tracks
+    this.clipsSnapshot = clips
+    this.lastPlayOpts = opts ?? {}
+    const playOpts = this.lastPlayOpts
 
-    const trackMap = new Map(tracks.map((t) => [t.id, t]))
-    const soloed = tracks.some((t) => t.solo)
-
+    this.setMasterGain(this.masterGainValue)
+    this.pruneTrackGraphs(tracks)
     for (const track of tracks) {
-      const nodes = this.getOrCreateTrackNodes(track)
-      nodes.gain.gain.value = this.computeTrackGain(track, tracks)
-      nodes.panner.pan.value = track.pan
-    }
-
-    const startAt = ctx.currentTime + 0.08
-    // L5.9: 按 kind 分流：audio -> source node；midi -> synth.triggerNote
-    const visibleClips = clips.filter(
-      (c) => c.startTime + c.duration > fromTime,
-    )
-
-    let maxEnd = 0
-    const synth = getSynthEngine()
-
-    for (const clip of visibleClips) {
-      const track = trackMap.get(clip.trackId)
-      if (!track) continue
-      if (track.muted) continue
-      if (soloed && !track.solo) continue
-
-      const trackNodes = this.getOrCreateTrackNodes(track)
-      const clipStartInProject = clip.startTime
-      const clipEnd = clipStartInProject + clip.duration
-      if (clipEnd > maxEnd) maxEnd = clipEnd
-
-      if (isAudioClip(clip)) {
-        if (!clip.buffer) continue
-        const source = ctx.createBufferSource()
-        source.buffer = clip.buffer
-        const clipGain = ctx.createGain()
-        clipGain.gain.value = clip.gain
-        source.connect(clipGain)
-        // L6: 接进 effect chain；没有 effect 时直通到 trackNodes.gain
-        if (trackNodes.effectInput) {
-          clipGain.connect(trackNodes.effectInput)
-        } else {
-          clipGain.connect(trackNodes.gain)
-        }
-
-        let when = startAt
-        let offsetInBuffer = clip.offset
-        let playDuration = clip.duration
-        if (fromTime >= clipEnd) continue
-        if (fromTime > clipStartInProject) {
-          offsetInBuffer = clip.offset + (fromTime - clipStartInProject)
-          playDuration = clipEnd - fromTime
-        } else {
-          when = startAt + (clipStartInProject - fromTime)
-        }
-        source.start(when, offsetInBuffer, playDuration)
-        this.active.set(clip.id, { source, clipGain, clip, trackId: track.id })
-      } else if (isMidiClip(clip)) {
-        // 调度 clip 内每个 note
-        const dest = trackNodes.effectInput ?? trackNodes.gain
-        // L7: 根据 track.instrument 切换触发路径
-        let sfPlayer: SoundFontPlayer | null = null
-        let builtinParams = DEFAULT_SYNTH
-        if (track.instrument) {
-          if (track.instrument.source.startsWith('built-in:')) {
-            const p = resolveBuiltInSynthParams(track.instrument.source)
-            if (p) builtinParams = p
-          } else {
-            const sf = this.sfCache.get(track.instrument.source)
-            if (sf) sfPlayer = new SoundFontPlayer(sf)
-          }
-        }
-        for (const note of clip.notes) {
-          const absoluteStart = clip.startTime + note.startSec
-          if (absoluteStart < fromTime) continue
-          const when = startAt + (absoluteStart - fromTime)
-          if (sfPlayer) {
-            sfPlayer.triggerNote(ctx, dest, note, when, { program: track.instrument?.program ?? 0 })
-          } else {
-            synth.triggerNote(ctx, dest, note, when, builtinParams)
-          }
-        }
-        // midi clip 在 active 里也占个位（不调度 source，但要 endTimer 知道它的存在）
-        // 简化：不放 active，因为 midi 用 osc.onended 自动结束
+      const graph = this.getOrCreateTrackGraph(track)
+      this.rebuildEffects(track)
+      if (track.sends?.reverb !== undefined) {
+        this.trackSendAmounts.set(track.id, track.sends.reverb)
       }
+      this.getOrCreateSend(track.id, graph)
     }
+    this.applyAllTrackGains(tracks)
 
+    const maxEnd = projectEndSec(clips)
+    const startAt = ctx.currentTime + START_DELAY_SEC
     this.startCtxTime = startAt
-    this.projectOffset = fromTime
+    this.startProjectTime = Math.max(0, fromTime)
+    this.lastPosition = this.startProjectTime
+    this._hasEnded = false
     this.playing = true
     this.paused = false
-    this._hasEnded = false
 
-    // L8: 排程节拍器
-    if (opts?.tempoBpm && opts?.timeSig && maxEnd > fromTime) {
-      this.scheduleMetronomeClicks(fromTime, maxEnd, opts.tempoBpm, opts.timeSig)
-    }
+    const loopStart = playOpts.loopStart ?? null
+    const loopEnd = playOpts.loopEnd ?? null
+    const loopActive =
+      loopStart !== null &&
+      loopEnd !== null &&
+      loopEnd - loopStart >= 0.05 &&
+      this.startProjectTime < loopEnd
 
-    const totalProjectDuration = maxEnd - fromTime
-    if (totalProjectDuration > 0) {
-      this.endTimer = window.setTimeout(
-        () => {
-          this._hasEnded = true
-          this.playing = false
-          this.notifyEnded()
-        },
-        Math.max(50, (totalProjectDuration + 0.1) * 1000),
-      )
+    if (loopActive) {
+      this.loopStart = loopStart
+      this.loopEnd = loopEnd
+      this.loopLen = loopEnd - loopStart
+      this.rollingMetronome = false
+      this.playbackEndProject = null
+      this.scheduleWindow(this.startProjectTime, loopEnd, startAt, playOpts, true)
+      this.nextLoopCtx = startAt + (loopEnd - this.startProjectTime)
+      this.topUpLoop(playOpts)
+      this.loopTimer = window.setInterval(() => this.topUpLoop(playOpts), LOOP_TICK_MS)
     } else {
-      this._hasEnded = true
-      this.playing = false
-      this.notifyEnded()
+      this.loopStart = 0
+      this.loopEnd = 0
+      this.loopLen = 0
+      this.rollingMetronome = true
+      this.playbackEndProject = maxEnd > this.startProjectTime ? maxEnd : null
+      const total = maxEnd - this.startProjectTime
+      if (maxEnd > this.startProjectTime) {
+        // 音频 / MIDI 一次排到工程末尾；节拍器用滚动窗口，避免长工程一次排几千个 click。
+        this.scheduleWindow(this.startProjectTime, maxEnd, startAt, playOpts, false)
+        this.startRollingMetronome(playOpts)
+        this.endTimer = window.setTimeout(
+          () => {
+            this._hasEnded = true
+            this.playing = false
+            this.lastPosition = maxEnd
+            this.rollingMetronome = false
+            this.stopActiveSources()
+            this.clearTimers()
+            this.notifyEnded()
+          },
+          Math.max(50, (total + START_DELAY_SEC + 0.05) * 1000),
+        )
+      } else {
+        // 空工程 / 播放头在内容之后：允许“虚空播放”，节拍器继续走
+        this.startRollingMetronome(playOpts)
+      }
     }
   }
 
-  // L4：选区预览。内部就是 play()，但 end-timer 提前到 toTime。
+  private startRollingMetronome(opts: PlayOptions): void {
+    if (!this.ctx || !this.playing) return
+    const nowProject =
+      this.startProjectTime + Math.max(0, this.ctx.currentTime - this.startCtxTime)
+    this.nextMetronomeProject = Math.max(this.startProjectTime, nowProject)
+    if (this.playbackEndProject !== null) {
+      this.nextMetronomeProject = Math.min(this.nextMetronomeProject, this.playbackEndProject)
+    }
+    if (this.metronomeTimer !== null) {
+      clearInterval(this.metronomeTimer)
+      this.metronomeTimer = null
+    }
+    if (!this.metronomeEnabled) return
+    this.topUpRollingMetronome(opts)
+    this.metronomeTimer = window.setInterval(
+      () => this.topUpRollingMetronome(opts),
+      LOOP_TICK_MS,
+    )
+  }
+
+  private topUpRollingMetronome(opts: PlayOptions): void {
+    if (!this.ctx || !this.playing || !this.rollingMetronome) return
+    if (this.playbackEndProject !== null && this.nextMetronomeProject >= this.playbackEndProject) {
+      return
+    }
+    const nowProject =
+      this.startProjectTime + Math.max(0, this.ctx.currentTime - this.startCtxTime)
+    if (this.nextMetronomeProject < nowProject) this.nextMetronomeProject = nowProject
+    const horizonRaw = nowProject + SCHEDULE_AHEAD_SEC
+    const horizon =
+      this.playbackEndProject !== null
+        ? Math.min(horizonRaw, this.playbackEndProject)
+        : horizonRaw
+    let guard = 0
+    while (this.nextMetronomeProject < horizon) {
+      const from = this.nextMetronomeProject
+      const to = Math.min(horizon, from + 1)
+      if (to <= from) break
+      const ctxStart = this.startCtxTime + (from - this.startProjectTime)
+      this.scheduleMetronome(from, to, ctxStart, opts)
+      this.nextMetronomeProject = to
+      guard++
+      if (guard >= 16) break
+    }
+  }
+
+  private topUpLoop(opts: PlayOptions): void {
+    if (!this.ctx || !this.playing || this.loopLen <= 0) return
+    let guard = 0
+    while (this.nextLoopCtx < this.ctx.currentTime + SCHEDULE_AHEAD_SEC) {
+      this.scheduleWindow(this.loopStart, this.loopEnd, this.nextLoopCtx, opts)
+      this.nextLoopCtx += this.loopLen
+      guard++
+      // 防御极小循环区间导致一次性排上千个窗口
+      if (guard >= 64) break
+    }
+  }
+
+  private scheduleWindow(
+    from: number,
+    to: number,
+    ctxStart: number,
+    opts: PlayOptions,
+    includeMetronome = true,
+  ): void {
+    if (!this.ctx || to <= from) return
+    const trackMap = new Map(this.tracksSnapshot.map((t) => [t.id, t]))
+
+    for (const clip of this.clipsSnapshot) {
+      const track = trackMap.get(clip.trackId)
+      if (!track) continue
+      const graph = this.getOrCreateTrackGraph(track)
+      const clipStart = clip.startTime
+      const clipEnd = clip.startTime + clip.duration
+      if (clipEnd <= from || clipStart >= to) continue
+
+      if (isAudioClip(clip)) {
+        this.scheduleAudioClip(clip, graph, from, to, ctxStart)
+      } else if (isMidiClip(clip)) {
+        this.scheduleMidiClip(clip, track, graph, from, to, ctxStart)
+      }
+    }
+
+    if (includeMetronome) this.scheduleMetronome(from, to, ctxStart, opts)
+  }
+
+  private scheduleAudioClip(
+    clip: AudioClip,
+    graph: TrackGraph,
+    from: number,
+    to: number,
+    ctxStart: number,
+  ): void {
+    if (!this.ctx) return
+    const buffer = clip.buffer ?? this.getBuffer(clip.filePath)
+    if (!buffer) return
+
+    const playStart = Math.max(clip.startTime, from)
+    const playEnd = Math.min(clip.startTime + clip.duration, to)
+    const duration = playEnd - playStart
+    if (duration <= 0) return
+
+    const offset = clip.offset + (playStart - clip.startTime)
+    if (offset >= buffer.duration) return
+    const playDuration = Math.min(duration, buffer.duration - offset)
+    if (playDuration <= 0) return
+
+    const source = this.ctx.createBufferSource()
+    source.buffer = buffer
+    const clipGain = this.ctx.createGain()
+    applyClipFade(
+      clipGain.gain,
+      ctxStart + (playStart - from),
+      playDuration,
+      clip.gain,
+      playStart - clip.startTime,
+      clip.duration,
+      clip.fadeIn ?? 0,
+      clip.fadeOut ?? 0,
+    )
+    source.connect(clipGain)
+    clipGain.connect(graph.input)
+
+    const when = ctxStart + (playStart - from)
+    source.start(when, offset, playDuration)
+    source.onended = () => {
+      try {
+        source.disconnect()
+      } catch {
+        /* */
+      }
+      try {
+        clipGain.disconnect()
+      } catch {
+        /* */
+      }
+      const list = this.active.get(clip.id)
+      if (list) {
+        const next = list.filter((s) => s.source !== source)
+        if (next.length) this.active.set(clip.id, next)
+        else this.active.delete(clip.id)
+      }
+    }
+
+    const list = this.active.get(clip.id) ?? []
+    list.push({ source, clipGain, clipId: clip.id, trackId: clip.trackId })
+    this.active.set(clip.id, list)
+  }
+
+  private scheduleMidiClip(
+    clip: MidiClip,
+    track: AudioTrack,
+    graph: TrackGraph,
+    from: number,
+    to: number,
+    ctxStart: number,
+  ): void {
+    if (!this.ctx || clip.notes.length === 0) return
+    const midiGain = this.ctx.createGain()
+    midiGain.gain.value = 1
+    midiGain.connect(graph.input)
+
+    const synth = getSynthEngine()
+    let sfPlayer: SoundFontPlayer | null = null
+    let builtinParams: SynthParams = DEFAULT_SYNTH
+    const sampler = track.sampler
+    const sampleKey = sampler ? sampler.sampleMediaId ?? sampler.sampleFile : ''
+    const sampleBuffer = sampler ? this.getBuffer(sampleKey) ?? null : null
+    if (track.instrument && !sampler) {
+      if (track.instrument.source.startsWith('built-in:')) {
+        const p = resolveBuiltInSynthParams(track.instrument.source)
+        if (p) builtinParams = p
+      } else {
+        const sf = this.sfCache.get(track.instrument.source)
+        if (sf) sfPlayer = new SoundFontPlayer(sf)
+      }
+    }
+
+    let any = false
+    let maxEndSec = 0
+    for (const note of clip.notes) {
+      const absStart = clip.startTime + note.startSec
+      const absEnd = absStart + note.durationSec
+      const playStart = Math.max(absStart, from)
+      const playEnd = Math.min(absEnd, to)
+      if (playEnd <= playStart) continue
+      const duration = playEnd - playStart
+      if (playEnd > maxEndSec) maxEndSec = playEnd
+      const when = ctxStart + (playStart - from)
+      const adjusted: MidiNote = { ...note, durationSec: duration }
+      if (sampler && sampleBuffer) {
+        triggerSampleNote(this.ctx, midiGain, sampleBuffer, sampler, {
+          pitch: note.pitch,
+          velocity: note.velocity,
+          when,
+          durationSec: duration,
+        })
+      } else if (sfPlayer) {
+        sfPlayer.triggerNote(this.ctx, midiGain, adjusted, when, {
+          program: track.instrument?.program ?? 0,
+        })
+      } else {
+        synth.triggerNote(this.ctx, midiGain, adjusted, when, builtinParams)
+      }
+      any = true
+    }
+
+    if (!any) {
+      midiGain.disconnect()
+      return
+    }
+    const list = this.midiClipGains.get(clip.id) ?? []
+    list.push(midiGain)
+    this.midiClipGains.set(clip.id, list)
+
+    // 这个窗口内的音符播完后把 gain 回收，避免长循环里无限累积
+    const lifeMs = Math.max(1000, (maxEndSec - from + 2) * 1000)
+    window.setTimeout(() => {
+      const current = this.midiClipGains.get(clip.id)
+      if (!current) return
+      const next = current.filter((g) => g !== midiGain)
+      if (next.length) this.midiClipGains.set(clip.id, next)
+      else this.midiClipGains.delete(clip.id)
+      try {
+        midiGain.disconnect()
+      } catch {
+        /* */
+      }
+    }, lifeMs)
+  }
+
+  private scheduleMetronome(
+    from: number,
+    to: number,
+    ctxStart: number,
+    opts: PlayOptions,
+  ): void {
+    if (!this.ctx || !this.metronomeBus) return
+    const tempo = opts.tempoBpm ?? 120
+    const timeSig = opts.timeSig ?? '4/4'
+    for (const click of metronomeClicks(from, to, tempo, timeSig, this.metronomePattern)) {
+      this.playMetronomeClick(
+        ctxStart + (click.sec - from),
+        click.accent,
+        this.metronomeSound,
+      )
+    }
+  }
+
+  /** 节拍器 click：根据重音和音色生成不同音高 / 噪声脉冲。 */
+  private playMetronomeClick(
+    when: number,
+    accent: MetronomeAccent,
+    sound: MetronomeSoundId,
+    dest: AudioNode | null = this.metronomeBus,
+  ): void {
+    if (!this.ctx || !dest || accent === 'none') return
+    const spec = METRONOME_SOUND_SPECS[sound] ?? METRONOME_SOUND_SPECS.beep
+    const level = accent === 'strong' ? 0.9 : accent === 'weak' ? 0.55 : 0.32
+    const duration = accent === 'subdivision' ? spec.duration * 0.7 : spec.duration
+    if (spec.noise) {
+      this.playNoiseClick(when, duration, level, spec.noise, dest)
+      return
+    }
+    const freq =
+      accent === 'strong'
+        ? spec.strongFreq
+        : accent === 'weak'
+          ? spec.weakFreq
+          : spec.subdivisionFreq
+    const osc = this.ctx.createOscillator()
+    const gain = this.ctx.createGain()
+    osc.type = spec.waveform
+    osc.frequency.setValueAtTime(freq, when)
+    if (spec.pitchDrop) {
+      osc.frequency.exponentialRampToValueAtTime(
+        Math.max(20, freq * spec.pitchDrop),
+        when + duration,
+      )
+    }
+    gain.gain.setValueAtTime(0.0001, when)
+    gain.gain.linearRampToValueAtTime(level, when + 0.003)
+    gain.gain.exponentialRampToValueAtTime(0.0001, when + duration)
+    osc.connect(gain)
+    gain.connect(dest)
+    this.clickNodes.add(osc)
+    osc.onended = () => {
+      this.clickNodes.delete(osc)
+      try {
+        osc.disconnect()
+      } catch {
+        /* */
+      }
+      try {
+        gain.disconnect()
+      } catch {
+        /* */
+      }
+    }
+    osc.start(when)
+    osc.stop(when + duration + 0.02)
+  }
+
+  private playNoiseClick(
+    when: number,
+    duration: number,
+    level: number,
+    kind: 'high' | 'mid' | 'low',
+    dest: AudioNode | null = this.metronomeBus,
+  ): void {
+    if (!this.ctx || !dest) return
+    const length = Math.max(1, Math.ceil(this.ctx.sampleRate * duration))
+    const buffer = this.ctx.createBuffer(1, length, this.ctx.sampleRate)
+    const data = buffer.getChannelData(0)
+    for (let i = 0; i < length; i++) {
+      const decay = 1 - i / length
+      data[i] = (Math.random() * 2 - 1) * decay * decay
+    }
+    const source = this.ctx.createBufferSource()
+    source.buffer = buffer
+    const filter = this.ctx.createBiquadFilter()
+    filter.type = kind === 'low' ? 'lowpass' : kind === 'high' ? 'highpass' : 'bandpass'
+    filter.frequency.value = kind === 'low' ? 500 : kind === 'high' ? 2400 : 1400
+    filter.Q.value = kind === 'mid' ? 0.9 : 1.4
+    const gain = this.ctx.createGain()
+    gain.gain.value = level
+    source.connect(filter)
+    filter.connect(gain)
+    gain.connect(dest)
+    this.clickBuffers.add(source)
+    source.onended = () => {
+      this.clickBuffers.delete(source)
+      try {
+        source.disconnect()
+      } catch {
+        /* */
+      }
+      try {
+        filter.disconnect()
+      } catch {
+        /* */
+      }
+      try {
+        gain.disconnect()
+      } catch {
+        /* */
+      }
+    }
+    source.start(when)
+    source.stop(when + duration + 0.02)
+  }
+
+  /** 播放中更新某个 MIDI clip：停掉旧音符，按新 notes 从当前位置重排。 */
+  updateMidiClip(trackId: string, clipId: string, notes: MidiNote[], duration: number): void {
+    if (!this.playing || !this.ctx) return
+    this.stopMidiClipVoices(clipId)
+
+    const clip = this.clipsSnapshot.find((c) => c.id === clipId)
+    if (!clip || !isMidiClip(clip)) return
+    const track = this.tracksSnapshot.find((t) => t.id === clip.trackId)
+    if (!track) return
+    const graph = this.trackNodes.get(track.id)
+    if (!graph) return
+
+    const now = this.getCurrentTime()
+    const clipEnd = clip.startTime + Math.max(duration, clip.duration)
+    if (now >= clipEnd) return
+
+    const nextDuration = Math.max(duration, clip.duration)
+    this.clipsSnapshot = this.clipsSnapshot.map((c) =>
+      c.id === clipId && c.kind === 'midi'
+        ? { ...c, notes, duration: nextDuration }
+        : c,
+    )
+
+    const updatedClip = { ...clip, notes, duration: nextDuration }
+    this.scheduleMidiClip(
+      updatedClip,
+      track,
+      graph,
+      Math.max(now, clip.startTime),
+      clipEnd,
+      this.ctx.currentTime + 0.05,
+    )
+  }
+
+  private stopMidiClipVoices(clipId: string): void {
+    if (!this.ctx) return
+    const gains = this.midiClipGains.get(clipId)
+    if (!gains) return
+    const now = this.ctx.currentTime
+    for (const g of gains) {
+      try {
+        g.gain.cancelScheduledValues(now)
+        g.gain.setTargetAtTime(0, now, 0.005)
+        window.setTimeout(() => {
+          try {
+            g.disconnect()
+          } catch {
+            /* */
+          }
+        }, 60)
+      } catch {
+        /* */
+      }
+    }
+    this.midiClipGains.delete(clipId)
+  }
+
   async playRange(
     tracks: AudioTrack[],
     clips: AnyClip[],
     fromTime: number,
     toTime: number,
+    opts?: PlayOptions,
   ): Promise<void> {
-    await this.play(tracks, clips, fromTime)
+    await this.play(tracks, clips, fromTime, {
+      tempoBpm: opts?.tempoBpm ?? this.lastPlayOpts.tempoBpm,
+      timeSig: opts?.timeSig ?? this.lastPlayOpts.timeSig,
+      loopStart: null,
+      loopEnd: null,
+    })
     if (toTime <= fromTime) return
-    const durMs = Math.max(50, (toTime - fromTime) * 1000)
     if (this.endTimer !== null) clearTimeout(this.endTimer)
     this.endTimer = window.setTimeout(() => {
       this._hasEnded = true
       this.playing = false
+      this.lastPosition = toTime
+      this.rollingMetronome = false
+      this.stopActiveSources()
+      this.clearTimers()
       this.notifyEnded()
-    }, durMs)
+    }, Math.max(50, (toTime - fromTime + START_DELAY_SEC) * 1000))
   }
 
-  stop(): void {
+  private stopActiveSources(): void {
+    for (const list of this.active.values()) {
+      for (const { source, clipGain } of list) {
+        try {
+          source.stop()
+        } catch {
+          /* already stopped */
+        }
+        try {
+          source.disconnect()
+        } catch {
+          /* */
+        }
+        try {
+          clipGain.disconnect()
+        } catch {
+          /* */
+        }
+      }
+    }
+    this.active.clear()
+    for (const osc of Array.from(this.clickNodes)) {
+      try {
+        osc.stop()
+      } catch {
+        /* already stopped */
+      }
+      try {
+        osc.disconnect()
+      } catch {
+        /* */
+      }
+    }
+    this.clickNodes.clear()
+    for (const source of Array.from(this.clickBuffers)) {
+      try {
+        source.stop()
+      } catch {
+        /* already stopped */
+      }
+      try {
+        source.disconnect()
+      } catch {
+        /* */
+      }
+    }
+    this.clickBuffers.clear()
+    for (const id of Array.from(this.midiClipGains.keys())) {
+      this.stopMidiClipVoices(id)
+    }
+    getSynthEngine().panic()
+  }
+
+  private clearTimers(): void {
     if (this.endTimer !== null) {
       clearTimeout(this.endTimer)
       this.endTimer = null
     }
-    for (const { source } of this.active.values()) {
-      try { source.stop() } catch { /* already stopped */ }
-      try { source.disconnect() } catch { /* */ }
+    if (this.loopTimer !== null) {
+      clearInterval(this.loopTimer)
+      this.loopTimer = null
     }
-    for (const { clipGain } of this.active.values()) {
-      try { clipGain.disconnect() } catch { /* */ }
+    if (this.metronomeTimer !== null) {
+      clearInterval(this.metronomeTimer)
+      this.metronomeTimer = null
     }
-    this.active.clear()
-    const wasPlaying = this.playing
-    this.playing = false
-    this.paused = false
-    if (wasPlaying) this.notifyEnded()
   }
 
-  async pause(): Promise<void> {
+  private stopInternal(notify: boolean): void {
+    const wasPlaying = this.playing
+    this.lastPosition = this.getCurrentTime()
+    this.clearTimers()
+    this.rollingMetronome = false
+    this.playbackEndProject = null
+    this.stopScrub()
+    this.stopActiveSources()
+    this.playing = false
+    this.paused = false
+    if (notify && wasPlaying) this.notifyEnded()
+  }
+
+  stop(): void {
+    this.stopInternal(true)
+  }
+
+  pause(): void {
     if (!this.ctx || !this.playing || this.paused) return
-    this.pausedAtProjectTime = this.getCurrentTime()
-    await this.ctx.suspend()
+    this.pausedAt = this.getCurrentTime()
+    this.stopInternal(false)
     this.paused = true
+    this.startProjectTime = this.pausedAt
+    this.lastPosition = this.pausedAt
   }
 
   async resume(tracks: AudioTrack[], clips: AnyClip[]): Promise<void> {
-    if (!this.ctx || !this.paused) return
-    this.stop()
-    await this.play(tracks, clips, this.pausedAtProjectTime)
+    if (!this.paused) return
+    const at = this.pausedAt
+    this.paused = false
+    await this.play(tracks, clips, at, this.lastPlayOpts)
   }
 
   async seek(tracks: AudioTrack[], clips: AnyClip[], toTime: number): Promise<void> {
     if (this.playing) {
-      this.stop()
-      await this.play(tracks, clips, toTime)
+      await this.play(tracks, clips, toTime, this.lastPlayOpts)
     } else {
-      this.projectOffset = toTime
+      this.startProjectTime = Math.max(0, toTime)
+      this.lastPosition = Math.max(0, toTime)
     }
   }
 
   applyLiveTrackChanges(tracks: AudioTrack[]): void {
+    this.tracksSnapshot = tracks
     if (!this.ctx || !this.playing) return
-    this.recomputeAllTrackGains(tracks)
-    // L6: 同步 effect param 变化（不重建 chain，避免播放中断）
+    this.pruneTrackGraphs(tracks)
+    this.applyAllTrackGains(tracks)
     for (const t of tracks) {
       this.syncEffectParams(t)
+      if (t.sends?.reverb !== undefined) this.setTrackSend(t.id, t.sends.reverb)
     }
   }
 
-  /** L6: 编辑 effect 列表（增删）时调用；不在播放中也安全 */
   rebuildAllEffects(tracks: AudioTrack[]): void {
+    this.tracksSnapshot = tracks
     if (!this.ctx) return
-    for (const t of tracks) {
-      this.rebuildEffects(t)
+    this.pruneTrackGraphs(tracks)
+    for (const t of tracks) this.rebuildEffects(t)
+  }
+
+  /** 删除已不存在的轨道图，避免删除/重建轨道后旧节点长期挂在 master 上。 */
+  private pruneTrackGraphs(tracks: AudioTrack[]): void {
+    const keep = new Set(tracks.map((t) => t.id))
+    for (const [id, graph] of Array.from(this.trackNodes.entries())) {
+      if (keep.has(id)) continue
+      graph.dispose()
+      this.trackNodes.delete(id)
+      const send = this.sendNodes.get(id)
+      if (send) {
+        try {
+          send.disconnect()
+        } catch {
+          /* */
+        }
+        this.sendNodes.delete(id)
+      }
+      this.trackSendAmounts.delete(id)
+      this.effectSignatures.delete(id)
     }
+  }
+
+  /** 切换工程时清掉旧轨道图 / send，避免残留节点。 */
+  resetTracks(): void {
+    this.stopInternal(false)
+    for (const graph of this.trackNodes.values()) graph.dispose()
+    this.trackNodes.clear()
+    this.sendNodes.clear()
+    this.midiClipGains.clear()
+    this.trackSendAmounts.clear()
+    this.effectSignatures.clear()
+    this.tracksSnapshot = []
+    this.clipsSnapshot = []
   }
 
   getCurrentTime(): number {
-    if (!this.ctx) return this.projectOffset
-    if (!this.playing) return this.projectOffset
-    if (this.paused) return this.pausedAtProjectTime
+    if (!this.ctx) return this.lastPosition
+    if (!this.playing) return this.paused ? this.pausedAt : this.lastPosition
     const elapsed = this.ctx.currentTime - this.startCtxTime
-    return Math.max(0, this.projectOffset + elapsed)
+    const loop =
+      this.loopLen > 0 ? { start: this.loopStart, end: this.loopEnd } : null
+    return transportPosition(elapsed, this.startProjectTime, loop)
+  }
+
+  /** 录音等场景需要知道当前播放头对应的 ctx 时间。 */
+  getContextTimeAt(projectTime: number): number {
+    if (!this.ctx) return 0
+    return this.ctx.currentTime + (projectTime - this.getCurrentTime())
+  }
+
+  /** 最近一次 play 实际开始发声的 AudioContext 时间。 */
+  getScheduledStartCtxTime(): number {
+    return this.startCtxTime
   }
 }
 
