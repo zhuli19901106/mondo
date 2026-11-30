@@ -14,6 +14,7 @@ interface KnobProps {
   label?: string
   format?: (v: number) => string
   onChange: (v: number) => void
+  onClick?: () => void
   disabled?: boolean
   size?: number
 }
@@ -27,17 +28,20 @@ export function Knob({
   label,
   format,
   onChange,
+  onClick,
   disabled = false,
   size = 38,
 }: KnobProps) {
   const [dragging, setDragging] = useState(false)
   const dragStart = useRef<{ y: number; v: number } | null>(null)
+  const moved = useRef(false)
   const display = format ? format(value) : value.toFixed(2)
 
   const startDrag = (e: React.MouseEvent) => {
     if (disabled) return
     e.preventDefault()
     dragStart.current = { y: e.clientY, v: value }
+    moved.current = false
     setDragging(true)
   }
 
@@ -46,6 +50,7 @@ export function Knob({
     const onMove = (e: MouseEvent) => {
       if (!dragStart.current) return
       const dy = dragStart.current.y - e.clientY
+      if (Math.abs(dy) > 3) moved.current = true
       const range = max - min
       // 拖 100px 走完整个 range
       const next = dragStart.current.v + (dy / 100) * range
@@ -53,14 +58,17 @@ export function Knob({
       const stepped = Math.round(clamped / step) * step
       onChange(Number(stepped.toFixed(6)))
     }
-    const onUp = () => setDragging(false)
+    const onUp = () => {
+      setDragging(false)
+      if (!moved.current) onClick?.()
+    }
     window.addEventListener('mousemove', onMove)
     window.addEventListener('mouseup', onUp)
     return () => {
       window.removeEventListener('mousemove', onMove)
       window.removeEventListener('mouseup', onUp)
     }
-  }, [dragging, min, max, step, onChange])
+  }, [dragging, min, max, step, onChange, onClick])
 
   // 角度映射：value 在 [min, max] 映射到 [-135deg, +135deg]
   const t = (value - min) / (max - min)

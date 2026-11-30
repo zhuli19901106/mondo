@@ -8,6 +8,7 @@ import {
   MidiNote,
   TrackKind,
   isAudioClip,
+  isMidiClip,
   createProject,
   createTrack,
   createClip,
@@ -21,7 +22,7 @@ import { UNDO_COALESCE_MS, UNDO_MAX_ENTRIES } from './undo'
 import { getAudioEngine } from '../audio/AudioEngine'
 import type { PersistedProject, MediaBufferEntry } from '../project/schema'
 import { toPersisted, fromPersisted } from '../project/schema'
-import type { MediaBufferPayload } from '../api/mondoApi'
+import type { MediaBufferPayload, RecentProjectEntry } from '../api/mondoApi'
 import { encodeWavFromBuffer } from '../audio/wavEncoder'
 import { trackReactivityEnabled } from './reactivity'
 import {
@@ -32,12 +33,23 @@ import {
   type ClipboardPayload,
 } from '../audio/bufferOps'
 import { genId } from '../audio/Clip'
-import type { ClipGroup, EffectInstance } from '../audio/Clip'
+import type { ClipGroup, EffectInstance, SamplerSettings } from '../audio/Clip'
 import { TRACK_COLORS } from '../audio/Clip'
 import { defaultParams, type EffectType } from '../audio/effects'
 import { BUILT_IN_LOOPS, getBuiltinNotes, type Loop } from '../audio/Loop'
+import {
+  defaultMetronomePattern,
+  normalizeMetronomePattern,
+  type MetronomeAccent,
+  type MetronomeSoundId,
+} from '../audio/Metronome'
 
 // ===== L6.5 View / Snapping / Favorites =====
+
+/** 音频片段只能落在音频轨，MIDI 片段只能落在 MIDI 轨。 */
+function trackAcceptsClip(track: AudioTrack | undefined, clip: AnyClip): boolean {
+  return !!track && track.kind === clip.kind
+}
 
 export type TrackHeight = 'S' | 'M' | 'L'
 
@@ -56,10 +68,14 @@ export interface UiState {
   reverbBusLevel: number
 }
 
+export type SnapGridDivision = 'bar' | 'beat' | 'half' | 'sixteenth'
+
 export interface SnappingState {
+  enabled: boolean
   grid: boolean
   clipEdges: boolean
   playhead: boolean
+  gridDivision: SnapGridDivision
 }
 
 export const DEFAULT_UI: UiState = {
@@ -75,9 +91,11 @@ export const DEFAULT_UI: UiState = {
 }
 
 export const DEFAULT_SNAPPING: SnappingState = {
+  enabled: true,
   grid: true,
   clipEdges: true,
   playhead: false,
+  gridDivision: 'sixteenth',
 }
 
 export const TRACK_HEIGHT_PX: Record<TrackHeight, number> = {
@@ -86,12 +104,16 @@ export const TRACK_HEIGHT_PX: Record<TrackHeight, number> = {
   L: 120,
 }
 
-export const SNAP_THRESHOLD_PX = 6
+export const SNAP_THRESHOLD_PX = 4
 
 interface ProjectState {
   project: Project
   currentClipId: string | null
   currentTime: number
+  /** 编排视图的播放头位置；进入详情页时暂存，返回时恢复。 */
+  arrangeTime: number
+  /** 最近一次播放开始的位置；用于校对的红色虚线。用户点击轨道后清除。 */
+  playStartMarker: number | null
   isPlaying: boolean
   isPaused: boolean
   pxPerSecond: number
@@ -104,7 +126,10 @@ interface ProjectState {
   future: Project[]
   isDirty: boolean
   projectPath: string | null
-  recentProjects: string[]
+  recentProjects: RecentProjectEntry[]
+  /** 启动时正在恢复上次工程 */
+  sessionRestoring: boolean
+  sessionRestored: boolean
   _lastLabel: string | null
   _lastCommitAt: number
 
@@ -116,6 +141,15 @@ interface ProjectState {
 
   // ===== L6 多选 =====
   selectedClipIds: string[]
+  currentTrackId: string | null
+  selectTrack: (trackId: string | null) => void
+  /** 片段剪贴板（相对 anchor 的起点） */
+  clipClipboard: { clips: AnyClip[]; anchor: number } | null
+  copySelectedClips: () => void
+  pasteClipsAtPlayhead: () => void
+  deleteSelectedClips: () => void
+  nudgeSelectedClips: (deltaSec: number, deltaTrack: -1 | 0 | 1) => void
+  splitAllAtPlayhead: () => void
 
   // ===== L6 Effect Rack =====
   effectRackOpen: boolean
@@ -138,9 +172,12 @@ interface ProjectState {
   setView: (v: 'arrange' | 'detail' | 'mixer') => void
   setReverbBusEnabled: (enabled: boolean) => void
   setReverbBusLevel: (level: number) => void
+  setMasterGain: (value: number) => void
   setTrackSend: (trackId: string, amount: number) => void
+  setClipFade: (clipId: string, edge: 'in' | 'out', seconds: number) => void
   setTrackHeight: (h: TrackHeight) => void
-  toggleSnapping: (key: keyof SnappingState) => void
+  toggleSnapping: (key: 'enabled' | 'grid' | 'clipEdges' | 'playhead') => void
+  setSnapGridDivision: (division: SnapGridDivision) => void
   addFavorite: (id: string) => void
   removeFavorite: (id: string) => void
   openHelp: (which: 'documentation' | 'shortcuts' | 'about') => void
@@ -151,6 +188,12 @@ interface ProjectState {
   setProjectTimeSignature: (ts: TimeSignature) => void
   setProjectKey: (k: ProjectKey) => void
   toggleMetronome: () => void
+  toggleMetronomeMute: () => void
+  setMetronomeMute: (muted: boolean) => void
+  setMetronomeEnabled: (enabled: boolean) => void
+  setMetronomeGain: (gain: number) => void
+  setMetronomeSound: (sound: MetronomeSoundId) => void
+  setMetronomePattern: (pattern: MetronomeAccent[]) => void
 
   // ===== L8 Piano Roll =====
   setPianoRollViewport: (start: number, end: number) => void
@@ -202,6 +245,8 @@ interface ProjectState {
   selectClip: (id: string | null) => void
   selectClips: (ids: string[], mode?: 'replace' | 'toggle' | 'add') => void
   setCurrentTime: (t: number) => void
+  setPlayStartMarker: (t: number | null) => void
+  clearPlayStartMarker: () => void
   setPlaying: (playing: boolean) => void
   setPaused: (paused: boolean) => void
   setZoom: (px: number) => void
@@ -215,7 +260,14 @@ interface ProjectState {
     filePath: string,
     duration: number,
   ) => AudioTrack
+  addTrack: (kind: 'audio' | 'midi', name?: string) => AudioTrack
+  createSamplerTrack: (
+    source: { filePath: string; name: string },
+    opts?: Partial<SamplerSettings>,
+  ) => AudioTrack
+  updateSampler: (trackId: string, patch: Partial<SamplerSettings>) => void
   removeTrack: (trackId: string) => void
+  duplicateTrack: (trackId: string) => void
   renameTrack: (trackId: string, name: string) => void
   toggleMute: (trackId: string) => void
   toggleSolo: (trackId: string) => void
@@ -262,10 +314,13 @@ interface ProjectState {
   setProjectPath: (path: string | null) => void
   pushRecent: (path: string) => void
   loadRecentFromStorage: () => void
+  /** 启动时从 ~/.mondo 恢复最近工程 / 上次工程 */
+  restoreSession: () => Promise<void>
+  clearRecentProjects: () => Promise<void>
 
   // Persistence
   saveProject: (dirPath?: string) => Promise<{ ok: boolean; dirPath: string | null }>
-  loadProject: (dirPath: string) => Promise<void>
+  loadProject: (dirPath: string, opts?: { silent?: boolean }) => Promise<boolean>
   newProject: () => void
 
   // ===== L4 single-file editor actions =====
@@ -296,7 +351,25 @@ interface ProjectState {
   // Bounce
   isBouncing: boolean
   bounceProgress: number
-  bounceProjectToWav: (opts: { startSec: number; endSec: number; sampleRate?: number; channels?: number }) => Promise<ArrayBuffer>
+  bounceProjectToWav: (opts: {
+    startSec: number
+    endSec: number
+    sampleRate?: number
+    channels?: number
+    reverbEnabled?: boolean
+    reverbLevel?: number
+  }) => Promise<ArrayBuffer>
+  bounceProjectToMp3: (opts: {
+    startSec: number
+    endSec: number
+    sampleRate?: number
+    channels?: number
+    bitrate?: number
+    reverbEnabled?: boolean
+    reverbLevel?: number
+  }) => Promise<ArrayBuffer>
+  /** 把 MIDI 片段用当前音色 / 效果 / 发送渲染成音频片段，放到新建音频轨。 */
+  renderMidiClipToAudio: (clipId: string) => Promise<{ trackId: string; clipId: string } | null>
   // ===== L6 Effect Rack toggle =====
   toggleEffectRack: () => void
 
@@ -331,9 +404,78 @@ function nearestZeroCrossing(ch: Float32Array, samplePos: number): number {
 }
 
 const RECENT_KEY = 'mondo.recentProjects'
-const RECENT_MAX = 8
+const RECENT_MAX = 12
+
+function recentName(projectPath: string): string {
+  const parts = projectPath.split(/[\\/]/).filter(Boolean)
+  return parts[parts.length - 1] ?? projectPath
+}
+
+/** 旧版本 localStorage 迁移用。 */
+function readLegacyRecentProjects(): string[] {
+  try {
+    const raw = localStorage.getItem(RECENT_KEY)
+    const parsed = raw ? JSON.parse(raw) : null
+    if (!Array.isArray(parsed)) return []
+    return parsed.filter((value): value is string => typeof value === 'string' && value.length > 0)
+  } catch {
+    return []
+  }
+}
+
+/** 撤销快照不携带 AudioBuffer：音频始终由 engine 缓存持有。 */
+function snapshotProject(project: Project): Project {
+  return {
+    ...project,
+    clips: project.clips.map((c) =>
+      isAudioClip(c) && c.buffer ? { ...c, buffer: undefined } : c,
+    ),
+  }
+}
+
+// 保存时同一段 AudioBuffer 只编码一次，避免自动保存反复编码几十 MB 的 WAV。
+const encodedWavCache = new WeakMap<AudioBuffer, ArrayBuffer>()
+
+function encodeWavCached(buffer: AudioBuffer): ArrayBuffer {
+  let encoded = encodedWavCache.get(buffer)
+  if (!encoded) {
+    encoded = encodeWavFromBuffer(buffer)
+    encodedWavCache.set(buffer, encoded)
+  }
+  return encoded
+}
+
+function rehydrateProject(project: Project): Project {
+  const engine = getAudioEngine()
+  return {
+    ...project,
+    clips: project.clips.map((c) =>
+      isAudioClip(c) && !c.buffer ? { ...c, buffer: engine.getBuffer(c.filePath) } : c,
+    ),
+  }
+}
+
+function basenameOf(path: string): string {
+  return path.split(/[\\/]/).pop() ?? path
+}
+
+function sanitizeMediaIdBase(path: string): string {
+  const base = basenameOf(path).replace(/\.[^.]+$/, '')
+  const safe = base.replace(/[^A-Za-z0-9_-]+/g, '_').slice(0, 40)
+  return safe || 'audio'
+}
+
+function isSafeMediaId(value: string): boolean {
+  return /^[A-Za-z0-9_-]+$/.test(value)
+}
+
+const initialProject = createProject()
 
 export const useProjectStore = create<ProjectState>((set, get) => {
+  // 最近一次已提交到历史的工程快照。commit 在 mutation 之后调用，
+  // 所以历史里存的是“上一次 mutation 后”的状态，undo 才能回到上一版。
+  let lastCommittedProject: Project = snapshotProject(initialProject)
+
   const commit = (label: string) => {
     const now = Date.now()
     const state = get()
@@ -342,12 +484,17 @@ export const useProjectStore = create<ProjectState>((set, get) => {
     set({
       past: coalesce
         ? state.past
-        : [...state.past.slice(-UNDO_MAX_ENTRIES + 1), structuredClone(state.project)],
+        : [
+            ...state.past.slice(-UNDO_MAX_ENTRIES + 1),
+            structuredClone(lastCommittedProject),
+          ],
       future: [],
       isDirty: true,
       _lastLabel: label,
       _lastCommitAt: now,
     })
+    // 浅快照即可：后续 mutation 都是不可变更新，不会改到旧对象的数组内容。
+    lastCommittedProject = snapshotProject(get().project)
   }
 
   // Helper to push commit + project update + (when playing) live engine update.
@@ -358,6 +505,12 @@ export const useProjectStore = create<ProjectState>((set, get) => {
       const tracks = get().project.tracks
       getAudioEngine().applyLiveTrackChanges(tracks)
     }
+  }
+
+  // 仅更新文档 + 提交撤销，不触碰 engine（用于拖动 / 裁剪等高频操作）
+  const updateProjectQuiet = (label: string, mutator: (project: Project) => Project) => {
+    set((s) => ({ project: mutator(s.project) }))
+    commit(label)
   }
 
   // L6: effect 列表结构变更（增删 / enabled 切换）走这个，
@@ -371,10 +524,22 @@ export const useProjectStore = create<ProjectState>((set, get) => {
     }
   }
 
+  const syncMetronomeToEngine = () => {
+    const p = get().project
+    getAudioEngine().setMetronomeConfig({
+      enabled: p.metronomeEnabled === true && p.metronomeMuted !== true,
+      pattern: normalizeMetronomePattern(p.metronomePattern, p.timeSignature),
+      sound: p.metronomeSound ?? 'beep',
+      gain: p.metronomeGain ?? 0.6,
+    })
+  }
+
   return {
-    project: createProject(),
+    project: initialProject,
     currentClipId: null,
     currentTime: 0,
+    arrangeTime: 0,
+    playStartMarker: null,
     isPlaying: false,
     isPaused: false,
     pxPerSecond: 100,
@@ -387,6 +552,8 @@ export const useProjectStore = create<ProjectState>((set, get) => {
     isDirty: false,
     projectPath: null,
     recentProjects: [],
+    sessionRestoring: false,
+    sessionRestored: false,
     _lastLabel: null,
     _lastCommitAt: 0,
 
@@ -396,6 +563,8 @@ export const useProjectStore = create<ProjectState>((set, get) => {
     clipboard: null,
 
     selectedClipIds: [],
+    currentTrackId: null,
+    clipClipboard: null,
     effectRackOpen: false,
 
     ui: { ...DEFAULT_UI },
@@ -410,10 +579,25 @@ export const useProjectStore = create<ProjectState>((set, get) => {
     helpOpen: null,
     userLoops: [],
 
-    selectClip: (id) => set({ currentClipId: id, selectedClipIds: id ? [id] : [] }),
+    selectClip: (id) =>
+      set((s) => ({
+        currentClipId: id,
+        selectedClipIds: id ? [id] : [],
+        currentTrackId: id
+          ? s.project.clips.find((c) => c.id === id)?.trackId ?? s.currentTrackId
+          : s.currentTrackId,
+      })),
+    selectTrack: (trackId) => set({ currentTrackId: trackId }),
     selectClips: (ids, mode = 'replace') =>
       set((s) => {
-        if (mode === 'replace') return { selectedClipIds: ids, currentClipId: ids[0] ?? null }
+        if (mode === 'replace') {
+          return {
+            selectedClipIds: ids,
+            currentClipId: ids[0] ?? null,
+            currentTrackId:
+              s.project.clips.find((c) => c.id === ids[0])?.trackId ?? s.currentTrackId,
+          }
+        }
         if (mode === 'add') {
           const merged = Array.from(new Set([...s.selectedClipIds, ...ids]))
           return { selectedClipIds: merged, currentClipId: merged[0] ?? s.currentClipId }
@@ -428,9 +612,147 @@ export const useProjectStore = create<ProjectState>((set, get) => {
         return { selectedClipIds: arr, currentClipId: arr[0] ?? null }
       }),
     setCurrentTime: (t) => set({ currentTime: Math.max(0, t) }),
+    setPlayStartMarker: (t) => set({ playStartMarker: t === null ? null : Math.max(0, t) }),
+    clearPlayStartMarker: () => set({ playStartMarker: null }),
     setPlaying: (playing) => set({ isPlaying: playing }),
     setPaused: (paused) => set({ isPaused: paused }),
     setZoom: (px) => set({ pxPerSecond: Math.max(20, Math.min(800, px)) }),
+
+    copySelectedClips: () => {
+      const st = get()
+      const ids =
+        st.selectedClipIds.length > 0
+          ? st.selectedClipIds
+          : st.currentClipId
+            ? [st.currentClipId]
+            : []
+      const clips = st.project.clips.filter((c) => ids.includes(c.id))
+      if (clips.length === 0) return
+      const anchor = Math.min(...clips.map((c) => c.startTime))
+      set({
+        clipClipboard: {
+          anchor,
+          clips: clips.map((c) =>
+            c.kind === 'midi'
+              ? { ...c, notes: c.notes.map((n) => ({ ...n })) }
+              : { ...c },
+          ),
+        },
+      })
+    },
+
+    pasteClipsAtPlayhead: () => {
+      const st = get()
+      const cb = st.clipClipboard
+      if (!cb || cb.clips.length === 0) return
+      const targetTime = st.currentTime
+      const tracks = st.project.tracks
+      const newClips: AnyClip[] = []
+      for (const c of cb.clips) {
+        const preferred = tracks.find((t) => t.id === c.trackId && t.kind === c.kind)
+        const fallback = tracks.find((t) => t.kind === c.kind)
+        const trackId = (preferred ?? fallback)?.id
+        if (!trackId) continue
+        const startTime = Math.max(0, targetTime + (c.startTime - cb.anchor))
+        if (c.kind === 'midi') {
+          newClips.push({
+            ...c,
+            id: genId('mclip'),
+            trackId,
+            startTime,
+            notes: c.notes.map((n) => ({ ...n, id: genId('note') })),
+          })
+        } else {
+          newClips.push({
+            ...c,
+            id: genId('clip'),
+            trackId,
+            startTime,
+            buffer: c.buffer ?? getAudioEngine().getBuffer(c.filePath),
+          })
+        }
+      }
+      if (newClips.length === 0) return
+      const ids = newClips.map((c) => c.id)
+      set((s) => ({
+        project: { ...s.project, clips: [...s.project.clips, ...newClips] },
+        selectedClipIds: ids,
+        currentClipId: ids[0] ?? null,
+      }))
+      commit('pasteClips')
+    },
+
+    deleteSelectedClips: () => {
+      const st = get()
+      const ids = new Set(
+        st.selectedClipIds.length > 0
+          ? st.selectedClipIds
+          : st.currentClipId
+            ? [st.currentClipId]
+            : [],
+      )
+      if (ids.size === 0) return
+      set((s) => ({
+        project: {
+          ...s.project,
+          clips: s.project.clips.filter((c) => !ids.has(c.id)),
+        },
+        selectedClipIds: [],
+        currentClipId: null,
+      }))
+      commit('deleteClips')
+    },
+
+    nudgeSelectedClips: (deltaSec, deltaTrack) => {
+      const st = get()
+      const ids = new Set(
+        st.selectedClipIds.length > 0
+          ? st.selectedClipIds
+          : st.currentClipId
+            ? [st.currentClipId]
+            : [],
+      )
+      if (ids.size === 0) return
+      const tracks = st.project.tracks
+      set((s) => ({
+        project: {
+          ...s.project,
+          clips: s.project.clips.map((c) => {
+            if (!ids.has(c.id)) return c
+            let trackId = c.trackId
+            if (deltaTrack !== 0) {
+              const idx = tracks.findIndex((t) => t.id === c.trackId)
+              let next = idx
+              do {
+                next += deltaTrack
+              } while (
+                next >= 0 &&
+                next < tracks.length &&
+                tracks[next]!.kind !== c.kind
+              )
+              if (next >= 0 && next < tracks.length) trackId = tracks[next]!.id
+            }
+            return {
+              ...c,
+              trackId,
+              startTime: Math.max(0, c.startTime + deltaSec),
+            }
+          }),
+        },
+      }))
+      commit('nudgeClips')
+    },
+
+    splitAllAtPlayhead: () => {
+      const st = get()
+      const t = st.currentTime
+      const targets = st.project.clips.filter(
+        (c) => c.startTime + 0.01 < t && c.startTime + c.duration - 0.01 > t,
+      )
+      for (const c of targets) {
+        get().splitClipAt(c.id, t)
+      }
+    },
     setLoopStart: (t) => set({ loopStart: t }),
     setLoopEnd: (t) => set({ loopEnd: t }),
     clearLoop: () => set({ loopStart: null, loopEnd: null }),
@@ -451,7 +773,61 @@ export const useProjectStore = create<ProjectState>((set, get) => {
       return track
     },
 
+    addTrack: (kind, name) => {
+      const state = get()
+      const index = state.project.tracks.length
+      const track = createTrack(
+        index,
+        kind,
+        name ?? `${kind === 'midi' ? 'MIDI' : '音频'} ${index + 1}`,
+      )
+      set({
+        project: { ...state.project, tracks: [...state.project.tracks, track] },
+      })
+      commit('addTrack')
+      return track
+    },
+
+    createSamplerTrack: (source, opts) => {
+      const state = get()
+      const index = state.project.tracks.length
+      const baseName = source.name.replace(/\.[^.]+$/, '')
+      const track = createTrack(index, 'midi', `${baseName} 采样`)
+      track.sampler = {
+        sampleFile: source.filePath,
+        sampleName: source.name,
+        rootNote: 60,
+        keyLow: 24,
+        keyHigh: 96,
+        attack: 0.005,
+        decay: 0.08,
+        sustain: 0.8,
+        release: 0.2,
+        cutoff: 12000,
+        gain: 0.9,
+        ...opts,
+      }
+      set({
+        project: { ...state.project, tracks: [...state.project.tracks, track] },
+      })
+      commit('createSamplerTrack')
+      return track
+    },
+
+    updateSampler: (trackId, patch) => {
+      updateProject('updateSampler', (p) => ({
+        ...p,
+        tracks: p.tracks.map((t) =>
+          t.id === trackId && t.sampler
+            ? { ...t, sampler: { ...t.sampler, ...patch } }
+            : t,
+        ),
+      }))
+    },
+
     removeTrack: (trackId) => {
+      // 只从工程数据里移除轨道和引用，不触碰磁盘媒体文件；
+      // removeTrack 会进入撤销历史，Ctrl+Z 可恢复。
       set((s) => ({
         project: {
           ...s.project,
@@ -460,6 +836,43 @@ export const useProjectStore = create<ProjectState>((set, get) => {
         },
       }))
       commit('removeTrack')
+    },
+
+    duplicateTrack: (trackId) => {
+      const state = get()
+      const track = state.project.tracks.find((t) => t.id === trackId)
+      if (!track) return
+      const newTrack: AudioTrack = {
+        ...track,
+        id: genId('track'),
+        name: `${track.name} 副本`,
+        armed: false,
+      }
+      const clips = state.project.clips
+        .filter((c) => c.trackId === trackId)
+        .map((c) =>
+          c.kind === 'midi'
+            ? {
+                ...c,
+                id: genId('mclip'),
+                trackId: newTrack.id,
+                notes: c.notes.map((n) => ({ ...n, id: genId('note') })),
+              }
+            : {
+                ...c,
+                id: genId('clip'),
+                trackId: newTrack.id,
+                buffer: c.buffer ?? getAudioEngine().getBuffer(c.filePath),
+              },
+        )
+      set((s) => ({
+        project: {
+          ...s.project,
+          tracks: [...s.project.tracks, newTrack],
+          clips: [...s.project.clips, ...clips],
+        },
+      }))
+      commit('duplicateTrack')
     },
 
     renameTrack: (trackId, name) => {
@@ -483,15 +896,9 @@ export const useProjectStore = create<ProjectState>((set, get) => {
       const state = get()
       const track = state.project.tracks.find((t) => t.id === trackId)
       if (!track) return
-      // L6 互斥单选：任意 track solo → 其他全部 unsolo
-      const wasSolo = track.solo
       updateProject('toggleSolo', (p) => ({
         ...p,
-        tracks: p.tracks.map((t) => {
-          if (t.id === trackId) return { ...t, solo: !wasSolo }
-          // 关闭旧的 solo
-          return wasSolo ? t : { ...t, solo: false }
-        }),
+        tracks: updateTrack(p.tracks, trackId, { solo: !track.solo }),
       }))
     },
 
@@ -554,32 +961,41 @@ export const useProjectStore = create<ProjectState>((set, get) => {
 
     duplicateSelection: () => {
       const state = get()
-      const clip = state.project.clips.find((c) => c.id === state.currentClipId)
-      if (!clip) return
-      const newStartTime = clip.startTime + clip.duration + 0.1
-      if (clip.kind === 'audio') {
-        if (!clip.buffer) return
-        const engine = getAudioEngine()
-        const newId = genId('clip')
-        engine.setBuffer(newId, clip.buffer, clip.name)
-        const newClip: AudioClip = {
-          ...createClip(clip.trackId, clip.name, newId, clip.buffer.duration, newStartTime),
-          id: newId,
-          buffer: clip.buffer,
+      const ids =
+        state.selectedClipIds.length > 0
+          ? state.selectedClipIds
+          : state.currentClipId
+            ? [state.currentClipId]
+            : []
+      const clips = state.project.clips.filter((c) => ids.includes(c.id))
+      if (clips.length === 0) return
+      const minStart = Math.min(...clips.map((c) => c.startTime))
+      const maxEnd = Math.max(...clips.map((c) => c.startTime + c.duration))
+      const offset = maxEnd - minStart + 0.1
+      const engine = getAudioEngine()
+      const copies: AnyClip[] = clips.map((c) => {
+        if (c.kind === 'midi') {
+          return {
+            ...c,
+            id: genId('mclip'),
+            startTime: c.startTime + offset,
+            notes: c.notes.map((n) => ({ ...n, id: genId('note') })),
+          }
         }
-        set((s) => ({
-          project: { ...s.project, clips: [...s.project.clips, newClip] },
-        }))
-      } else {
-        // midi
-        const notesDeep = clip.notes.map((n) => ({ ...n, id: genId('note') }))
-        const newClip: MidiClip = {
-          ...createMidiClip(clip.trackId, notesDeep, clip.duration, newStartTime, clip.name),
+        const buf = c.buffer ?? engine.getBuffer(c.filePath)
+        return {
+          ...c,
+          id: genId('clip'),
+          startTime: c.startTime + offset,
+          buffer: buf,
         }
-        set((s) => ({
-          project: { ...s.project, clips: [...s.project.clips, newClip] },
-        }))
-      }
+      })
+      const newIds = copies.map((c) => c.id)
+      set((s) => ({
+        project: { ...s.project, clips: [...s.project.clips, ...copies] },
+        selectedClipIds: newIds,
+        currentClipId: newIds[0] ?? null,
+      }))
       commit('duplicateSelection')
     },
 
@@ -596,7 +1012,12 @@ export const useProjectStore = create<ProjectState>((set, get) => {
     },
     setProjectTimeSignature: (ts) => {
       if (!['4/4', '3/4', '6/8', '7/8'].includes(ts)) return
-      updateProject('setProjectTimeSignature', (p) => ({ ...p, timeSignature: ts }))
+      updateProject('setProjectTimeSignature', (p) => ({
+        ...p,
+        timeSignature: ts,
+        metronomePattern: normalizeMetronomePattern(p.metronomePattern, ts),
+      }))
+      syncMetronomeToEngine()
     },
     setProjectKey: (k) => {
       if (!k || !k.root || !k.mode) return
@@ -605,7 +1026,38 @@ export const useProjectStore = create<ProjectState>((set, get) => {
     toggleMetronome: () => {
       const next = !get().project.metronomeEnabled
       updateProject('toggleMetronome', (p) => ({ ...p, metronomeEnabled: next }))
-      getAudioEngine().setMetronomeEnabled(next)
+      syncMetronomeToEngine()
+    },
+    toggleMetronomeMute: () => {
+      const next = !get().project.metronomeMuted
+      updateProject('toggleMetronomeMute', (p) => ({ ...p, metronomeMuted: next }))
+      syncMetronomeToEngine()
+    },
+    setMetronomeMute: (muted) => {
+      updateProject('setMetronomeMute', (p) => ({ ...p, metronomeMuted: muted }))
+      syncMetronomeToEngine()
+    },
+    setMetronomeEnabled: (enabled) => {
+      updateProject('setMetronomeEnabled', (p) => ({ ...p, metronomeEnabled: enabled }))
+      syncMetronomeToEngine()
+    },
+    setMetronomeGain: (gain) => {
+      updateProject('setMetronomeGain', (p) => ({
+        ...p,
+        metronomeGain: Math.max(0, Math.min(1.5, gain)),
+      }))
+      syncMetronomeToEngine()
+    },
+    setMetronomeSound: (sound) => {
+      updateProject('setMetronomeSound', (p) => ({ ...p, metronomeSound: sound }))
+      syncMetronomeToEngine()
+    },
+    setMetronomePattern: (pattern) => {
+      updateProject('setMetronomePattern', (p) => ({
+        ...p,
+        metronomePattern: normalizeMetronomePattern(pattern, p.timeSignature),
+      }))
+      syncMetronomeToEngine()
     },
 
     // ===== L8 Piano Roll =====
@@ -874,26 +1326,40 @@ export const useProjectStore = create<ProjectState>((set, get) => {
       // 若该 clip 属于某 group，整组一起平移（保留组内相对位置）
       const state = get()
       const group = (state.project.groups ?? []).find((g) => g.clipIds.includes(clipId))
-      const targetTrackId = newTrackId
+      const main = state.project.clips.find((c) => c.id === clipId)
+      if (!main) return
+      const requestedTrack = newTrackId
+        ? state.project.tracks.find((t) => t.id === newTrackId)
+        : undefined
+
       if (!group) {
-        updateProject('moveClip', (p) => ({
+        const targetTrackId = trackAcceptsClip(requestedTrack, main)
+          ? requestedTrack!.id
+          : main.trackId
+        updateProjectQuiet('moveClip', (p) => ({
           ...p,
           clips: p.clips.map((c) =>
             c.id === clipId
-              ? { ...c, startTime: Math.max(0, newStartTime), trackId: targetTrackId ?? c.trackId }
+              ? { ...c, startTime: Math.max(0, newStartTime), trackId: targetTrackId }
               : c,
           ),
         }))
         return
       }
-      const main = state.project.clips.find((c) => c.id === clipId)
-      if (!main) return
+
       const delta = newStartTime - main.startTime
-      updateProject('moveGroup', (p) => ({
+      const groupClips = state.project.clips.filter((c) => group.clipIds.includes(c.id))
+      const canRetargetGroup =
+        !!requestedTrack && groupClips.every((c) => c.kind === requestedTrack.kind)
+      updateProjectQuiet('moveGroup', (p) => ({
         ...p,
         clips: p.clips.map((c) =>
           group.clipIds.includes(c.id)
-            ? { ...c, startTime: Math.max(0, c.startTime + delta), trackId: targetTrackId ?? c.trackId }
+            ? {
+                ...c,
+                startTime: Math.max(0, c.startTime + delta),
+                trackId: canRetargetGroup ? requestedTrack!.id : c.trackId,
+              }
             : c,
         ),
       }))
@@ -959,8 +1425,9 @@ export const useProjectStore = create<ProjectState>((set, get) => {
     snapClipToZeroCrossings: (clipId) => {
       const state = get()
       const clip = state.project.clips.find((c) => c.id === clipId)
-      if (!clip || !isAudioClip(clip) || !clip.buffer) return
-      const buf = clip.buffer
+      if (!clip || !isAudioClip(clip)) return
+      const buf = clip.buffer ?? getAudioEngine().getBuffer(clip.filePath)
+      if (!buf) return
       const sr = buf.sampleRate
       const ch = buf.getChannelData(0)
       // 在 offset 附近搜最近过零点
@@ -990,7 +1457,7 @@ export const useProjectStore = create<ProjectState>((set, get) => {
     },
 
     resizeClipLeft: (clipId, newOffset, newDuration, newStartTime) => {
-      updateProject('resizeClipLeft', (p) => ({
+      updateProjectQuiet('resizeClipLeft', (p) => ({
         ...p,
         clips: p.clips.map((c) =>
           c.id === clipId
@@ -1006,7 +1473,7 @@ export const useProjectStore = create<ProjectState>((set, get) => {
     },
 
     resizeClipRight: (clipId, newDuration) => {
-      updateProject('resizeClipRight', (p) => ({
+      updateProjectQuiet('resizeClipRight', (p) => ({
         ...p,
         clips: p.clips.map((c) =>
           c.id === clipId ? { ...c, duration: Math.max(0.05, newDuration) } : c,
@@ -1017,23 +1484,67 @@ export const useProjectStore = create<ProjectState>((set, get) => {
     splitClipAt: (clipId, atTime) => {
       set((s) => {
         const clip = s.project.clips.find((c) => c.id === clipId)
-        if (!clip || !isAudioClip(clip)) return s
+        if (!clip) return s
         const clipEnd = clip.startTime + clip.duration
         if (atTime <= clip.startTime + 0.01 || atTime >= clipEnd - 0.01) return s
         const leftDuration = atTime - clip.startTime
-        const newClip: AudioClip = {
+        if (isAudioClip(clip)) {
+          const newClip: AudioClip = {
+            ...clip,
+            id: `${clip.id}_b_${Date.now().toString(36)}`,
+            startTime: atTime,
+            duration: clipEnd - atTime,
+            offset: clip.offset + leftDuration,
+          }
+          const updatedClip: AudioClip = { ...clip, duration: leftDuration }
+          return {
+            project: {
+              ...s.project,
+              clips: s.project.clips.flatMap((c) =>
+                c.id === clipId ? [updatedClip, newClip] : [c],
+              ),
+            },
+          }
+        }
+        const leftNotes: MidiNote[] = []
+        const rightNotes: MidiNote[] = []
+        for (const note of clip.notes) {
+          const absStart = note.startSec
+          const absEnd = note.startSec + note.durationSec
+          if (absEnd <= leftDuration) {
+            leftNotes.push(note)
+          } else if (absStart >= leftDuration) {
+            rightNotes.push({
+              ...note,
+              id: genId('note'),
+              startSec: absStart - leftDuration,
+            })
+          } else {
+            leftNotes.push({
+              ...note,
+              durationSec: Math.max(0.01, leftDuration - absStart),
+            })
+            rightNotes.push({
+              ...note,
+              id: genId('note'),
+              startSec: 0,
+              durationSec: Math.max(0.01, absEnd - leftDuration),
+            })
+          }
+        }
+        const rightClip: MidiClip = {
           ...clip,
-          id: `${clip.id}_b_${Date.now().toString(36)}`,
+          id: genId('mclip'),
           startTime: atTime,
           duration: clipEnd - atTime,
-          offset: clip.offset + leftDuration,
+          notes: rightNotes,
         }
-        const updatedClip: AudioClip = { ...clip, duration: leftDuration }
+        const leftClip: MidiClip = { ...clip, duration: leftDuration, notes: leftNotes }
         return {
           project: {
             ...s.project,
             clips: s.project.clips.flatMap((c) =>
-              c.id === clipId ? [updatedClip, newClip] : [c],
+              c.id === clipId ? [leftClip, rightClip] : [c],
             ),
           },
         }
@@ -1057,27 +1568,31 @@ export const useProjectStore = create<ProjectState>((set, get) => {
     undo: () => {
       const state = get()
       if (state.past.length === 0) return null
-      const previous = state.past[state.past.length - 1]!
+      const previous = rehydrateProject(state.past[state.past.length - 1]!)
       set({
         past: state.past.slice(0, -1),
-        future: [...state.future, structuredClone(state.project)],
+        future: [...state.future, structuredClone(snapshotProject(state.project))],
         project: previous,
         isDirty: true,
         _lastLabel: null,
       })
+      lastCommittedProject = snapshotProject(previous)
+      syncMetronomeToEngine()
       return previous
     },
     redo: () => {
       const state = get()
       if (state.future.length === 0) return null
-      const next = state.future[state.future.length - 1]!
+      const next = rehydrateProject(state.future[state.future.length - 1]!)
       set({
         future: state.future.slice(0, -1),
-        past: [...state.past, structuredClone(state.project)],
+        past: [...state.past, structuredClone(snapshotProject(state.project))],
         project: next,
         isDirty: true,
         _lastLabel: null,
       })
+      lastCommittedProject = snapshotProject(next)
+      syncMetronomeToEngine()
       return next
     },
     canUndo: () => get().past.length > 0,
@@ -1086,25 +1601,86 @@ export const useProjectStore = create<ProjectState>((set, get) => {
     setProjectPath: (path) => set({ projectPath: path }),
 
     pushRecent: (path) => {
-      const filtered = get().recentProjects.filter((p) => p !== path)
-      const next = [path, ...filtered].slice(0, RECENT_MAX)
-      set({ recentProjects: next })
-      try {
-        localStorage.setItem(RECENT_KEY, JSON.stringify(next))
-      } catch {
-        // ignore
-      }
+      set((s) => {
+        const existing = s.recentProjects.find(
+          (p) => p.path.toLowerCase() === path.toLowerCase(),
+        )
+        const entry: RecentProjectEntry = {
+          path,
+          name: existing?.name ?? recentName(path),
+          openedAt: Date.now(),
+        }
+        return {
+          recentProjects: [
+            entry,
+            ...s.recentProjects.filter((p) => p.path.toLowerCase() !== path.toLowerCase()),
+          ].slice(0, RECENT_MAX),
+        }
+      })
+      void window.mondo
+        .addRecentProject(path)
+        .then((recent) => set({ recentProjects: recent }))
+        .catch(() => {
+          // 忽略：最近列表只是便利功能，不应影响工程保存
+        })
     },
 
     loadRecentFromStorage: () => {
+      void window.mondo
+        .getRecentProjects()
+        .then((recent) => set({ recentProjects: recent }))
+        .catch(() => {
+          // ignore
+        })
+    },
+
+    restoreSession: async () => {
+      if (get().sessionRestored) return
+      set({ sessionRestored: true, sessionRestoring: true })
       try {
-        const raw = localStorage.getItem(RECENT_KEY)
-        if (raw) {
-          const arr = JSON.parse(raw)
-          if (Array.isArray(arr)) {
-            set({ recentProjects: arr.filter((s) => typeof s === 'string') })
+        const user = await window.mondo.getUserState()
+        let recent = user.recent
+        let last = user.lastProjectPath
+
+        // 旧版本把最近工程放在 localStorage；首次升级时迁移到 ~/.mondo
+        if (recent.length === 0) {
+          const legacy = readLegacyRecentProjects()
+          if (legacy.length > 0) {
+            for (const legacyPath of legacy.slice().reverse()) {
+              await window.mondo.addRecentProject(legacyPath)
+            }
+            recent = await window.mondo.getRecentProjects()
+            last = recent[0]?.path ?? null
+            if (last) await window.mondo.setLastProject(last)
+            try {
+              localStorage.removeItem(RECENT_KEY)
+            } catch {
+              // ignore
+            }
           }
         }
+
+        set({ recentProjects: recent })
+
+        if (user.settings.restoreLastProject && last) {
+          const ok = await get().loadProject(last, { silent: true })
+          if (!ok) {
+            // 工程目录被移动或删除了：清掉“上次工程”，保留最近列表让用户手动打开
+            await window.mondo.setLastProject(null)
+          }
+        }
+      } catch (err) {
+        console.warn('[mondo] 恢复上次工程失败:', err)
+      } finally {
+        set({ sessionRestoring: false })
+      }
+    },
+
+    clearRecentProjects: async () => {
+      const recent = await window.mondo.clearRecentProjects()
+      set({ recentProjects: recent })
+      try {
+        localStorage.removeItem(RECENT_KEY)
       } catch {
         // ignore
       }
@@ -1119,29 +1695,45 @@ export const useProjectStore = create<ProjectState>((set, get) => {
         target = await window.mondo.pickProjectDirectory('save')
         if (!target) return { ok: false, dirPath: null }
       }
-      // Collect media payloads from engine buffers
+      // Collect media payloads from engine buffers, and assign safe media IDs.
       const engine = getAudioEngine()
       const mediaMap: Record<string, MediaBufferEntry> = {}
-      const seen = new Set<string>()
-      // Clips in this project — collect unique filePath keys
+      const mediaIdMap: Record<string, string> = {}
+      const usedIds = new Set<string>()
+      let mediaIndex = 0
       for (const clip of state.project.clips) {
         if (!isAudioClip(clip)) continue
-        if (seen.has(clip.filePath)) continue
+        if (mediaIdMap[clip.filePath]) continue
         const buf = engine.getBuffer(clip.filePath)
         if (!buf) continue
-        seen.add(clip.filePath)
-        // Re-encode the buffer to a wav ArrayBuffer
-        const wav = encodeWavFromBuffer(buf)
-        mediaMap[clip.filePath] = {
-          mediaId: clip.filePath,
-          name: clip.name,
-          buffer: wav,
+        let mediaId: string
+        if (isSafeMediaId(clip.filePath) && !usedIds.has(clip.filePath)) {
+          mediaId = clip.filePath
+        } else {
+          const base = sanitizeMediaIdBase(clip.filePath)
+          mediaId = `m${String(mediaIndex++).padStart(3, '0')}_${base}`
+          while (usedIds.has(mediaId)) {
+            mediaId = `m${String(mediaIndex++).padStart(3, '0')}_${base}`
+          }
+        }
+        usedIds.add(mediaId)
+        mediaIdMap[clip.filePath] = mediaId
+        mediaMap[mediaId] = {
+          mediaId,
+          name: clip.name || basenameOf(clip.filePath),
+          buffer: encodeWavCached(buf),
         }
       }
       const persisted: PersistedProject = toPersisted(state.project, mediaMap, {
-        ui: { trackHeight: state.ui.trackHeight },
+        ui: {
+          trackHeight: state.ui.trackHeight,
+          view: state.ui.view,
+          reverbBusEnabled: state.ui.reverbBusEnabled,
+          reverbBusLevel: state.ui.reverbBusLevel,
+        },
         snapping: { ...state.snapping },
         favorites: [...state.favorites],
+        mediaIdMap,
       })
       const mediaBuffers: MediaBufferPayload[] = Object.values(mediaMap).map((m) => ({
         mediaId: m.mediaId,
@@ -1159,61 +1751,100 @@ export const useProjectStore = create<ProjectState>((set, get) => {
       return { ok: result.ok, dirPath: result.dirPath }
     },
 
-    loadProject: async (dirPath: string) => {
-      const result = await window.mondo.loadProject(dirPath)
-      const engine = getAudioEngine()
-      // Decode each media file's buffer
-      const mediaBuffers: Record<string, AudioBuffer> = {}
-      for (const m of result.mediaFiles) {
-        const buf = await engine.loadWav(m.buffer, m.mediaId, m.name)
-        mediaBuffers[m.mediaId] = buf
-      }
-      const loaded = fromPersisted(result.projectJson as PersistedProject, mediaBuffers)
-      set({
-        project: loaded.project,
-        ui: {
-          ...DEFAULT_UI,
-          trackHeight: loaded.ui.trackHeight,
-          view: loaded.ui.view ?? 'arrange',
-          reverbBusEnabled: loaded.ui.reverbBusEnabled ?? true,
-          reverbBusLevel: loaded.ui.reverbBusLevel ?? 0.5,
-        },
-        snapping: { ...DEFAULT_SNAPPING, ...loaded.snapping },
-        favorites: loaded.favorites,
-        helpOpen: null,
-        userLoops: [],
-        isDirty: false,
-        projectPath: dirPath,
-        past: [],
-        future: [],
-        _lastLabel: null,
-        selection: null,
-        viewport: null,
-        clipboard: null,
-        selectedClipIds: [],
-      })
-      // L7: 还原后同步 Reverb Bus 状态到 engine
-      getAudioEngine().setReverbBusEnabled(loaded.ui.reverbBusEnabled ?? true)
-      getAudioEngine().setReverbBusLevel(loaded.ui.reverbBusLevel ?? 0.5)
-      // L8: 还原 Metronome 开关
-      getAudioEngine().setMetronomeEnabled(loaded.project.metronomeEnabled === true)
-      for (const t of loaded.project.tracks) {
-        if (t.sends?.reverb !== undefined) {
-          getAudioEngine().setTrackSend(t.id, t.sends.reverb)
+    loadProject: async (dirPath: string, opts?: { silent?: boolean }) => {
+      try {
+        const result = await window.mondo.loadProject(dirPath)
+        const engine = getAudioEngine()
+        // Decode each media file's buffer
+        const mediaBuffers: Record<string, AudioBuffer> = {}
+        for (const m of result.mediaFiles) {
+          const buf = await engine.loadWav(m.buffer, m.mediaId, m.name)
+          mediaBuffers[m.mediaId] = buf
         }
+        const loaded = fromPersisted(result.projectJson as PersistedProject, mediaBuffers)
+        engine.resetTracks()
+        set({
+          project: loaded.project,
+          ui: {
+            ...DEFAULT_UI,
+            trackHeight: loaded.ui.trackHeight,
+            view: loaded.ui.view === 'mixer' ? 'arrange' : loaded.ui.view ?? 'arrange',
+            reverbBusEnabled: loaded.ui.reverbBusEnabled ?? true,
+            reverbBusLevel: loaded.ui.reverbBusLevel ?? 0.5,
+          },
+          snapping: { ...DEFAULT_SNAPPING, ...loaded.snapping },
+          favorites: loaded.favorites,
+          helpOpen: null,
+          userLoops: [],
+          isDirty: false,
+          projectPath: dirPath,
+          past: [],
+          future: [],
+          _lastLabel: null,
+          selection: null,
+          viewport: null,
+          clipboard: null,
+          selectedClipIds: [],
+          currentTrackId: null,
+          currentTime: 0,
+          arrangeTime: 0,
+          playStartMarker: null,
+          isPlaying: false,
+          isPaused: false,
+          loopStart: null,
+          loopEnd: null,
+        })
+        lastCommittedProject = snapshotProject(loaded.project)
+        // L7: 还原后同步 Reverb Bus 状态到 engine
+        getAudioEngine().setReverbBusEnabled(loaded.ui.reverbBusEnabled ?? true)
+        getAudioEngine().setReverbBusLevel(loaded.ui.reverbBusLevel ?? 0.5)
+        // M1: master 推子
+        getAudioEngine().setMasterGain(loaded.project.masterGain ?? 1)
+        // L8: 还原 Metronome 开关 / 模式 / 音色
+        syncMetronomeToEngine()
+        const missing = loaded.project.clips.filter(
+          (c) => isAudioClip(c) && !c.buffer && !!c.filePath,
+        )
+        if (missing.length > 0) {
+          const names = Array.from(new Set(missing.map((c) => c.name))).slice(0, 8)
+          window.alert(
+            `以下媒体文件缺失，相关 clip 将没有声音：\n${names.join('\n')}` +
+              (missing.length > names.length ? `\n… 共 ${missing.length} 个` : ''),
+          )
+        }
+        for (const t of loaded.project.tracks) {
+          if (t.sends?.reverb !== undefined) {
+            getAudioEngine().setTrackSend(t.id, t.sends.reverb)
+          }
+        }
+        get().pushRecent(dirPath)
+        return true
+      } catch (err) {
+        console.error('[mondo] 打开工程失败:', err)
+        if (!opts?.silent) {
+          const message = err instanceof Error ? err.message : String(err)
+          window.alert(`打开工程失败：\n${dirPath}\n\n${message}`)
+        }
+        return false
       }
-      get().pushRecent(dirPath)
     },
 
     newProject: () => {
+      if (typeof window.mondo.setProjectDir === 'function') {
+        void window.mondo.setProjectDir(null)
+      }
+      const fresh = createProject()
       set({
-        project: createProject(),
+        project: fresh,
         isDirty: false,
         projectPath: null,
         past: [],
         future: [],
         _lastLabel: null,
+        _lastCommitAt: 0,
         currentTime: 0,
+        arrangeTime: 0,
+        playStartMarker: null,
         loopStart: null,
         loopEnd: null,
         currentClipId: null,
@@ -1221,6 +1852,7 @@ export const useProjectStore = create<ProjectState>((set, get) => {
         viewport: null,
         clipboard: null,
         selectedClipIds: [],
+        currentTrackId: null,
         effectRackOpen: false,
         ui: { ...DEFAULT_UI },
         snapping: { ...DEFAULT_SNAPPING },
@@ -1228,7 +1860,12 @@ export const useProjectStore = create<ProjectState>((set, get) => {
         helpOpen: null,
         userLoops: [],
       })
-      getAudioEngine().stop()
+      lastCommittedProject = snapshotProject(fresh)
+      getAudioEngine().resetTracks()
+      getAudioEngine().setMasterGain(1)
+      syncMetronomeToEngine()
+      // 用户主动新建 / 关闭工程后，下次启动不应再自动打开旧的工程
+      void window.mondo.setLastProject(null)
     },
 
     // ===== L4 single-file editor actions =====
@@ -1425,7 +2062,7 @@ export const useProjectStore = create<ProjectState>((set, get) => {
     addMidiTrack: (name) => {
       const state = get()
       const idx = state.project.tracks.length
-      const track = createTrack(idx, 'midi', name ?? `MIDI ${idx + 1}`)
+      const track = createTrack(idx, 'midi', name ?? `乐器 ${idx + 1}`)
       set({
         project: { ...state.project, tracks: [...state.project.tracks, track] },
       })
@@ -1484,9 +2121,91 @@ export const useProjectStore = create<ProjectState>((set, get) => {
       set({ isBouncing: true, bounceProgress: 0 })
       try {
         const { bounceToWav } = await import('../audio/Bounce')
-        const wav = await bounceToWav(get().project, opts)
+        const s = get()
+        const wav = await bounceToWav(s.project, {
+          ...opts,
+          reverbEnabled: opts.reverbEnabled ?? s.ui.reverbBusEnabled,
+          reverbLevel: opts.reverbLevel ?? s.ui.reverbBusLevel,
+        })
         set({ isBouncing: false, bounceProgress: 1 })
         return wav
+      } catch (e) {
+        set({ isBouncing: false, bounceProgress: 0 })
+        throw e
+      }
+    },
+
+    bounceProjectToMp3: async (opts) => {
+      set({ isBouncing: true, bounceProgress: 0 })
+      try {
+        const { bounceToWav } = await import('../audio/Bounce')
+        const s = get()
+        const wav = await bounceToWav(s.project, {
+          startSec: opts.startSec,
+          endSec: opts.endSec,
+          sampleRate: opts.sampleRate ?? 48000,
+          channels: opts.channels ?? 2,
+          includeMidi: true,
+          reverbEnabled: opts.reverbEnabled ?? s.ui.reverbBusEnabled,
+          reverbLevel: opts.reverbLevel ?? s.ui.reverbBusLevel,
+        })
+        const mp3 = await window.mondo.encodeMp3(wav, opts.bitrate ?? 192)
+        set({ isBouncing: false, bounceProgress: 1 })
+        return mp3
+      } catch (e) {
+        set({ isBouncing: false, bounceProgress: 0 })
+        throw e
+      }
+    },
+
+    renderMidiClipToAudio: async (clipId) => {
+      const s = get()
+      const clip = s.project.clips.find((c) => c.id === clipId)
+      if (!clip || !isMidiClip(clip)) return null
+      const sourceTrack = s.project.tracks.find((t) => t.id === clip.trackId)
+      if (!sourceTrack) return null
+      set({ isBouncing: true, bounceProgress: 0 })
+      try {
+        const { bounceProject } = await import('../audio/Bounce')
+        const tempTrack = { ...sourceTrack, muted: false, solo: false }
+        const buffer = await bounceProject(
+          {
+            ...s.project,
+            masterGain: 1,
+            tracks: [tempTrack],
+            clips: [clip],
+            groups: [],
+          },
+          {
+            startSec: clip.startTime,
+            endSec: clip.startTime + clip.duration + 1.5,
+            sampleRate: s.project.sampleRate ?? 48000,
+            channels: 2,
+            includeMidi: true,
+            reverbEnabled: s.ui.reverbBusEnabled,
+            reverbLevel: s.ui.reverbBusLevel,
+          },
+        )
+        const key = `render_${clip.id}_${Date.now().toString(36)}`
+        getAudioEngine().setBuffer(key, buffer, `${clip.name}_audio`)
+        const newTrack = get().addTrack('audio', `${sourceTrack.name} → 音频`)
+        const audioClip = createClip(
+          newTrack.id,
+          `${clip.name} (Audio)`,
+          key,
+          buffer.duration,
+          clip.startTime,
+        )
+        audioClip.buffer = buffer
+        set((st) => ({
+          project: { ...st.project, clips: [...st.project.clips, audioClip] },
+          selectedClipIds: [audioClip.id],
+          currentClipId: audioClip.id,
+        }))
+        commit('renderMidiToAudio')
+        get().setTrackMute(sourceTrack.id, true)
+        set({ isBouncing: false, bounceProgress: 1 })
+        return { trackId: newTrack.id, clipId: audioClip.id }
       } catch (e) {
         set({ isBouncing: false, bounceProgress: 0 })
         throw e
@@ -1505,6 +2224,9 @@ export const useProjectStore = create<ProjectState>((set, get) => {
 
     toggleSnapping: (key) =>
       set((s) => ({ snapping: { ...s.snapping, [key]: !s.snapping[key] } })),
+
+    setSnapGridDivision: (division) =>
+      set((s) => ({ snapping: { ...s.snapping, gridDivision: division } })),
 
     addFavorite: (id) =>
       set((s) =>
@@ -1537,7 +2259,30 @@ export const useProjectStore = create<ProjectState>((set, get) => {
      * startSec：drop 的工程时间（秒）
      */
     // ===== L7 View + Reverb Bus =====
-    setView: (v) => set((s) => ({ ui: { ...s.ui, view: v } })),
+    setView: (v) => {
+      const s = get()
+      if (s.ui.view === v) return
+      // 编排 / 详情是两个独立的播放上下文，切换时停止当前播放。
+      if (s.isPlaying || s.isPaused) getAudioEngine().stop()
+      let currentTime = s.currentTime
+      let arrangeTime = s.arrangeTime
+      if (v === 'detail') {
+        // 暂存编排播放头，详情页从片段开头开始。
+        if (s.ui.view === 'arrange') arrangeTime = s.currentTime
+        const clip = s.project.clips.find((c) => c.id === s.currentClipId)
+        if (clip) currentTime = clip.startTime
+      } else if (v === 'arrange' && s.ui.view === 'detail') {
+        currentTime = arrangeTime
+      }
+      set({
+        ui: { ...s.ui, view: v },
+        currentTime,
+        arrangeTime,
+        isPlaying: false,
+        isPaused: false,
+        playStartMarker: null,
+      })
+    },
 
     setReverbBusEnabled: (enabled) => {
       set((s) => ({ ui: { ...s.ui, reverbBusEnabled: enabled } }))
@@ -1548,6 +2293,12 @@ export const useProjectStore = create<ProjectState>((set, get) => {
       const clamped = Math.max(0, Math.min(1, level))
       set((s) => ({ ui: { ...s.ui, reverbBusLevel: clamped } }))
       getAudioEngine().setReverbBusLevel(clamped)
+    },
+
+    setMasterGain: (value) => {
+      const clamped = Math.max(0, Math.min(2, value))
+      updateProject('setMasterGain', (p) => ({ ...p, masterGain: clamped }))
+      getAudioEngine().setMasterGain(clamped)
     },
 
     setTrackSend: (trackId, amount) => {
@@ -1564,6 +2315,22 @@ export const useProjectStore = create<ProjectState>((set, get) => {
         isDirty: true,
       }))
       getAudioEngine().setTrackSend(trackId, clamped)
+    },
+
+    setClipFade: (clipId, edge, seconds) => {
+      const state = get()
+      const clip = state.project.clips.find((c) => c.id === clipId)
+      if (!clip || !isAudioClip(clip)) return
+      const maxFade = Math.max(0, clip.duration / 2)
+      const v = Math.max(0, Math.min(maxFade, seconds))
+      updateProjectQuiet('setClipFade', (p) => ({
+        ...p,
+        clips: p.clips.map((c) =>
+          c.id === clipId
+            ? { ...c, ...(edge === 'in' ? { fadeIn: v } : { fadeOut: v }) }
+            : c,
+        ),
+      }))
     },
 
     addLoopToArrange: (loopId, targetTrackId, startSec) => {
@@ -1587,12 +2354,14 @@ export const useProjectStore = create<ProjectState>((set, get) => {
       const secPerBeat = 60 / state.project.tempo
       const durationSec = (loop.bars ?? 1) * 4 * secPerBeat
 
-      // 2. 决定 Track
+      // 2. 决定 Track：MIDI loop 落到音频轨时，自动新建一条 MIDI 轨
       let trackId = targetTrackId
-      if (!trackId) {
+      const targetTrack = state.project.tracks.find((t) => t.id === trackId)
+      const needKind = loop.kind === 'midi' ? 'midi' : 'audio'
+      if (!trackId || !targetTrack || targetTrack.kind !== needKind) {
         const newTrack: AudioTrack = {
           id: genId('track'),
-          kind: loop.kind === 'midi' ? 'midi' : 'audio',
+          kind: needKind,
           name: loop.trackName,
           color: TRACK_COLORS[state.project.tracks.length % TRACK_COLORS.length]!,
           gain: 1,

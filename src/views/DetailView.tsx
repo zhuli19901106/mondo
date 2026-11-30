@@ -1,11 +1,13 @@
 import { useEffect, useMemo } from 'react'
+import type { ReactNode } from 'react'
 import { useProjectStore } from '../state/projectStore'
-import { getAudioEngine } from '../audio/AudioEngine'
+import { seekDetailClip } from '../audio/detailTransport'
 import { MiniMap } from '../components/waveform/MiniMap'
 import { Waveform } from '../components/waveform/Waveform'
 import { isAudioClip } from '../audio/Clip'
 import { PianoRoll } from '../components/PianoRoll'
 import { commandBus } from '../commands/bus'
+import { Icon } from '../components/Icon'
 
 export function DetailView() {
   const currentClipId = useProjectStore((s) => s.currentClipId)
@@ -13,14 +15,11 @@ export function DetailView() {
   const track = useProjectStore((s) => s.project.tracks.find((t) => t.id === clip?.trackId))
   const currentTime = useProjectStore((s) => s.currentTime)
   const selection = useProjectStore((s) => s.selection)
-  const editorTool = useProjectStore((s) => s.editorTool)
   const viewport = useProjectStore((s) => s.viewport)
-  const selectClip = useProjectStore((s) => s.selectClip)
-  const setCurrentTime = useProjectStore((s) => s.setCurrentTime)
   const setSelection = useProjectStore((s) => s.setSelection)
   const clearSelection = useProjectStore((s) => s.clearSelection)
-  const setEditorTool = useProjectStore((s) => s.setEditorTool)
   const setViewport = useProjectStore((s) => s.setViewport)
+  const setView = useProjectStore((s) => s.setView)
   const splitAtPlayhead = useProjectStore((s) => s.splitAtPlayhead)
   const splitSelection = useProjectStore((s) => s.splitSelection)
   const deleteSelection = useProjectStore((s) => s.deleteSelection)
@@ -87,42 +86,12 @@ export function DetailView() {
       } else if (meta && e.key.toLowerCase() === 'v') {
         e.preventDefault()
         pasteAtPlayhead()
-      } else if (e.key === 's' && !meta) {
+      } else if (meta && e.key.toLowerCase() === 'k') {
         e.preventDefault()
-        if (e.shiftKey) splitSelection()
-        else splitAtPlayhead()
-      } else if (e.key.toLowerCase() === 'v' && !meta) {
-        setEditorTool('select')
-      } else if (e.key.toLowerCase() === 'c' && !meta) {
-        setEditorTool('razor')
-      } else if (e.key.toLowerCase() === 'z' && !meta) {
-        setEditorTool('zoom')
-      } else if (e.key === 'Home') {
+        splitAtPlayhead()
+      } else if (meta && e.key.toLowerCase() === 'b') {
         e.preventDefault()
-        setCurrentTime(clip.startTime)
-      } else if (e.key === 'End') {
-        e.preventDefault()
-        setCurrentTime(clip.startTime + clip.duration)
-      } else if (e.key === ' ') {
-        e.preventDefault()
-        const engine = getAudioEngine()
-        const tracks = useProjectStore.getState().project.tracks
-        const clips = useProjectStore.getState().project.clips
-        if (engine.isPlaying) {
-          engine.stop()
-          useProjectStore.setState({ isPlaying: false })
-        } else {
-          const sel = useProjectStore.getState().selection
-          if (sel && sel.clipId === clip.id) {
-            const from = clip.startTime + sel.startLocal
-            const to = clip.startTime + sel.endLocal
-            void engine.playRange(tracks, clips, from, to)
-            useProjectStore.setState({ isPlaying: true })
-          } else {
-            void engine.play(tracks, clips, currentTime)
-            useProjectStore.setState({ isPlaying: true })
-          }
-        }
+        splitSelection()
       }
     }
     window.addEventListener('keydown', onKey)
@@ -133,24 +102,46 @@ export function DetailView() {
     return (
       <div className="detail-view">
         <div className="detail-header">
-          <div className="name">No clip selected</div>
+          <div className="name">未选择片段</div>
         </div>
         <div className="detail-body">
-          <div className="empty">在 Arrange 视图里双击一个 clip 打开编辑器。</div>
+          <div className="empty">在编排区双击一个片段，打开编辑器。</div>
         </div>
       </div>
     )
   }
   if (!isAudioClip(clip)) {
     // L8: MIDI clip → PianoRoll
-    const instrumentName = track?.instrument?.name ?? 'No instrument'
+    const sampler = track?.sampler
+    const instrumentName = sampler
+      ? `采样乐器 · ${sampler.sampleName}`
+      : track?.instrument?.name ?? '未选择音色'
+    const samplerInfo = sampler
+      ? `root ${midiNoteName(sampler.rootNote)} · ${midiNoteName(sampler.keyLow)}–${midiNoteName(sampler.keyHigh)}`
+      : ''
     return (
       <div className="detail-view">
         <div className="detail-header">
           <div className="name">{clip.name}</div>
           <div className="meta">
-            {track?.name ?? 'No track'} · MIDI clip · {clip.notes.length} notes · {instrumentName}
+            {track?.name ?? '无轨道'} · MIDI 片段 · {clip.notes.length} 个音符 · {instrumentName}
+            {samplerInfo ? ` · ${samplerInfo}` : ''}
           </div>
+          <div className="spacer" />
+          {sampler && track ? (
+            <button
+              className="mini-btn detail-sound-btn"
+              title="打开采样乐器编辑器：采样源、root note、键区、ADSR、滤波"
+              onClick={() =>
+                window.dispatchEvent(
+                  new CustomEvent('mondo:openSamplerEditor', { detail: { trackId: track.id } }),
+                )
+              }
+            >
+              采样乐器
+            </button>
+          ) : null}
+          <button onClick={() => setView('arrange')} title="返回编排视图">✕</button>
         </div>
         <div className="detail-body piano-roll-body-wrap">
           <PianoRoll clip={clip} track={track!} />
@@ -168,40 +159,31 @@ export function DetailView() {
       <div className="detail-header">
         <div className="name">{clip.name}</div>
         <div className="meta">
-          {track?.name ?? 'No track'} · {clip.duration.toFixed(2)}s · {(clip.buffer?.numberOfChannels ?? 0)}ch
+          {track?.name ?? '无轨道'} · {clip.duration.toFixed(2)}s · {(clip.buffer?.numberOfChannels ?? 0)} 声道
         </div>
         <div className="spacer" />
         <div className="toolbar">
           <ToolButton
-            label="V"
-            title="选择 (V)"
-            active={editorTool === 'select'}
-            onClick={() => setEditorTool('select')}
+            label={<Icon name="scissors" />}
+            title="在播放头处切（Ctrl+K）"
+            onClick={splitAtPlayhead}
           />
           <ToolButton
-            label="C"
-            title="剃刀 (C)"
-            active={editorTool === 'razor'}
-            onClick={() => setEditorTool('razor')}
+            label={<Icon name="split" />}
+            title="在选区边缘切（Ctrl+B）"
+            onClick={splitSelection}
           />
-          <ToolButton
-            label="Z"
-            title="缩放 (Z)"
-            active={editorTool === 'zoom'}
-            onClick={() => setEditorTool('zoom')}
-          />
+          <ToolButton label={<Icon name="trim" />} title="保留选区" onClick={trimSelection} />
+          <ToolButton label={<Icon name="trash" />} title="删除选区（Delete）" onClick={deleteSelection} />
+          <ToolButton label={<Icon name="duplicate" />} title="复制选区（Ctrl+C）" onClick={copySelection} />
+          <ToolButton label={<Icon name="paste" />} title="在播放头处粘贴（Ctrl+V）" onClick={pasteAtPlayhead} />
           <span className="toolbar-sep" />
-          <ToolButton label="Split" title="在播放头处切 (S)" onClick={splitAtPlayhead} />
-          <ToolButton label="SplitSel" title="在选区处切 (Shift+S)" onClick={splitSelection} />
-          <ToolButton label="Trim" title="保留选区" onClick={trimSelection} />
-          <ToolButton label="Delete" title="删除选区 (Del)" onClick={deleteSelection} />
-          <ToolButton label="Copy" title="复制选区 (Ctrl+C)" onClick={copySelection} />
-          <ToolButton label="Paste" title="在播放头处粘贴 (Ctrl+V)" onClick={pasteAtPlayhead} />
-          <span className="toolbar-sep" />
-          <ToolButton label="ZoomSel" title="缩放到选区" onClick={zoomSelection} />
-          <ToolButton label="Fit" title="缩放到全段" onClick={zoomToFit} />
+          <ToolButton label={<Icon name="zoomSel" />} title="缩放到选区" onClick={zoomSelection} />
+          <ToolButton label={<Icon name="fit" />} title="缩放到全段" onClick={zoomToFit} />
         </div>
-        <button onClick={() => selectClip(null)}>Close</button>
+        <button onClick={() => setView('arrange')} title="返回编排视图">
+          <Icon name="close" />
+        </button>
       </div>
 
       <div className="detail-body">
@@ -221,11 +203,9 @@ export function DetailView() {
               viewport={vp}
               selection={localSel}
               playheadLocal={playheadLocal}
-              tool={editorTool}
-              onSeek={(local) => setCurrentTime(clip.startTime + local)}
+              onSeek={(local) => seekDetailClip(local)}
               onSetSelection={(s, e) => setSelection(clip.id, s, e)}
               onClearSelection={clearSelection}
-              onSplitAt={(local) => useProjectStore.getState().splitClipAt(clip.id, clip.startTime + local)}
               onSetViewport={(s, e) => setViewport(s, e)}
             />
             <div className="ruler">
@@ -234,7 +214,7 @@ export function DetailView() {
           </div>
           <InfoPanel
             clip={clip}
-            trackName={track?.name ?? 'No track'}
+            trackName={track?.name ?? '无轨道'}
             selection={localSel}
             playheadLocal={playheadLocal}
           />
@@ -262,7 +242,7 @@ function ToolButton({
   active,
   onClick,
 }: {
-  label: string
+  label: ReactNode
   title: string
   active?: boolean
   onClick: () => void
@@ -326,11 +306,11 @@ function InfoPanel({
   return (
     <div className="info-panel">
       <div className="info-row">
-        <span className="info-key">Clip</span>
+        <span className="info-key">片段</span>
         <span className="info-val">{clip.name}</span>
       </div>
       <div className="info-row">
-        <span className="info-key">Track</span>
+        <span className="info-key">轨道</span>
         <span className="info-val">{trackName}</span>
       </div>
       <div className="info-row">
@@ -338,11 +318,11 @@ function InfoPanel({
         <span className="info-val">{clip.duration.toFixed(3)}s</span>
       </div>
       <div className="info-row">
-        <span className="info-key">Sample Rate</span>
+        <span className="info-key">采样率</span>
         <span className="info-val">{sr} Hz</span>
       </div>
       <div className="info-row">
-        <span className="info-key">Channels</span>
+        <span className="info-key">声道</span>
         <span className="info-val">{ch}</span>
       </div>
       <div className="info-row">
@@ -376,4 +356,10 @@ function formatTimecode(t: number): string {
   const m = Math.floor(t / 60)
   const s = t - m * 60
   return `${String(m).padStart(2, '0')}:${s.toFixed(3).padStart(6, '0')}`
+}
+
+function midiNoteName(pitch: number): string {
+  const names = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B']
+  const pc = ((pitch % 12) + 12) % 12
+  return `${names[pc]}${Math.floor(pitch / 12) - 1}`
 }

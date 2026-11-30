@@ -26,6 +26,7 @@ export function LevelMeter({ trackId }: Props) {
     let peakHold = 0
     let peakDecay = 0
     let peakHoldTime = 0
+    let meterBuffer: Uint8Array | null = null
 
     const render = () => {
       const engine = getAudioEngine()
@@ -35,14 +36,16 @@ export function LevelMeter({ trackId }: Props) {
 
       let level = 0
       if (analyser) {
-        const buf = new Uint8Array(analyser.fftSize)
-        analyser.getByteTimeDomainData(buf)
+        if (!meterBuffer || meterBuffer.length !== analyser.fftSize) {
+          meterBuffer = new Uint8Array(analyser.fftSize)
+        }
+        analyser.getByteTimeDomainData(meterBuffer)
         let sum = 0
-        for (let i = 0; i < buf.length; i++) {
-          const v = (buf[i]! - 128) / 128
+        for (let i = 0; i < meterBuffer.length; i++) {
+          const v = (meterBuffer[i]! - 128) / 128
           sum += v * v
         }
-        const rms = Math.sqrt(sum / buf.length)
+        const rms = Math.sqrt(sum / meterBuffer.length)
         level = Math.min(1, rms * 3)
       }
 
@@ -76,5 +79,5 @@ export function LevelMeter({ trackId }: Props) {
     return () => cancelAnimationFrame(raf)
   }, [trackId])
 
-  return <canvas ref={canvasRef} className="level-meter" title={trackId ? 'Track level' : 'Master level'} />
+  return <canvas ref={canvasRef} className="level-meter" title={trackId ? '轨道电平' : '主输出电平'} />
 }

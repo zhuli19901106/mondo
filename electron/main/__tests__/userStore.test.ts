@@ -1,0 +1,113 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import {
+  _resetUserStoreForTests,
+  addRecentProject,
+  clearRecentProjects,
+  getUserState,
+  RECENT_MAX,
+  setLastProject,
+  setUserSettings,
+  setWindowState,
+  userStateFile,
+} from '../userStore'
+
+let home = ''
+
+beforeEach(async () => {
+  home = await mkdtemp(join(tmpdir(), 'mondo-user-'))
+  process.env['MONDO_HOME'] = home
+  _resetUserStoreForTests()
+})
+
+afterEach(async () => {
+  delete process.env['MONDO_HOME']
+  _resetUserStoreForTests()
+  await rm(home, { recursive: true, force: true })
+})
+
+describe('userStore (~/.mondo/state.json)', () => {
+  it('returns defaults when the state file does not exist', async () => {
+    const state = await getUserState()
+    expect(state.version).toBe(1)
+    expect(state.recent).toEqual([])
+    expect(state.lastProjectPath).toBeNull()
+    expect(state.window).toBeNull()
+    expect(state.settings.restoreLastProject).toBe(true)
+  })
+
+  it('moves an existing project to the front instead of duplicating it', async () => {
+    await addRecentProject('D:\\music\\Alpha')
+    await addRecentProject('D:\\music\\Beta')
+    await addRecentProject('d:\\music\\alpha')
+
+    const state = await getUserState()
+    expect(state.recent.map((p) => p.path)).toEqual(['d:\\music\\alpha', 'D:\\music\\Beta'])
+    expect(state.recent[0]?.name).toBe('Alpha')
+  })
+
+  it('keeps the friendly project name when the same path is re-added', async () => {
+    await addRecentProject('D:\\music\\folder', '我的工程')
+    const state = await addRecentProject('D:\\music\\folder')
+    expect(state.recent[0]?.name).toBe('我的工程')
+  })
+
+  it(`caps the recent list at ${RECENT_MAX} entries`, async () => {
+    for (let i = 0; i < RECENT_MAX + 3; i++) {
+      await addRecentProject(`D:\\music\\Project${i}`)
+    }
+    const state = await getUserState()
+    expect(state.recent).toHaveLength(RECENT_MAX)
+    expect(state.recent[0]?.name).toBe(`Project${RECENT_MAX + 2}`)
+  })
+
+  it('serializes concurrent recent updates', async () => {
+    await Promise.all([
+      addRecentProject('D:\\music\\A'),
+      addRecentProject('D:\\music\\B'),
+      addRecentProject('D:\\music\\C'),
+    ])
+    const state = await getUserState()
+    expect(state.recent.map((p) => p.name).sort()).toEqual(['A', 'B', 'C'])
+    expect(state.recent).toHaveLength(3)
+  })
+
+  it('persists last project, window state and settings and reloads them', async () => {
+    await setLastProject('D:\\music\\Alpha')
+    await setWindowState({ x: 10, y: 20, width: 1600, height: 900, maximized: false })
+    await setUserSettings({ restoreLastProject: false })
+
+    const raw = JSON.parse(await readFile(userStateFile(), 'utf8'))
+    expect(raw.lastProjectPath).toBe('D:\\music\\Alpha')
+    expect(raw.window.width).toBe(1600)
+    expect(raw.settings.restoreLastProject).toBe(false)
+
+    _resetUserStoreForTests()
+    const state = await getUserState()
+    expect(state.lastProjectPath).toBe('D:\\music\\Alpha')
+    expect(state.window).toMatchObject({ x: 10, y: 20, width: 1600, height: 900 })
+    expect(state.settings.restoreLastProject).toBe(false)
+  })
+
+  it('clears recents without touching the last project', async () => {
+    await addRecentProject('D:\\music\\Alpha')
+    await setLastProject('D:\\music\\Alpha')
+    const state = await clearRecentProjects()
+    expect(state.recent).toEqual([])
+    expect(state.lastProjectPath).toBe('D:\\music\\Alpha')
+  })
+
+  it('ignores corrupt files and falls back to defaults', async () => {
+    await addRecentProject('D:\\music\\Alpha')
+    const { writeFile } = await import('node:fs/promises')
+    await writeFile(userStateFile(), '{ not json', 'utf8')
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    _resetUserStoreForTests()
+    const state = await getUserState()
+    warn.mockRestore()
+    expect(state.recent).toEqual([])
+    expect(state.settings.restoreLastProject).toBe(true)
+  })
+})

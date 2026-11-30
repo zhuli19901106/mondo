@@ -21,7 +21,6 @@ export interface UndoableSlice {
   future: Project[]
   isDirty: boolean
   projectPath: string | null
-  recentProjects: string[]
   _lastLabel: string | null
   _lastCommitAt: number
   project: Project
@@ -32,11 +31,9 @@ export interface UndoableSlice {
   canRedo: () => boolean
   markClean: () => void
   setProjectPath: (path: string | null) => void
-  pushRecent: (path: string) => void
-  loadRecentFromStorage: () => void
 }
 
-export const UNDO_MAX_ENTRIES = 100
+export const UNDO_MAX_ENTRIES = 50
 export const UNDO_COALESCE_MS = 600
 
 export const undoableStateCreator: StateCreator<UndoableSlice, [], []> = (set, get) => ({
@@ -44,7 +41,6 @@ export const undoableStateCreator: StateCreator<UndoableSlice, [], []> = (set, g
   future: [],
   isDirty: false,
   projectPath: null,
-  recentProjects: [],
   _lastLabel: null,
   _lastCommitAt: 0,
   project: undefined as unknown as Project,
@@ -97,31 +93,6 @@ export const undoableStateCreator: StateCreator<UndoableSlice, [], []> = (set, g
   canRedo: () => get().future.length > 0,
   markClean: () => set({ isDirty: false }),
   setProjectPath: (path) => set({ projectPath: path }),
-
-  pushRecent: (path) => {
-    const filtered = get().recentProjects.filter((p) => p !== path)
-    const next = [path, ...filtered]
-    set({ recentProjects: next })
-    try {
-      localStorage.setItem('mondo.recentProjects', JSON.stringify(next))
-    } catch {
-      // localStorage unavailable
-    }
-  },
-
-  loadRecentFromStorage: () => {
-    try {
-      const raw = localStorage.getItem('mondo.recentProjects')
-      if (raw) {
-        const arr = JSON.parse(raw)
-        if (Array.isArray(arr)) {
-          set({ recentProjects: arr.filter((s) => typeof s === 'string') })
-        }
-      }
-    } catch {
-      // ignore
-    }
-  },
 })
 
 export { create }

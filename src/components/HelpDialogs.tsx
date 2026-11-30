@@ -7,9 +7,9 @@ import { useProjectStore } from '../state/projectStore'
 type Which = 'documentation' | 'shortcuts' | 'about'
 
 const TITLES: Record<Which, string> = {
-  documentation: 'Documentation',
-  shortcuts: 'Keyboard Shortcuts',
-  about: 'About Mondo',
+  documentation: '文档',
+  shortcuts: '快捷键',
+  about: '关于 Mondo',
 }
 
 export function HelpDialogs() {
@@ -43,7 +43,7 @@ export function HelpDialogs() {
         {helpOpen === 'shortcuts' && <ShortcutsContent />}
         {helpOpen === 'about' && <AboutContent versions={versions} />}
         <div className="modal-actions">
-          <button onClick={closeHelp}>Close</button>
+          <button onClick={closeHelp}>关闭</button>
         </div>
       </div>
     </div>
@@ -54,31 +54,31 @@ function DocumentationContent() {
   return (
     <div className="help-doc">
       <p>
-        <strong>Mondo</strong> is a personal AI-driven Digital Audio Workstation built on Electron + React.
+        <strong>Mondo</strong> 是一个基于 Electron + React 的个人音乐工作站（DAW）。
       </p>
-      <h4>Quick Start</h4>
+      <h4>快速开始</h4>
       <ol>
-        <li><em>File &gt; New Project</em> to start a fresh session.</li>
-        <li><em>File &gt; Import Audio...</em> to load WAV / MP3 / MIDI files.</li>
-        <li>Drop clips onto tracks in the Arrange view.</li>
-        <li>Press <kbd>Space</kbd> to play / pause; <kbd>Home</kbd> to return to the start.</li>
+        <li><em>文件 &gt; 新建</em> 开始一个新工程。</li>
+        <li><em>文件 &gt; 导入音频…</em> 载入 WAV / MP3 / MIDI 文件。</li>
+        <li>把片段拖到编排区的轨道上。</li>
+        <li>按 <kbd>空格</kbd> 播放 / 暂停；<kbd>Home</kbd> 回到开头。</li>
       </ol>
-      <h4>Key Concepts</h4>
+      <h4>核心概念</h4>
       <ul>
-        <li><strong>Arrange View</strong> — multi-track timeline, drag clips, edit groups.</li>
-        <li><strong>Detail View</strong> — single-clip waveform / piano-roll editor.</li>
-        <li><strong>Track Header</strong> — color, fader, pan, mute/solo, record arm.</li>
-        <li><strong>Effect Rack</strong> — per-track effect chain (bounce, etc.).</li>
-        <li><strong>Favorites</strong> — pin common commands for quick access.</li>
+        <li><strong>编排区</strong> — 多轨时间线，拖动片段、编辑分组。</li>
+        <li><strong>编辑器</strong> — 单片段波形 / 钢琴卷帘编辑。</li>
+        <li><strong>轨道头</strong> — 颜色、推子、声像、静音 / 独奏、录音预备。</li>
+        <li><strong>效果器架</strong> — 每轨的插入效果链。</li>
+        <li><strong>收藏</strong> — 把常用命令固定到菜单里。</li>
       </ul>
-      <h4>Project Storage</h4>
+      <h4>工程存储</h4>
       <p>
-        Projects are stored as a directory containing <code>project.json</code> and <code>media/</code>.
-        Schema version is tracked in JSON; old projects are auto-migrated on load.
+        工程保存为一个目录，包含 <code>project.json</code> 和 <code>media/</code>。
+        Schema 版本写在 JSON 里，旧工程会在加载时自动迁移。
       </p>
-      <h4>Get Help</h4>
+      <h4>获取帮助</h4>
       <p>
-        Use <em>Help &gt; Open Logs Folder</em> to inspect logs when something goes wrong.
+        出问题时，用 <em>帮助 &gt; 打开日志目录</em> 查看日志。
       </p>
     </div>
   )
@@ -89,59 +89,59 @@ function ShortcutsContent() {
   // 简化：硬编码核心快捷键 + 动态遍历 commandBus 补全
   const groups: { label: string; rows: { label: string; shortcut?: string }[] }[] = [
     {
-      label: 'Transport',
+      label: '传输',
       rows: [
-        { label: 'Play / Pause', shortcut: 'Space' },
-        { label: 'Stop', shortcut: '—' },
-        { label: 'Return to Start', shortcut: 'Home' },
+        { label: '播放 / 暂停', shortcut: 'Space' },
+        { label: '停止', shortcut: '—' },
+        { label: '回到开头', shortcut: 'Home' },
       ],
     },
     {
-      label: 'File',
+      label: '文件',
       rows: [
-        { label: 'New Project', shortcut: 'Ctrl+N' },
-        { label: 'Open Project...', shortcut: 'Ctrl+O' },
-        { label: 'Save Project', shortcut: 'Ctrl+S' },
-        { label: 'Save As...', shortcut: 'Ctrl+Shift+S' },
-        { label: 'Import Audio...', shortcut: 'Ctrl+I' },
-        { label: 'Export Bounce...', shortcut: 'Ctrl+E' },
+        { label: '新建工程', shortcut: 'Ctrl+N' },
+        { label: '打开工程…', shortcut: 'Ctrl+O' },
+        { label: '保存工程', shortcut: 'Ctrl+S' },
+        { label: '另存为…', shortcut: 'Ctrl+Shift+S' },
+        { label: '导入音频…', shortcut: 'Ctrl+I' },
+        { label: '导出整曲…', shortcut: 'Ctrl+E' },
       ],
     },
     {
-      label: 'Edit',
+      label: '编辑',
       rows: [
-        { label: 'Undo', shortcut: 'Ctrl+Z' },
-        { label: 'Redo', shortcut: 'Ctrl+Shift+Z' },
-        { label: 'Delete', shortcut: 'Del' },
-        { label: 'Select All', shortcut: 'Ctrl+A' },
-        { label: 'Deselect', shortcut: 'Esc' },
+        { label: '撤销', shortcut: 'Ctrl+Z' },
+        { label: '重做', shortcut: 'Ctrl+Shift+Z' },
+        { label: '删除', shortcut: 'Del' },
+        { label: '全选', shortcut: 'Ctrl+A' },
+        { label: '取消选择', shortcut: 'Esc' },
       ],
     },
     {
-      label: 'Multitrack',
+      label: '多轨',
       rows: [
-        { label: 'Add Audio Track', shortcut: 'Ctrl+T' },
-        { label: 'Add MIDI Track', shortcut: 'Ctrl+M' },
-        { label: 'Toggle Effect Rack', shortcut: 'F9' },
+        { label: '新增音频轨', shortcut: 'Ctrl+T' },
+        { label: '新增 MIDI 轨', shortcut: 'Ctrl+M' },
+        { label: '显示 / 隐藏效果器架', shortcut: 'F9' },
       ],
     },
     {
-      label: 'View',
+      label: '视图',
       rows: [
-        { label: 'Zoom In', shortcut: 'Ctrl+=' },
-        { label: 'Zoom Out', shortcut: 'Ctrl+-' },
-        { label: 'Zoom to Fit', shortcut: 'Ctrl+0' },
-        { label: 'Zoom to Selection', shortcut: 'Ctrl+Shift+0' },
-        { label: 'Snap to Grid', shortcut: 'Shift+G' },
-        { label: 'Snap to Clip Edges', shortcut: 'Shift+E' },
-        { label: 'Snap to Playhead', shortcut: 'Shift+P' },
+        { label: '放大', shortcut: 'Ctrl+=' },
+        { label: '缩小', shortcut: 'Ctrl+-' },
+        { label: '缩放到全曲', shortcut: 'Ctrl+0' },
+        { label: '缩放到选区', shortcut: 'Ctrl+Shift+0' },
+        { label: '吸附到网格', shortcut: 'Shift+G' },
+        { label: '吸附到片段边缘', shortcut: 'Shift+E' },
+        { label: '吸附到播放头', shortcut: 'Shift+P' },
       ],
     },
     {
-      label: 'Window',
+      label: '窗口',
       rows: [
-        { label: 'New Project Window', shortcut: 'Ctrl+Shift+N' },
-        { label: 'Close Window', shortcut: 'Ctrl+W' },
+        { label: '新建工程窗口', shortcut: 'Ctrl+Shift+N' },
+        { label: '关闭窗口', shortcut: 'Ctrl+W' },
       ],
     },
   ]
@@ -170,17 +170,17 @@ function AboutContent({ versions }: { versions: { app: string; electron: string;
   return (
     <div className="help-about">
       <p>
-        <strong>Mondo</strong> — a personal AI-driven DAW.
+        <strong>Mondo</strong> — 一个个人音乐工作站。
       </p>
       <table>
         <tbody>
-          <tr><td>App version</td><td>{versions?.app ?? '...'}</td></tr>
+          <tr><td>应用版本</td><td>{versions?.app ?? '...'}</td></tr>
           <tr><td>Electron</td><td>{versions?.electron ?? '...'}</td></tr>
           <tr><td>Node.js</td><td>{versions?.node ?? '...'}</td></tr>
-          <tr><td>Build</td><td>{versions?.builtAt ?? '...'}</td></tr>
+          <tr><td>构建时间</td><td>{versions?.builtAt ?? '...'}</td></tr>
         </tbody>
       </table>
-      <p className="muted">Built with React, Zustand, and Web Audio API.</p>
+      <p className="muted">基于 React、Zustand 与 Web Audio API。</p>
     </div>
   )
 }

@@ -38,7 +38,7 @@ export function ProjectSettingsDialog() {
   const onCancel = () => setOpen(false)
   const onOk = () => {
     const s = useProjectStore.getState()
-    s.setProjectName(name || 'Untitled')
+    s.setProjectName(name || '未命名')
     if (sampleRate !== s.project.sampleRate) {
       window.alert('sampleRate 修改需要新建工程（当前不支持热修改）')
     }
@@ -59,13 +59,13 @@ export function ProjectSettingsDialog() {
   return (
     <div className="modal-backdrop" onClick={onCancel}>
       <div className="modal" onClick={(e) => e.stopPropagation()}>
-        <h3>Project Settings</h3>
+        <h3>工程设置</h3>
         <label>
-          Name
+          工程名称
           <input value={name} onChange={(e) => setName(e.target.value)} />
         </label>
         <label>
-          Sample Rate
+          采样率
           <input
             type="number"
             value={sampleRate}
@@ -73,7 +73,7 @@ export function ProjectSettingsDialog() {
           />
         </label>
         <label>
-          Tempo (BPM)
+          速度（BPM）
           <input
             type="number"
             min={20}
@@ -83,7 +83,7 @@ export function ProjectSettingsDialog() {
           />
         </label>
         <label>
-          Time Signature
+          拍号
           <select value={timeSig} onChange={(e) => setTimeSig(e.target.value as TimeSignature)}>
             {TIME_SIGNATURES.map((ts) => (
               <option key={ts} value={ts}>{ts}</option>
@@ -91,7 +91,7 @@ export function ProjectSettingsDialog() {
           </select>
         </label>
         <label>
-          Key
+          调性
           <span style={{ display: 'inline-flex', gap: 4 }}>
             <select value={keyRoot} onChange={(e) => setKeyRoot(e.target.value as KeyRoot)}>
               {KEY_ROOTS.map((r) => (
@@ -99,22 +99,22 @@ export function ProjectSettingsDialog() {
               ))}
             </select>
             <select value={keyMode} onChange={(e) => setKeyMode(e.target.value as KeyMode)}>
-              <option value="major">Major</option>
-              <option value="minor">Minor</option>
+              <option value="major">大调</option>
+              <option value="minor">小调</option>
             </select>
           </span>
         </label>
         <label>
-          Loop Start (s, 空=无)
+          循环入点（秒，空=无）
           <input value={loopStart} onChange={(e) => setLoopStart(e.target.value)} />
         </label>
         <label>
-          Loop End (s, 空=无)
+          循环出点（秒，空=无）
           <input value={loopEnd} onChange={(e) => setLoopEnd(e.target.value)} />
         </label>
         <div className="modal-actions">
-          <button onClick={onCancel}>Cancel</button>
-          <button className="primary" onClick={onOk}>OK</button>
+          <button onClick={onCancel}>取消</button>
+          <button className="primary" onClick={onOk}>确定</button>
         </div>
       </div>
     </div>

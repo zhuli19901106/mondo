@@ -97,9 +97,9 @@ export function InstrumentPickerHost() {
         style={{ position: 'fixed', top: state.pos.y, left: state.pos.x }}
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="ctx-header">Instrument · {currentTrack?.name ?? '—'}</div>
+        <div className="ctx-header">音色 · {currentTrack?.name ?? '—'}</div>
         {error && <div className="picker-error">{error}</div>}
-        <div className="picker-section-title">Built-in</div>
+        <div className="picker-section-title">内置音色</div>
         <div className="picker-list">
           {BUILT_IN_INSTRUMENTS.map((bi) => (
             <button
@@ -113,7 +113,7 @@ export function InstrumentPickerHost() {
         </div>
         {userList.length > 0 && (
           <>
-            <div className="picker-section-title">User SF2</div>
+            <div className="picker-section-title">用户 SF2</div>
             <div className="picker-list">
               {userList.map((u) => (
                 <div key={u.source} className="picker-user-group">
@@ -134,10 +134,10 @@ export function InstrumentPickerHost() {
         )}
         <div className="picker-sep" />
         <button className="picker-load-btn" onClick={onLoadSf2}>
-          Load .sf2...
+          载入 .sf2…
         </button>
         <button className="picker-item picker-clear" onClick={onClear}>
-          (None - use SynthEngine default)
+          （无 — 使用默认合成器）
         </button>
       </div>
     </div>

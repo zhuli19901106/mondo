@@ -27,6 +27,9 @@ function makeMatcher(spec: string): (e: KeyboardEvent) => boolean {
     if (ctrl !== e.ctrlKey) return false
     if (shift !== e.shiftKey) return false
     if (alt !== e.altKey) return false
+    if (key === 'space') return e.code === 'Space' || e.key === ' '
+    if (key === 'esc' || key === 'escape') return e.key === 'Escape'
+    if (key === 'del' || key === 'delete') return e.key === 'Delete'
     if (key.length === 1) {
       return e.key.toLowerCase() === key
     }
@@ -44,21 +47,19 @@ export function installShortcuts(): void {
 
   window.addEventListener('keydown', (e) => {
     if (isTextInput(e.target)) return
-    // 无 Ctrl → 仅匹配单一 Esc
-    if (!(e.ctrlKey || e.metaKey)) {
-      if (e.key === 'Escape') {
-        if (commandBus.isEnabled('edit:deselect')) {
-          e.preventDefault()
-          void commandBus.dispatch('edit:deselect', { source: 'shortcut' })
-        }
-      }
-      return
-    }
     for (const { id, match } of boundMatchers) {
       if (match(e)) {
         e.preventDefault()
+        // 避免焦点停在按钮上时 Space 又触发一次按钮点击（如把节拍器又关掉）
+        if (e.code === 'Space') (document.activeElement as HTMLElement | null)?.blur()
         void commandBus.dispatch(id, { source: 'shortcut' })
         return
+      }
+    }
+    if (!(e.ctrlKey || e.metaKey) && e.key === 'Escape') {
+      if (commandBus.isEnabled('edit:deselect')) {
+        e.preventDefault()
+        void commandBus.dispatch('edit:deselect', { source: 'shortcut' })
       }
     }
   })
@@ -72,6 +73,9 @@ function refreshBindings(): void {
   for (const cmd of commandBus.list()) {
     if (cmd.shortcut) {
       boundMatchers.push({ id: cmd.id, match: makeMatcher(cmd.shortcut) })
+    }
+    if (cmd.shortcutAlt) {
+      boundMatchers.push({ id: cmd.id, match: makeMatcher(cmd.shortcutAlt) })
     }
   }
 }

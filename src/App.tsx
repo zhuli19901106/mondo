@@ -2,12 +2,13 @@ import { useEffect, useRef } from 'react'
 import { TransportBar } from './components/TransportBar'
 import { ArrangeView } from './views/ArrangeView'
 import { DetailView } from './views/DetailView'
-import { MixerView } from './views/MixerView'
 import { MediaBrowser } from './components/MediaBrowser'
-import { TitleBar } from './components/TitleBar'
 import { MenuBar } from './components/MenuBar'
+import { StatusBar } from './components/StatusBar'
+import { ArrangeToolbar } from './components/ArrangeToolbar'
 import { ProjectSettingsDialog } from './components/ProjectSettingsDialog'
 import { PreferencesDialog } from './components/PreferencesDialog'
+import { MetronomeDialog } from './components/MetronomeDialog'
 import {
   ClipRenameDialog,
   ClipColorDialog,
@@ -19,23 +20,28 @@ import { EffectRack } from './components/EffectRack'
 import { TrackContextMenu } from './components/TrackHeader'
 import { HelpDialogs } from './components/HelpDialogs'
 import { InstrumentPickerHost } from './components/InstrumentPicker'
+import { SamplerEditor } from './components/SamplerEditor'
+import { MixAnalysisDialog } from './components/MixAnalysisDialog'
+import { AssistantBall } from './components/AssistantBall'
+import { AssistantPanel } from './components/AssistantPanel'
 import { useProjectStore } from './state/projectStore'
+import { initAssistant } from './state/assistantStore'
 import { getAudioEngine } from './audio/AudioEngine'
 import { commandBus } from './commands/bus'
 import { registerAllCommands } from './commands/registry'
 import { installShortcuts } from './commands/shortcut'
+import { installPlayheadKeys } from './commands/playheadKeys'
 
 const AUTOSAVE_MS = 60_000
 
 export default function App() {
-  const isPlaying = useProjectStore((s) => s.isPlaying)
   const setCurrentTime = useProjectStore((s) => s.setCurrentTime)
   const setPlaying = useProjectStore((s) => s.setPlaying)
-  const loopStart = useProjectStore((s) => s.loopStart)
-  const loopEnd = useProjectStore((s) => s.loopEnd)
+  const setPaused = useProjectStore((s) => s.setPaused)
   const saveProject = useProjectStore((s) => s.saveProject)
   const isDirty = useProjectStore((s) => s.isDirty)
   const projectPath = useProjectStore((s) => s.projectPath)
+  const projectName = useProjectStore((s) => s.project.name)
   const isDirtyRef = useRef(isDirty)
   const projectPathRef = useRef(projectPath)
 
@@ -46,6 +52,22 @@ export default function App() {
     projectPathRef.current = projectPath
   }, [projectPath])
 
+  // 原生标题栏 + 主进程关闭确认用的 dirty 状态
+  useEffect(() => {
+    const base = projectPath ? projectPath.split(/[\\/]/).pop() : projectName || '未命名'
+    const title = `${base} — Mondo${isDirty ? ' — *' : ''}`
+    void window.mondo.setTitle(title)
+    document.title = title
+  }, [projectName, projectPath, isDirty])
+
+  useEffect(() => {
+    void window.mondo.setDirty(isDirty)
+  }, [isDirty])
+
+  useEffect(() => {
+    void useProjectStore.getState().restoreSession()
+  }, [])
+
   useEffect(() => {
     let raf = 0
     const tick = () => {
@@ -54,50 +76,46 @@ export default function App() {
       if (engine.isPlaying) {
         const t = engine.getCurrentTime()
         state.setCurrentTime(t)
-        if (loopStart !== null && loopEnd !== null && t >= loopEnd) {
-          void engine.seek(state.project.tracks, state.project.clips, loopStart)
-        } else if (engine.hasEnded) {
-          engine.stop()
-          setPlaying(false)
-        }
+      }
+      if (engine.hasEnded && state.isPlaying) {
+        const t = engine.getCurrentTime()
+        state.setCurrentTime(t)
+        engine.stop()
+        setPlaying(false)
+        setPaused(false)
       }
       raf = requestAnimationFrame(tick)
     }
     raf = requestAnimationFrame(tick)
     return () => cancelAnimationFrame(raf)
-  }, [setCurrentTime, setPlaying, loopStart, loopEnd])
+  }, [setCurrentTime, setPlaying, setPaused])
 
-  // Auto-save: 60s after any commit, if dirty + has path, save silently
+  // Auto-save: 60s after any commit, if dirty + has path, save silently.
+  // 播放中不做自动保存：编码 WAV + IPC 会占用主线程，容易造成音频卡顿。
   useEffect(() => {
     const id = window.setInterval(() => {
-      if (isDirtyRef.current && projectPathRef.current) {
-        void saveProject(projectPathRef.current)
-      }
+      if (!isDirtyRef.current || !projectPathRef.current) return
+      if (getAudioEngine().isPlaying) return
+      void saveProject(projectPathRef.current)
     }, AUTOSAVE_MS)
     return () => window.clearInterval(id)
   }, [saveProject])
-
-  // beforeunload: warn if dirty
-  useEffect(() => {
-    const onBeforeUnload = (e: BeforeUnloadEvent) => {
-      if (useProjectStore.getState().isDirty) {
-        e.preventDefault()
-        e.returnValue = ''
-      }
-    }
-    window.addEventListener('beforeunload', onBeforeUnload)
-    return () => window.removeEventListener('beforeunload', onBeforeUnload)
-  }, [])
 
   // L6: 注册所有命令 + 启动快捷键监听
   useEffect(() => {
     registerAllCommands()
     installShortcuts()
+    const uninstallPlayheadKeys = installPlayheadKeys()
+    const uninstallAssistant = initAssistant()
     // 收到 main menu action 后 dispatch
     const off = window.mondo.onMenuAction((action, payload) => {
       void commandBus.dispatch(action, { source: 'menu', payload })
     })
-    return off
+    return () => {
+      uninstallPlayheadKeys()
+      uninstallAssistant()
+      off()
+    }
   }, [])
 
   // L6.5: favorites 变更同步到主进程 menu（同时支持 addFav / removeFav）
@@ -142,10 +160,18 @@ export default function App() {
 
   return (
     <div className="app">
-      <TitleBar />
       <MenuBar />
+      <TransportBar />
+      <div className="workspace">
+        <MediaBrowser />
+        <main className="workspace-main">
+          <ViewSwitch />
+        </main>
+      </div>
+      <StatusBar />
       <ProjectSettingsDialog />
       <PreferencesDialog />
+      <MetronomeDialog />
       <ClipRenameDialog />
       <ClipColorDialog />
       <ClipGainDialog />
@@ -155,25 +181,28 @@ export default function App() {
       <TrackContextMenu />
       <HelpDialogs />
       <InstrumentPickerHost />
-      <TransportBar />
-      <div className="main-area">
-        <MediaBrowser />
-        <div className="center-stack">
-          <ViewSwitch />
-        </div>
-      </div>
+      <SamplerEditor />
+      <MixAnalysisDialog />
+      <AssistantBall />
+      <AssistantPanel />
     </div>
   )
 }
 
 function ViewSwitch() {
   const view = useProjectStore((s) => s.ui.view)
-  if (view === 'mixer') return <MixerView />
-  if (view === 'detail') return <DetailView />
+
+  if (view === 'detail') {
+    return (
+      <div className="view-container">
+        <DetailView />
+      </div>
+    )
+  }
   return (
-    <>
+    <div className="view-container">
+      <ArrangeToolbar />
       <ArrangeView />
-      <DetailView />
-    </>
+    </div>
   )
 }

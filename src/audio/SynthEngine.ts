@@ -39,9 +39,28 @@ interface Voice {
   osc: OscillatorNode
   gain: GainNode
   startedAt: number
+  endsAt: number
 }
 
-const MAX_VOICES = 4
+const MAX_VOICES = 64
+
+/** 在“当前正在响”的 voice 里找最老的；未来才开始的音符不能抢。 */
+export function findVoiceToSteal(
+  voices: Array<{ startedAt: number; endsAt: number }>,
+  startTime: number,
+  maxVoices = MAX_VOICES,
+): number {
+  let oldest = -1
+  let activeCount = 0
+  for (let i = 0; i < voices.length; i++) {
+    const v = voices[i]!
+    if (v.startedAt <= startTime + 0.01 && v.endsAt > startTime) {
+      activeCount++
+      if (oldest < 0 || v.startedAt < voices[oldest]!.startedAt) oldest = i
+    }
+  }
+  return activeCount >= maxVoices ? oldest : -1
+}
 
 export class SynthEngine {
   private ctx: AudioContext | null = null
@@ -82,9 +101,12 @@ export class SynthEngine {
     const releaseStart = Math.max(startTime + envelope.attack + envelope.decay, endTime)
     const stopTime = releaseStart + envelope.release
 
-    // 抢声
-    if (this.voices.length >= MAX_VOICES) {
-      const oldest = this.voices.shift()!
+    // 抢声只处理“当前正在响”的 voice。
+    // 播放时会一次性调度整首曲子的未来音符；不能把未来音符当成 oldest 抢掉，
+    // 否则长工程里先调度的轨道会整条静音。
+    const stealIndex = findVoiceToSteal(this.voices, startTime)
+    if (stealIndex >= 0) {
+      const oldest = this.voices[stealIndex]!
       try {
         oldest.osc.stop()
       } catch {
@@ -92,6 +114,7 @@ export class SynthEngine {
       }
       oldest.osc.disconnect()
       oldest.gain.disconnect()
+      this.voices.splice(stealIndex, 1)
     }
 
     const osc = ctx.createOscillator()
@@ -121,7 +144,7 @@ export class SynthEngine {
       if (idx >= 0) this.voices.splice(idx, 1)
     }
 
-    this.voices.push({ osc, gain, startedAt: startTime })
+    this.voices.push({ osc, gain, startedAt: startTime, endsAt: stopTime + 0.02 })
   }
 
   // 鼓噪：一段白噪声 + 快速包络

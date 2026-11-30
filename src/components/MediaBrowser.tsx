@@ -5,6 +5,7 @@ import { getAudioEngine } from '../audio/AudioEngine'
 import { BUILT_IN_LOOPS } from '../audio/Loop'
 import { commandBus } from '../commands/bus'
 import { CMD } from '../commands/ids'
+import { WorkspaceTree } from './WorkspaceTree'
 
 interface MediaItem {
   id: string
@@ -27,14 +28,13 @@ export function MediaBrowser() {
   const addTrackWithClip = useProjectStore((s) => s.addTrackWithClip)
   const attachBufferToClip = useProjectStore((s) => s.attachBufferToClip)
   const showMediaBrowser = useProjectStore((s) => s.ui.showMediaBrowser)
-  if (!showMediaBrowser) return null
   const setCurrentTime = useProjectStore((s) => s.setCurrentTime)
   const userLoops = useProjectStore((s) => s.userLoops)
   const [folderPath, setFolderPath] = useState<string | null>(null)
   const [folderEntries, setFolderEntries] = useState<FolderEntry[]>([])
   const [loadingFolder, setLoadingFolder] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [tab, setTab] = useState<'media' | 'loops'>('media')
+  const [tab, setTab] = useState<'media' | 'loops' | 'files'>('media')
 
   const mediaItems = useMemo(() => {
     const seen = new Map<string, MediaItem>()
@@ -78,11 +78,12 @@ export function MediaBrowser() {
         const x = e.clientX - rect.left + lanes.scrollLeft
         const y = e.clientY - rect.top + lanes.scrollTop
         const startTime = Math.max(0, x / state.pxPerSecond)
-        const trackIndex = Math.max(
-          0,
-          Math.min(state.project.tracks.length - 1, Math.floor(y / 60)),
-        )
-        const targetTrack = state.project.tracks[trackIndex]
+        const step = state.ui.trackHeight === 'S' ? 40 : state.ui.trackHeight === 'L' ? 120 : 72
+        const trackIndex = Math.floor((y - step) / step)
+        const targetTrack =
+          trackIndex >= 0 && trackIndex < state.project.tracks.length
+            ? state.project.tracks[trackIndex]
+            : undefined
         commandBus.dispatch(CMD.LOOPS_DROP_TO_ARRANGE, {
           source: 'button',
           payload: { loopId, targetTrackId: targetTrack?.id ?? null, startSec: startTime },
@@ -108,12 +109,11 @@ export function MediaBrowser() {
       const x = e.clientX - rect.left + lanes.scrollLeft
       const y = e.clientY - rect.top + lanes.scrollTop
       const startTime = Math.max(0, x / state.pxPerSecond)
-      const trackIndex = Math.max(
-        0,
-        Math.min(state.project.tracks.length - 1, Math.floor(y / 60)),
-      )
+      const step = state.ui.trackHeight === 'S' ? 40 : state.ui.trackHeight === 'L' ? 120 : 72
+      const trackIndex = Math.floor((y - step) / step)
+      if (trackIndex < 0 || trackIndex >= state.project.tracks.length) return
       const targetTrack = state.project.tracks[trackIndex]
-      if (!targetTrack) return
+      if (!targetTrack || targetTrack.kind !== 'audio') return
 
       const newClip: AudioClip = {
         ...createClip(targetTrack.id, name, filePath, buffer.duration, startTime),
@@ -164,6 +164,19 @@ export function MediaBrowser() {
       .project.clips.find((c) => c.trackId === track.id)
     if (newClip && isAudioClip(newClip)) attachBufferToClip(newClip.id, buffer)
     setCurrentTime(0)
+    const after = useProjectStore.getState()
+    after.selectTrack(track.id)
+    const index = after.project.tracks.findIndex((t) => t.id === track.id)
+    const rowH = after.ui.trackHeight === 'S' ? 40 : after.ui.trackHeight === 'L' ? 120 : 72
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        const lanes = document.querySelector('.lanes') as HTMLElement | null
+        if (!lanes) return
+        const top = Math.max(0, (index + 1) * rowH - lanes.clientHeight / 2 + rowH / 2)
+        lanes.scrollTop = top
+        lanes.scrollLeft = 0
+      })
+    })
   }
 
   const onBrowseFolder = async () => {
@@ -194,123 +207,144 @@ export function MediaBrowser() {
         prev.map((e) => (e.path === filePath ? { ...e, duration: buffer.duration } : e)),
       )
     } catch (e) {
-      setError(`Failed to load ${entry.name}: ${String(e)}`)
+      setError(`无法载入 ${entry.name}：${String(e)}`)
     }
   }
 
+  if (!showMediaBrowser) return null
+
   return (
     <div className="media-browser">
+      <div className="browser-title">浏览器</div>
       <div className="media-header">
         <div className="mb-tabs">
           <button
             className={`mb-tab ${tab === 'media' ? 'active' : ''}`}
             onClick={() => setTab('media')}
           >
-            Media
+            媒体
+          </button>
+          <button
+            className={`mb-tab ${tab === 'files' ? 'active' : ''}`}
+            onClick={() => setTab('files')}
+          >
+            文件
           </button>
           <button
             className={`mb-tab ${tab === 'loops' ? 'active' : ''}`}
             onClick={() => setTab('loops')}
           >
-            Loops
+            循环素材
           </button>
         </div>
       </div>
 
-      {tab === 'media' && (
-      <>
-      <div className="media-header">
-        Media
-        <button
-          className="mini-btn"
-          style={{ float: 'right', fontSize: 11 }}
-          onClick={onBrowseFolder}
-          title="Browse a folder for audio files"
-        >
-          + Folder
-        </button>
-      </div>
+      {tab === 'files' && <WorkspaceTree />}
 
-      {folderPath && (
-        <div className="folder-section">
-          <div className="folder-header" title={folderPath}>
-            {folderPath.split(/[\\/]/).slice(-1)[0]}
+      {tab === 'media' && (
+        <>
+          <div className="browser-actions">
+            <button
+              className="mini-btn"
+              onClick={() => commandBus.dispatch(CMD.FILE_IMPORT_AUDIO, { source: 'button' })}
+            >
+              导入音频
+            </button>
+            <button className="mini-btn" onClick={onBrowseFolder} title="浏览磁盘上的音频文件夹">
+              选择文件夹
+            </button>
           </div>
-          {loadingFolder ? (
-            <div className="empty small">Loading…</div>
-          ) : folderEntries.length === 0 ? (
-            <div className="empty small">No audio files found</div>
-          ) : (
-            <div className="media-list">
-              {folderEntries.map((entry) => {
-                const loaded = mediaItems.some((m) => m.filePath === entry.path)
-                return (
-                  <div
-                    key={entry.path}
-                    className="media-item folder"
-                    draggable={loaded}
-                    onDragStart={(e) => loaded && handleDragStart(e, entry)}
-                    onDoubleClick={() => (loaded ? handleAddToNewTrack(entry) : void onLoadFromDisk(entry))}
-                    title={
-                      loaded
-                        ? `${entry.name}\nDouble-click: add to new track\nDrag: drop onto a track lane`
-                        : `${entry.name}\nDouble-click: load into project`
-                    }
-                  >
-                    <div className="media-name">{entry.name}</div>
-                    <div className="media-meta">
-                      {entry.duration != null ? `${entry.duration.toFixed(2)}s` : loaded ? 'in project' : 'double-click to load'}
-                    </div>
-                  </div>
-                )
-              })}
+
+          {folderPath && (
+            <div className="folder-section">
+              <div className="folder-header" title={folderPath}>
+                {folderPath.split(/[\\/]/).slice(-1)[0]}
+              </div>
+              {loadingFolder ? (
+                <div className="empty small">加载中…</div>
+              ) : folderEntries.length === 0 ? (
+                <div className="empty small">没有找到音频文件</div>
+              ) : (
+                <div className="media-list">
+                  {folderEntries.map((entry) => {
+                    const loaded = mediaItems.some((m) => m.filePath === entry.path)
+                    return (
+                      <div
+                        key={entry.path}
+                        className="media-item folder"
+                        draggable={loaded}
+                        onDragStart={(e) => loaded && handleDragStart(e, entry)}
+                        onDoubleClick={() =>
+                          loaded ? handleAddToNewTrack(entry) : void onLoadFromDisk(entry)
+                        }
+                        title={
+                          loaded
+                            ? `${entry.name}\n双击：添加到新轨道\n拖动：放到轨道上`
+                            : `${entry.name}\n双击：载入工程`
+                        }
+                      >
+                        <div className="media-name">{entry.name}</div>
+                        <div className="media-meta">
+                          {entry.duration != null
+                            ? `${entry.duration.toFixed(2)}s`
+                            : loaded
+                              ? '已在工程'
+                              : '双击载入'}
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
             </div>
           )}
-        </div>
-      )}
 
-      {error && <div className="media-error">{error}</div>}
+          {error && <div className="media-error">{error}</div>}
 
-      <div className="folder-section">
-        <div className="folder-header">In Project</div>
-        {mediaItems.length === 0 ? (
-          <div className="empty small">No clips loaded.</div>
-        ) : (
-          <div className="media-list">
-            {mediaItems.map((item) => (
-              <div
-                key={item.id}
-                className="media-item"
-                draggable
-                onDragStart={(e) => handleDragStart(e, item)}
-                onDoubleClick={() => handleAddToNewTrack(item)}
-                title={`${item.name}\nDouble-click: add to new track\nDrag: drop onto a track lane`}
-              >
-                <div className="media-name">{item.name}</div>
-                <div className="media-meta">{item.duration.toFixed(2)}s</div>
+          <div className="folder-section">
+            <div className="folder-header">工程内媒体</div>
+            {mediaItems.length === 0 ? (
+              <div className="empty small">还没有导入音频</div>
+            ) : (
+              <div className="media-list">
+                {mediaItems.map((item) => (
+                  <div
+                    key={item.id}
+                    className="media-item"
+                    draggable
+                    onDragStart={(e) => handleDragStart(e, item)}
+                    onDoubleClick={() => handleAddToNewTrack(item)}
+                    title={`${item.name}\n双击：添加到新轨道\n拖动：放到轨道上`}
+                  >
+                    <div className="media-name">{item.name}</div>
+                    <div className="media-meta">{item.duration.toFixed(2)}s</div>
+                  </div>
+                ))}
               </div>
-            ))}
+            )}
           </div>
-        )}
-      </div>
 
-      <div className="media-hint">
-        {folderPath ? 'Double-click loads or adds' : 'Click "+ Folder" to browse disk'}
-      </div>
-      </>
+          <div className="media-hint">双击载入或新建轨道，拖动放到现有轨道</div>
+        </>
       )}
 
       {tab === 'loops' && (
         <div className="loops-panel">
           <div className="loops-actions">
-            <button className="mini-btn" onClick={() => commandBus.dispatch(CMD.LOOPS_IMPORT_AUDIO, { source: 'button' })}>
-              + Import Audio
+            <button
+              className="mini-btn"
+              onClick={() => commandBus.dispatch(CMD.LOOPS_IMPORT_AUDIO, { source: 'button' })}
+            >
+              + 导入音频
             </button>
-            <button className="mini-btn" onClick={() => commandBus.dispatch(CMD.LOOPS_IMPORT_MIDI, { source: 'button' })}>
-              + Import MIDI
+            <button
+              className="mini-btn"
+              onClick={() => commandBus.dispatch(CMD.LOOPS_IMPORT_MIDI, { source: 'button' })}
+            >
+              + 导入 MIDI
             </button>
           </div>
-          <div className="loops-section-title">Built-in (16)</div>
+          <div className="loops-section-title">内置循环（16）</div>
           <div className="loops-list">
             {BUILT_IN_LOOPS.map((loop) => (
               <div
@@ -318,18 +352,18 @@ export function MediaBrowser() {
                 className={`loop-item cat-${loop.category}`}
                 draggable
                 onDragStart={(e) => handleLoopDragStart(e, loop.source, loop.name)}
-                title={`${loop.name} · ${loop.bars} bars · ${loop.bpm ?? '—'} BPM\nDrag onto Arrange`}
+                title={`${loop.name} · ${loop.bars} 小节 · ${loop.bpm ?? '—'} BPM\n拖到编排区`}
               >
                 <div className="loop-name">{loop.name}</div>
                 <div className="loop-meta">
-                  {loop.bars} bars · {loop.bpm ?? '—'} BPM
+                  {loop.bars} 小节 · {loop.bpm ?? '—'} BPM
                 </div>
               </div>
             ))}
           </div>
           {userLoops.length > 0 && (
             <>
-              <div className="loops-section-title">User ({userLoops.length})</div>
+              <div className="loops-section-title">我的循环（{userLoops.length}）</div>
               <div className="loops-list">
                 {userLoops.map((loop) => (
                   <div
@@ -337,18 +371,18 @@ export function MediaBrowser() {
                     className="loop-item cat-user"
                     draggable
                     onDragStart={(e) => handleLoopDragStart(e, loop.source, loop.name)}
-                    title={`${loop.name} · ${loop.bars} bars\nDrag onto Arrange`}
+                    title={`${loop.name} · ${loop.bars} 小节\n拖到编排区`}
                   >
                     <div className="loop-name">{loop.name}</div>
                     <div className="loop-meta">
-                      {loop.bars} bars · {loop.kind}
+                      {loop.bars} 小节 · {loop.kind === 'audio' ? '音频' : 'MIDI'}
                     </div>
                   </div>
                 ))}
               </div>
             </>
           )}
-          <div className="media-hint">Drag a loop onto a track lane</div>
+          <div className="media-hint">把循环拖到轨道上</div>
         </div>
       )}
     </div>

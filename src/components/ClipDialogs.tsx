@@ -21,17 +21,17 @@ export function ClipRenameDialog() {
   if (!open) return null
   const ok = () => {
     const id = useProjectStore.getState().currentClipId
-    if (id) useProjectStore.getState().renameClip(id, name.trim() || 'Clip')
+    if (id) useProjectStore.getState().renameClip(id, name.trim() || '片段')
     setOpen(false)
   }
   return (
     <div className="modal-backdrop" onClick={() => setOpen(false)}>
       <div className="modal" onClick={(e) => e.stopPropagation()}>
-        <h3>Rename Clip</h3>
-        <label>Name<input autoFocus value={name} onChange={(e) => setName(e.target.value)} /></label>
+        <h3>重命名片段</h3>
+        <label>名称<input autoFocus value={name} onChange={(e) => setName(e.target.value)} /></label>
         <div className="modal-actions">
-          <button onClick={() => setOpen(false)}>Cancel</button>
-          <button className="primary" onClick={ok}>OK</button>
+          <button onClick={() => setOpen(false)}>取消</button>
+          <button className="primary" onClick={ok}>确定</button>
         </div>
       </div>
     </div>
@@ -60,11 +60,11 @@ export function ClipColorDialog() {
   return (
     <div className="modal-backdrop" onClick={() => setOpen(false)}>
       <div className="modal" onClick={(e) => e.stopPropagation()}>
-        <h3>Clip Color</h3>
+        <h3>片段颜色</h3>
         <TrackColorSwatches value={color} onPick={setColor} />
         <div className="modal-actions">
-          <button onClick={() => setOpen(false)}>Cancel</button>
-          <button className="primary" onClick={ok}>Apply</button>
+          <button onClick={() => setOpen(false)}>取消</button>
+          <button className="primary" onClick={ok}>应用</button>
         </div>
       </div>
     </div>
@@ -106,11 +106,11 @@ export function ClipGainDialog() {
   return (
     <div className="modal-backdrop" onClick={() => setOpen(false)}>
       <div className="modal" onClick={(e) => e.stopPropagation()}>
-        <h3>Clip Gain</h3>
+        <h3>片段增益</h3>
         <label>dB<input autoFocus type="number" step="0.1" value={db} onChange={(e) => setDb(e.target.value)} /></label>
         <div className="modal-actions">
-          <button onClick={() => setOpen(false)}>Cancel</button>
-          <button className="primary" onClick={ok}>OK</button>
+          <button onClick={() => setOpen(false)}>取消</button>
+          <button className="primary" onClick={ok}>确定</button>
         </div>
       </div>
     </div>
@@ -140,7 +140,7 @@ export function ClipPropertiesDialog() {
   const ok = () => {
     const id = useProjectStore.getState().currentClipId
     if (id) {
-      useProjectStore.getState().renameClip(id, name.trim() || 'Clip')
+      useProjectStore.getState().renameClip(id, name.trim() || '片段')
       useProjectStore.getState().setClipColor(id, color)
       const c = useProjectStore.getState().project.clips.find((cl) => cl.id === id)
       if (c && isAudioClip(c) && gainDb !== '-') {
@@ -153,13 +153,13 @@ export function ClipPropertiesDialog() {
   return (
     <div className="modal-backdrop" onClick={() => setOpen(false)}>
       <div className="modal" onClick={(e) => e.stopPropagation()}>
-        <h3>Clip Properties</h3>
-        <label>Name<input autoFocus value={name} onChange={(e) => setName(e.target.value)} /></label>
-        <label>Color<TrackColorSwatches value={color} onPick={setColor} /></label>
-        <label>Gain (dB)<input type="number" step="0.1" value={gainDb} onChange={(e) => setGainDb(e.target.value)} /></label>
+        <h3>片段属性</h3>
+        <label>名称<input autoFocus value={name} onChange={(e) => setName(e.target.value)} /></label>
+        <label>颜色<TrackColorSwatches value={color} onPick={setColor} /></label>
+        <label>增益（dB）<input type="number" step="0.1" value={gainDb} onChange={(e) => setGainDb(e.target.value)} /></label>
         <div className="modal-actions">
-          <button onClick={() => setOpen(false)}>Cancel</button>
-          <button className="primary" onClick={ok}>OK</button>
+          <button onClick={() => setOpen(false)}>取消</button>
+          <button className="primary" onClick={ok}>确定</button>
         </div>
       </div>
     </div>
@@ -190,11 +190,11 @@ export function TrackRenameDialog() {
   return (
     <div className="modal-backdrop" onClick={() => setOpen(false)}>
       <div className="modal" onClick={(e) => e.stopPropagation()}>
-        <h3>Rename Track</h3>
-        <label>Name<input autoFocus value={name} onChange={(e) => setName(e.target.value)} /></label>
+        <h3>重命名轨道</h3>
+        <label>名称<input autoFocus value={name} onChange={(e) => setName(e.target.value)} /></label>
         <div className="modal-actions">
-          <button onClick={() => setOpen(false)}>Cancel</button>
-          <button className="primary" onClick={ok}>OK</button>
+          <button onClick={() => setOpen(false)}>取消</button>
+          <button className="primary" onClick={ok}>确定</button>
         </div>
       </div>
     </div>

@@ -1,0 +1,126 @@
+import { commandBus } from '../commands/bus'
+import { CMD } from '../commands/ids'
+import { useProjectStore } from '../state/projectStore'
+import { Icon } from './Icon'
+
+export function ArrangeToolbar() {
+  const snapping = useProjectStore((s) => s.snapping)
+  const setSnapGridDivision = useProjectStore((s) => s.setSnapGridDivision)
+  const toggleSnapping = useProjectStore((s) => s.toggleSnapping)
+  const pxPerSecond = useProjectStore((s) => s.pxPerSecond)
+  const setZoom = useProjectStore((s) => s.setZoom)
+  const canUndo = useProjectStore((s) => s.past.length > 0)
+  const canRedo = useProjectStore((s) => s.future.length > 0)
+
+  const run = (id: string) => commandBus.dispatch(id, { source: 'button' })
+
+  return (
+    <div className="arrange-toolbar">
+      <div className="toolbar-group">
+        <button
+          className="toolbar-btn icon"
+          onClick={() => run(CMD.EDIT_UNDO)}
+          disabled={!canUndo}
+          title="撤销（Ctrl+Z）"
+        >
+          <Icon name="undo" />
+        </button>
+        <button
+          className="toolbar-btn icon"
+          onClick={() => run(CMD.EDIT_REDO)}
+          disabled={!canRedo}
+          title="重做（Ctrl+Y）"
+        >
+          <Icon name="redo" />
+        </button>
+      </div>
+
+      <span className="toolbar-sep" />
+
+      <div className="toolbar-group">
+        <button
+          className="toolbar-btn primary"
+          onClick={() => run(CMD.FILE_IMPORT_AUDIO)}
+          title="导入音频（Ctrl+I）"
+        >
+          <Icon name="import" />
+        </button>
+        <button
+          className="toolbar-btn"
+          onClick={() => run(CMD.MULTITRACK_ADD_AUDIO)}
+          title="新增音频轨"
+        >
+          <Icon name="audio" />
+        </button>
+        <button
+          className="toolbar-btn"
+          onClick={() => run(CMD.MULTITRACK_ADD_MIDI)}
+          title="新增 MIDI 轨"
+        >
+          <Icon name="midi" />
+        </button>
+      </div>
+
+      <span className="toolbar-sep" />
+
+      <div className="toolbar-group">
+        <button
+          className="toolbar-btn"
+          onClick={() => run(CMD.CLIP_SPLIT_AT_PLAYHEAD)}
+          title="在播放头分割（Ctrl+K / Ctrl+B）"
+        >
+          <Icon name="split" />
+        </button>
+        <button
+          className="toolbar-btn"
+          onClick={() => run(CMD.EDIT_DUPLICATE)}
+          title="复制选中片段（Ctrl+D）"
+        >
+          <Icon name="duplicate" />
+        </button>
+        <button
+          className="toolbar-btn"
+          onClick={() => run(CMD.EDIT_DELETE)}
+          title="删除选中片段（Delete）"
+        >
+          <Icon name="trash" />
+        </button>
+      </div>
+
+      <span className="toolbar-sep" />
+
+      <button
+        className={`toolbar-btn ${snapping.enabled ? 'active' : ''}`}
+        onClick={() => toggleSnapping('enabled')}
+        title={`吸附：${snapping.enabled ? '开' : '关'}（点击切换）`}
+      >
+        <Icon name="magnet" />
+      </button>
+
+      <label className="toolbar-field" title="吸附网格：拖拽时对齐到小节 / 拍 / 细分">
+        <span className="toolbar-field-label">网格</span>
+        <select
+          value={snapping.gridDivision}
+          onChange={(e) => setSnapGridDivision(e.target.value as typeof snapping.gridDivision)}
+        >
+          <option value="bar">1 小节</option>
+          <option value="beat">1 拍</option>
+          <option value="half">1/2 拍</option>
+          <option value="sixteenth">1/16 拍</option>
+        </select>
+      </label>
+
+      <label className="toolbar-field grow" title="水平缩放">
+        <Icon name="zoom" />
+        <input
+          type="range"
+          min={20}
+          max={800}
+          step={10}
+          value={pxPerSecond}
+          onChange={(e) => setZoom(Number(e.target.value))}
+        />
+      </label>
+    </div>
+  )
+}

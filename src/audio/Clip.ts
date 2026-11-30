@@ -1,3 +1,5 @@
+import type { MetronomeAccent, MetronomeSoundId } from './Metronome'
+
 // 基础 ID 生成
 let idCounter = 0
 export function genId(prefix = 'id'): string {
@@ -24,6 +26,9 @@ export interface AudioClip {
   color?: string
   /** L6: 锁定后拒绝拖动 / resize */
   locked?: boolean
+  /** M1: 淡入 / 淡出（秒） */
+  fadeIn?: number
+  fadeOut?: number
 }
 
 // MidiNote —— 最小可用集合
@@ -83,6 +88,22 @@ export interface InstrumentRef {
   name?: string
 }
 
+/** 采样乐器：一个 sample + root note + 键区 + 包络/滤波。 */
+export interface SamplerSettings {
+  sampleFile: string
+  sampleMediaId?: string
+  sampleName: string
+  rootNote: number
+  keyLow: number
+  keyHigh: number
+  attack: number
+  decay: number
+  sustain: number
+  release: number
+  cutoff: number
+  gain: number
+}
+
 export function isAudioClip(c: AnyClip): c is AudioClip {
   return c.kind === 'audio'
 }
@@ -106,6 +127,8 @@ export interface AudioTrack {
   effects?: EffectInstance[]
   /** L7: MIDI Track 的音色选择（仅 MIDI Track 有意义） */
   instrument?: InstrumentRef
+  /** 采样乐器设置；有值时优先于 instrument 播放 */
+  sampler?: SamplerSettings
   /** L7: 每轨 send 量（0~1） */
   sends?: { reverb?: number }
 }
@@ -123,6 +146,8 @@ export interface Project {
   name: string
   sampleRate: number
   tempo: number
+  /** M1: master 推子（线性 0~2） */
+  masterGain: number
   /** L8: 拍号，默认 '4/4' */
   timeSignature: TimeSignature
   /** L8: 调号，默认 C major */
@@ -134,6 +159,14 @@ export interface Project {
   groups?: ClipGroup[]
   /** L8: 节拍器总线开关（与工程一起保存） */
   metronomeEnabled?: boolean
+  /** 节拍器轨道 M 静音 */
+  metronomeMuted?: boolean
+  /** 每小节逐拍的重音模式 */
+  metronomePattern?: MetronomeAccent[]
+  /** 节拍器音色 */
+  metronomeSound?: MetronomeSoundId
+  /** 节拍器音量（0~1.5） */
+  metronomeGain?: number
 }
 
 export const TRACK_COLORS = [
@@ -149,14 +182,20 @@ export const TRACK_COLORS = [
 
 export function createProject(): Project {
   return {
-    name: 'Untitled',
+    name: '未命名',
     sampleRate: 44100,
     tempo: 120,
+    masterGain: 1,
     timeSignature: '4/4',
     key: { root: 'C', mode: 'major' },
     tracks: [],
     clips: [],
     groups: [],
+    metronomeEnabled: false,
+    metronomeMuted: false,
+    metronomePattern: ['strong', 'weak', 'weak', 'weak'],
+    metronomeSound: 'beep',
+    metronomeGain: 0.6,
   }
 }
 
@@ -164,7 +203,7 @@ export function createTrack(index: number, kind: TrackKind = 'audio', name?: str
   return {
     id: genId('track'),
     kind,
-    name: name ?? `Track ${index + 1}`,
+    name: name ?? `轨道 ${index + 1}`,
     color: TRACK_COLORS[index % TRACK_COLORS.length]!,
     gain: 1,
     pan: 0,

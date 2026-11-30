@@ -1,17 +1,47 @@
-import { app, BrowserWindow, ipcMain, dialog, shell, Menu, MenuItemConstructorOptions } from 'electron'
+import { app, BrowserWindow, ipcMain, dialog, shell, Menu, MenuItemConstructorOptions, screen, protocol } from 'electron'
 import { join } from 'node:path'
 import * as path from 'node:path'
 import { promises as fs } from 'node:fs'
 import { pathToFileURL } from 'node:url'
+import {
+  addRecentProject,
+  clearRecentProjects,
+  getUserState,
+  mondoHomeDir,
+  setLastProject,
+  setUserSettings,
+  setWindowStateSync,
+} from './userStore'
+import type { MondoWindowState, RecentProjectEntry, ProjectTreeEntry } from '../../src/api/mondoApi'
+import { METRONOME_SOUNDS } from '../../src/audio/Metronome'
+import { registerAiIpc } from './aiIpc'
+import { registerMp3Ipc } from './mp3Encode'
+import { registerAiSessionsIpc } from './aiSessions'
+import { registerSkillsIpc } from './skills'
+import { getCurrentProjectDir, setCurrentProjectDir } from './projectDir'
 
 const isDev = !app.isPackaged
+
+// 本地预览音频通过自定义协议提供，避免 dev（http://localhost）页面直接读 file:// 被 Chromium 拦截。
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: 'mondo-media',
+    privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true },
+  },
+])
+
+registerAiIpc()
+registerMp3Ipc()
+registerAiSessionsIpc()
+registerSkillsIpc()
 
 const MEDIA_EXTENSIONS = new Set(['wav', 'mp3', 'flac', 'ogg', 'm4a'])
 
 let mainWindow: BrowserWindow | null = null
 let lastMenuSnapshot = ''
 let lastFavorites: string[] = []
-let currentProjectDir: string | null = null
+let lastRecent: RecentProjectEntry[] = []
+const dirtyWindowIds = new Set<number>()
 
 function sendMenuAction(action: string, payload?: unknown): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -96,6 +126,29 @@ function buildAppMenu(): void {
     return items
   }
 
+  function buildRecentSubmenu(): MenuItemConstructorOptions[] {
+    if (lastRecent.length === 0) {
+      return [{ label: '（无最近工程）', enabled: false }]
+    }
+    const items: MenuItemConstructorOptions[] = lastRecent.slice(0, 10).map((project) => ({
+      label: `${project.name}  —  ${path.dirname(project.path)}`,
+      click: () => sendMenuAction('file:openPath', project.path),
+    }))
+    items.push(
+      { type: 'separator' },
+      {
+        label: '清空最近',
+        click: () => {
+          void clearRecentProjects().then((state) => {
+            lastRecent = state.recent
+            buildAppMenu()
+          })
+        },
+      },
+    )
+    return items
+  }
+
   const template: MenuItemConstructorOptions[] = [
     ...(isMac
       ? [
@@ -123,11 +176,7 @@ function buildAppMenu(): void {
         mkItem('Open...', 'file:open', { accelerator: 'CmdOrCtrl+O' }),
         {
           label: 'Open Recent',
-          submenu: [
-            { label: '(由 renderer 渲染)', enabled: false },
-            sep,
-            { label: '清空最近', click: () => sendMenuAction('file:clearRecent') },
-          ],
+          submenu: buildRecentSubmenu(),
         },
         sep,
         mkItem('Close', 'file:close'),
@@ -141,6 +190,7 @@ function buildAppMenu(): void {
         sep,
         mkItem('Export Selection as WAV...', 'file:exportSelectionWav', { enabled: isEn('file:exportSelectionWav') }),
         mkItem('Bounce to WAV...', 'file:bounceWav', { accelerator: 'CmdOrCtrl+Shift+M', enabled: isEn('file:bounceWav') }),
+        mkItem('Bounce to MP3...', 'file:bounceMp3', { enabled: isEn('file:bounceMp3') }),
         mkItem('Export MIDI as SMF...', 'file:exportMidiSmf', { enabled: isEn('file:exportMidiSmf') }),
         mkItem('Export as MusicXML...', 'file:exportMusicXml', { enabled: isEn('file:exportMusicXml') }),
         sep,
@@ -184,7 +234,33 @@ function buildAppMenu(): void {
         mkItem('Unsolo All', 'multitrack:unsoloAll', { enabled: isEn('multitrack:unsoloAll') }),
         sep,
         mkItem('Arm for Recording', 'multitrack:arm'),
-        mkItem('Track Mixer...', 'multitrack:mixer'),
+        sep,
+        {
+          label: 'Metronome',
+          submenu: [
+            mkItem('Enable Metronome', 'transport:toggleMetronome', {
+              accelerator: 'Shift+M',
+              type: 'checkbox',
+              checked: isCh('transport:toggleMetronome'),
+            }),
+            mkItem('Mute Metronome', 'transport:toggleMetronomeMute', {
+              accelerator: 'M',
+              type: 'checkbox',
+              checked: isCh('transport:toggleMetronomeMute'),
+              enabled: isEn('transport:toggleMetronomeMute'),
+            }),
+            mkItem('Edit Pattern...', 'metronome:editPattern'),
+            {
+              label: 'Change Sound',
+              submenu: METRONOME_SOUNDS.map((sound) => ({
+                label: sound.label,
+                type: 'checkbox' as const,
+                checked: isCh(`metronome:sound:${sound.id}`),
+                click: () => sendMenuAction(`metronome:sound:${sound.id}`),
+              })),
+            },
+          ],
+        },
       ],
     },
     // ===== Clip (阶段 3) =====
@@ -198,6 +274,7 @@ function buildAppMenu(): void {
         sep,
         mkItem('Split at Playhead', 'clip:splitAtPlayhead', { enabled: isEn('clip:splitAtPlayhead') }),
         mkItem('Split at Selection Edges', 'clip:splitAtSelection', { enabled: isEn('clip:splitAtSelection') }),
+        mkItem('Render MIDI Clip to Audio', 'clip:renderMidiToAudio', { enabled: isEn('clip:renderMidiToAudio') }),
         sep,
         mkItem('Group Clips', 'clip:group', { enabled: isEn('clip:group') }),
         mkItem('Ungroup Clips', 'clip:ungroup', { enabled: isEn('clip:ungroup') }),
@@ -265,12 +342,6 @@ function buildAppMenu(): void {
             mkItem('G Minor', 'transport:setKey-G-minor', { type: 'checkbox' }),
           ],
         },
-        sep,
-        mkItem('Toggle Metronome', 'transport:toggleMetronome', {
-          accelerator: 'M',
-          type: 'checkbox',
-          checked: isCh('transport:toggleMetronome'),
-        }),
       ],
     },
     // ===== Favorites (阶段 5) =====
@@ -320,11 +391,21 @@ function buildAppMenu(): void {
           submenu: [
             mkItem('Arrange', 'view:switchArrange', { type: 'checkbox' }),
             mkItem('Detail', 'view:switchDetail', { type: 'checkbox' }),
-            mkItem('Mixer', 'view:switchMixer', { type: 'checkbox' }),
           ],
         },
         sep,
         mkItem('Toggle Reverb Bus', 'reverbBus:toggle'),
+      ],
+    },
+    // ===== Assistant =====
+    {
+      label: 'Assistant',
+      submenu: [
+        mkItem('Open / Close Assistant', 'assistant:toggle', {
+          accelerator: 'CmdOrCtrl+Shift+A',
+        }),
+        mkItem('Model API Settings...', 'assistant:settings'),
+        mkItem('Clear Conversation', 'assistant:clear'),
       ],
     },
     // ===== Window (L6.6) =====
@@ -350,16 +431,45 @@ function buildAppMenu(): void {
         sep,
         mkItem('About Mondo', 'help:about'),
         mkItem('Open Logs Folder', 'help:openLogs'),
+        mkItem('Open ~/.mondo Folder', 'help:openUserData'),
       ],
     },
   ]
   Menu.setApplicationMenu(Menu.buildFromTemplate(template))
 }
 
-function createProjectWindow(): BrowserWindow {
+function windowBoundsFromState(
+  saved: MondoWindowState | null,
+): { x?: number; y?: number; width: number; height: number; maximized: boolean } {
+  if (!saved) return { width: 1440, height: 900, maximized: false }
+  const width = Math.max(1024, Math.min(saved.width, 10000))
+  const height = Math.max(640, Math.min(saved.height, 10000))
+  let x = saved.x
+  let y = saved.y
+  if (typeof x === 'number' && typeof y === 'number') {
+    const display = screen.getDisplayMatching({ x, y, width, height })
+    const area = display.workArea
+    const visibleW = Math.min(x + width, area.x + area.width) - Math.max(x, area.x)
+    const visibleH = Math.min(y + height, area.y + area.height) - Math.max(y, area.y)
+    // 显示器拔掉 / 分辨率变化后，别把窗口恢复到屏幕外
+    if (visibleW < 200 || visibleH < 120) {
+      x = undefined
+      y = undefined
+    }
+  } else {
+    x = undefined
+    y = undefined
+  }
+  return { x, y, width, height, maximized: saved.maximized }
+}
+
+function createProjectWindow(savedWindow: MondoWindowState | null = null): BrowserWindow {
+  const bounds = windowBoundsFromState(savedWindow)
   const win = new BrowserWindow({
-    width: 1440,
-    height: 900,
+    x: bounds.x,
+    y: bounds.y,
+    width: bounds.width,
+    height: bounds.height,
     minWidth: 1024,
     minHeight: 640,
     backgroundColor: '#1a1d23',
@@ -373,11 +483,47 @@ function createProjectWindow(): BrowserWindow {
     },
   })
 
+  if (bounds.maximized) win.maximize()
+
+  const windowId = win.webContents.id
+
+  const persistWindowState = () => {
+    if (win.isDestroyed()) return
+    const normal = win.getNormalBounds()
+    setWindowStateSync({
+      x: normal.x,
+      y: normal.y,
+      width: normal.width,
+      height: normal.height,
+      maximized: win.isMaximized(),
+    })
+  }
+
   win.on('ready-to-show', () => {
     win.show()
   })
 
+  win.on('close', (e) => {
+    persistWindowState()
+    if (!dirtyWindowIds.has(windowId)) return
+    e.preventDefault()
+    const choice = dialog.showMessageBoxSync(win, {
+      type: 'warning',
+      buttons: ['不保存，直接退出', '取消'],
+      defaultId: 1,
+      cancelId: 1,
+      title: '未保存的修改',
+      message: '当前工程还有未保存的修改。',
+      detail: '直接退出会丢失这些修改。你可以取消，回到工程里保存。',
+    })
+    if (choice === 0) {
+      dirtyWindowIds.delete(windowId)
+      win.destroy()
+    }
+  })
+
   win.on('closed', () => {
+    dirtyWindowIds.delete(windowId)
     // 引用失效：让 mainWindow 指向剩余窗口的第一个
     if (mainWindow === win) {
       mainWindow = BrowserWindow.getAllWindows()[0] ?? null
@@ -399,10 +545,53 @@ function createProjectWindow(): BrowserWindow {
   return win
 }
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
+  const userState = await getUserState()
+  lastRecent = userState.recent
   buildAppMenu()
 
-  mainWindow = createProjectWindow()
+  protocol.handle('mondo-media', async (request) => {
+    try {
+      const url = new URL(request.url)
+      const projectDir = getCurrentProjectDir()
+      const roots: Record<string, string> = {
+        renders: projectDir
+          ? path.join(projectDir, 'renders')
+          : path.join(app.getPath('temp'), 'mondo-previews'),
+        temp: path.join(app.getPath('temp'), 'mondo-previews'),
+      }
+      const root = roots[url.host]
+      if (!root) return new Response('Not found', { status: 404 })
+      const rel = decodeURIComponent(url.pathname).replace(/^\/+/, '')
+      const rootPath = path.resolve(root)
+      const filePath = path.resolve(rootPath, rel)
+      if (filePath !== rootPath && !filePath.startsWith(rootPath + path.sep)) {
+        return new Response('Forbidden', { status: 403 })
+      }
+      const ext = path.extname(filePath).toLowerCase()
+      const mime =
+        ext === '.mp3' ? 'audio/mpeg'
+          : ext === '.wav' ? 'audio/wav'
+            : ext === '.ogg' ? 'audio/ogg'
+              : ext === '.m4a' ? 'audio/mp4'
+                : ext === '.png' ? 'image/png'
+                  : ext === '.jpg' || ext === '.jpeg' ? 'image/jpeg'
+                    : ext === '.webp' ? 'image/webp'
+                      : 'application/octet-stream'
+      const data = await fs.readFile(filePath)
+      return new Response(data, {
+        headers: {
+          'content-type': mime,
+          'content-length': String(data.byteLength),
+          'cache-control': 'no-store',
+        },
+      })
+    } catch {
+      return new Response('Not found', { status: 404 })
+    }
+  })
+
+  mainWindow = createProjectWindow(userState.window)
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
@@ -419,11 +608,11 @@ app.on('window-all-closed', () => {
 
 ipcMain.handle('dialog:openWav', async () => {
   const result = await dialog.showOpenDialog({
-    title: 'Open WAV file',
+    title: '导入音频',
     properties: ['openFile'],
     filters: [
-      { name: 'Audio', extensions: ['wav', 'mp3', 'flac', 'ogg', 'm4a'] },
-      { name: 'All Files', extensions: ['*'] },
+      { name: '音频文件', extensions: ['wav', 'mp3', 'flac', 'ogg', 'm4a'] },
+      { name: '所有文件', extensions: ['*'] },
     ],
   })
 
@@ -471,10 +660,23 @@ interface MediaBufferPayload {
   buffer: ArrayBuffer
 }
 
+async function rememberProject(dirPath: string, name?: string): Promise<void> {
+  setCurrentProjectDir(dirPath)
+  const state = await addRecentProject(dirPath, name)
+  lastRecent = state.recent
+  await setLastProject(dirPath)
+  buildAppMenu()
+}
+
+function projectDisplayName(projectJson: unknown): string | undefined {
+  if (!projectJson || typeof projectJson !== 'object') return undefined
+  const name = (projectJson as Record<string, unknown>)['name']
+  return typeof name === 'string' && name.trim().length > 0 ? name.trim() : undefined
+}
+
 ipcMain.handle(
   'project:save',
   async (_event, dirPath: string, projectJson: string, mediaBuffers: MediaBufferPayload[]) => {
-    currentProjectDir = dirPath
     const mediaDir = join(dirPath, 'media')
     await fs.mkdir(mediaDir, { recursive: true })
     const tmpJson = join(dirPath, 'project.json.tmp')
@@ -486,12 +688,192 @@ ipcMain.handle(
       const buf = Buffer.from(m.buffer)
       await fs.writeFile(target, buf)
     }
+    let displayName: string | undefined
+    try {
+      displayName = projectDisplayName(JSON.parse(projectJson))
+    } catch {
+      displayName = undefined
+    }
+    await rememberProject(dirPath, displayName)
     return { ok: true, dirPath }
   },
 )
 
+ipcMain.handle('project:setDir', async (_event, dirPath: string | null) => {
+  if (!dirPath) {
+    setCurrentProjectDir(null)
+    return true
+  }
+  try {
+    const stat = await fs.stat(dirPath)
+    if (!stat.isDirectory()) return false
+  } catch {
+    return false
+  }
+  setCurrentProjectDir(path.resolve(dirPath))
+  return true
+})
+
+const PROJECT_TREE_SKIP = new Set(['.git', 'node_modules', 'out', 'dist', '.DS_Store'])
+
+function projectRoot(): string | null {
+  const dir = getCurrentProjectDir()
+  return dir ? path.resolve(dir) : null
+}
+
+function insideProject(target: string): boolean {
+  const root = projectRoot()
+  if (!root) return false
+  const resolved = path.resolve(target)
+  return resolved === root || resolved.startsWith(root + path.sep)
+}
+
+function validEntryName(name: string): boolean {
+  return (
+    name.length > 0 &&
+    name !== '.' &&
+    name !== '..' &&
+    !/[\\/]/.test(name) &&
+    !name.includes('\0')
+  )
+}
+
+async function walkProjectTree(
+  root: string,
+  dir: string,
+  depth: number,
+): Promise<ProjectTreeEntry[]> {
+  if (depth > 5) return []
+  let entries: import('node:fs').Dirent[] = []
+  try {
+    entries = await fs.readdir(dir, { withFileTypes: true })
+  } catch {
+    return []
+  }
+  const out: ProjectTreeEntry[] = []
+  for (const entry of entries) {
+    if (PROJECT_TREE_SKIP.has(entry.name) || entry.name.startsWith('.')) continue
+    const full = path.join(dir, entry.name)
+    let stat: import('node:fs').Stats
+    try {
+      stat = await fs.stat(full)
+    } catch {
+      continue
+    }
+    const item: ProjectTreeEntry = {
+      name: entry.name,
+      path: full,
+      relativePath: path.relative(root, full).split(path.sep).join('/'),
+      kind: entry.isDirectory() ? 'directory' : 'file',
+      size: stat.size,
+      mtimeMs: stat.mtimeMs,
+    }
+    if (entry.isDirectory()) {
+      item.children = await walkProjectTree(root, full, depth + 1)
+    }
+    out.push(item)
+  }
+  out.sort((a, b) => {
+    if (a.kind !== b.kind) return a.kind === 'directory' ? -1 : 1
+    return a.name.localeCompare(b.name, 'zh-CN')
+  })
+  return out
+}
+
+ipcMain.handle('project:tree', async () => {
+  const root = projectRoot()
+  if (!root) return []
+  return walkProjectTree(root, root, 0)
+})
+
+ipcMain.handle('project:entryRename', async (_event, entryPath: string, newName: string) => {
+  if (!insideProject(entryPath) || !validEntryName(newName)) {
+    return { ok: false, error: '名称不合法或路径不在工程内' }
+  }
+  const target = path.join(path.dirname(entryPath), newName)
+  if (!insideProject(target)) return { ok: false, error: '目标路径不在工程内' }
+  try {
+    await fs.access(target)
+    return { ok: false, error: '同名文件已存在' }
+  } catch {
+    // target does not exist
+  }
+  try {
+    await fs.rename(entryPath, target)
+    return { ok: true, path: target }
+  } catch (err) {
+    return { ok: false, error: String(err) }
+  }
+})
+
+ipcMain.handle('project:entryDelete', async (_event, entryPath: string) => {
+  const root = projectRoot()
+  if (!root || !insideProject(entryPath) || path.resolve(entryPath) === root) {
+    return { ok: false, error: '不能删除工程根目录' }
+  }
+  try {
+    const stat = await fs.lstat(entryPath)
+    if (stat.isDirectory()) await fs.rm(entryPath, { recursive: true, force: false })
+    else await fs.unlink(entryPath)
+    return { ok: true }
+  } catch (err) {
+    return { ok: false, error: String(err) }
+  }
+})
+
+ipcMain.handle('project:entryCopy', async (_event, entryPath: string) => {
+  if (!insideProject(entryPath)) return { ok: false, error: '路径不在工程内' }
+  const dir = path.dirname(entryPath)
+  const base = path.basename(entryPath)
+  const ext = path.extname(base)
+  const stem = ext ? base.slice(0, -ext.length) : base
+  let target = path.join(dir, `${stem} - copy${ext}`)
+  for (let i = 2; i < 1000; i++) {
+    try {
+      await fs.access(target)
+      target = path.join(dir, `${stem} - copy ${i}${ext}`)
+    } catch {
+      break
+    }
+  }
+  try {
+    const stat = await fs.lstat(entryPath)
+    if (stat.isDirectory()) {
+      await fs.cp(entryPath, target, { recursive: true, errorOnExist: true, force: false })
+    } else {
+      await fs.copyFile(entryPath, target, 1)
+    }
+    return { ok: true, path: target }
+  } catch (err) {
+    return { ok: false, error: String(err) }
+  }
+})
+
+ipcMain.handle('project:entryMkdir', async (_event, name: string) => {
+  const root = projectRoot()
+  if (!root || !validEntryName(name)) return { ok: false, error: '名称不合法' }
+  const target = path.join(root, name)
+  try {
+    await fs.mkdir(target)
+    return { ok: true, path: target }
+  } catch (err) {
+    return { ok: false, error: String(err) }
+  }
+})
+
+ipcMain.handle('project:entryReveal', async (_event, entryPath: string) => {
+  if (!insideProject(entryPath)) return false
+  shell.showItemInFolder(entryPath)
+  return true
+})
+
+ipcMain.handle('project:entryOpen', async (_event, entryPath: string) => {
+  if (!insideProject(entryPath)) return false
+  const error = await shell.openPath(entryPath)
+  return !error
+})
+
 ipcMain.handle('project:load', async (_event, dirPath: string) => {
-  currentProjectDir = dirPath
   const jsonPath = join(dirPath, 'project.json')
   const raw = await fs.readFile(jsonPath, 'utf8')
   const projectJson = JSON.parse(raw)
@@ -515,6 +897,7 @@ ipcMain.handle('project:load', async (_event, dirPath: string) => {
       buffer: buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength),
     })
   }
+  await rememberProject(dirPath, projectDisplayName(projectJson))
   return { projectJson, mediaFiles }
 })
 
@@ -542,8 +925,10 @@ ipcMain.handle('fs:listMedia', async (_event, dirPath: string) => {
   return results
 })
 
-ipcMain.handle('app:setDirty', () => {
-  // Renderer is the source of truth; this is a notification hook for future use.
+ipcMain.handle('app:setDirty', (event, dirty: boolean) => {
+  const id = event.sender.id
+  if (dirty) dirtyWindowIds.add(id)
+  else dirtyWindowIds.delete(id)
   return true
 })
 
@@ -559,6 +944,16 @@ ipcMain.handle('dialog:saveWav', async (_event, defaultName: string) => {
     title: 'Save WAV',
     defaultPath: defaultName.endsWith('.wav') ? defaultName : `${defaultName}.wav`,
     filters: [{ name: 'WAV', extensions: ['wav'] }],
+  })
+  if (result.canceled || !result.filePath) return null
+  return result.filePath
+})
+
+ipcMain.handle('dialog:saveMp3', async (_event, defaultName: string) => {
+  const result = await dialog.showSaveDialog({
+    title: '导出 MP3',
+    defaultPath: defaultName.endsWith('.mp3') ? defaultName : `${defaultName}.mp3`,
+    filters: [{ name: 'MP3', extensions: ['mp3'] }],
   })
   if (result.canceled || !result.filePath) return null
   return result.filePath
@@ -693,6 +1088,50 @@ ipcMain.handle('app:getVersions', async () => {
   }
 })
 
+// ===== 用户级状态 (~/.mondo/state.json) =====
+
+ipcMain.handle('user:getState', async () => getUserState())
+
+ipcMain.handle('user:getRecent', async () => {
+  return (await getUserState()).recent
+})
+
+ipcMain.handle('user:addRecent', async (_event, projectPath: string) => {
+  if (typeof projectPath !== 'string' || projectPath.length === 0) {
+    return (await getUserState()).recent
+  }
+  const state = await addRecentProject(projectPath)
+  lastRecent = state.recent
+  buildAppMenu()
+  return state.recent
+})
+
+ipcMain.handle('user:clearRecent', async () => {
+  const state = await clearRecentProjects()
+  lastRecent = state.recent
+  buildAppMenu()
+  return state.recent
+})
+
+ipcMain.handle('user:setLastProject', async (_event, projectPath: unknown) => {
+  await setLastProject(typeof projectPath === 'string' && projectPath.length > 0 ? projectPath : null)
+  return true
+})
+
+ipcMain.handle('user:setSettings', async (_event, patch: unknown) => {
+  const safePatch =
+    patch && typeof patch === 'object' ? (patch as Parameters<typeof setUserSettings>[0]) : {}
+  return setUserSettings(safePatch)
+})
+
+ipcMain.handle('app:getMondoHome', async () => mondoHomeDir())
+
+ipcMain.handle('shell:openMondoHome', async () => {
+  await fs.mkdir(mondoHomeDir(), { recursive: true })
+  await shell.openPath(mondoHomeDir())
+  return true
+})
+
 ipcMain.handle('window:devtools', async (event) => {
   const win = BrowserWindow.fromWebContents(event.sender)
   if (win) win.webContents.toggleDevTools()
@@ -746,6 +1185,7 @@ async function copyLoopToProject(absPath: string, projectDir: string, kind: 'aud
 
 ipcMain.handle('loops:importAudio', async (event) => {
   const win = BrowserWindow.fromWebContents(event.sender)
+  const currentProjectDir = getCurrentProjectDir()
   if (!currentProjectDir) return null
   const result = await dialog.showOpenDialog(win!, {
     title: 'Import Audio Loop',
@@ -761,6 +1201,7 @@ ipcMain.handle('loops:importAudio', async (event) => {
 
 ipcMain.handle('loops:importMidi', async (event) => {
   const win = BrowserWindow.fromWebContents(event.sender)
+  const currentProjectDir = getCurrentProjectDir()
   if (!currentProjectDir) return null
   const result = await dialog.showOpenDialog(win!, {
     title: 'Import MIDI Loop',
@@ -773,4 +1214,9 @@ ipcMain.handle('loops:importMidi', async (event) => {
   const relPath = await copyLoopToProject(filePath, currentProjectDir, 'midi')
   return { path: relPath, name, kind: 'midi' as const }
 })
+
+
+
+
+
 
