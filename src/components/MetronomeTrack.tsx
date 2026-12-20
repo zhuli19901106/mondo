@@ -20,6 +20,7 @@ export function MetronomeTrackHeader() {
   const rawPattern = useProjectStore((s) => s.project.metronomePattern)
   const timeSignature = useProjectStore((s) => s.project.timeSignature)
   const pattern = useMemo(() => normalizeMetronomePattern(rawPattern, timeSignature), [rawPattern, timeSignature])
+  const trackHeight = useProjectStore((s) => s.ui.trackHeight)
   const toggleMetronomeMute = useProjectStore((s) => s.toggleMetronomeMute)
   const setMetronomeGain = useProjectStore((s) => s.setMetronomeGain)
   const setMetronomePattern = useProjectStore((s) => s.setMetronomePattern)
@@ -37,7 +38,7 @@ export function MetronomeTrackHeader() {
 
   return (
     <div
-      className={`track-header-v2 metronome-header ${enabled ? '' : 'disabled'} ${muted ? 'muted' : ''}`}
+      className={`track-header-v2 height-${trackHeight.toLowerCase()} metronome-header ${enabled ? '' : 'disabled'} ${muted ? 'muted' : ''}`}
       style={{ borderLeft: '4px solid #4ec0c0' }}
     >
       <div className="thv-row top">
@@ -72,6 +73,7 @@ export function MetronomeTrackHeader() {
           max={1.5}
           step={0.01}
           defaultValue={0.6}
+          size={trackHeight === 'L' ? 20 : 16}
           format={(v) => `${Math.round(v * 100)}%`}
           onChange={setMetronomeGain}
         />

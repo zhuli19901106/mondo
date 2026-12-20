@@ -5,7 +5,23 @@ import { useProjectStore } from '../state/projectStore'
 import { getAudioEngine } from '../audio/AudioEngine'
 import { commandBus } from '../commands/bus'
 import { CMD } from '../commands/ids'
-import { genId } from '../audio/Clip'
+import {
+  genId,
+  isMidiClip,
+  type ChordEvent,
+  type MidiClip,
+  type MidiNote,
+} from '../audio/Clip'
+import { BUILT_IN_INSTRUMENTS } from '../audio/SoundFontLoader'
+import {
+  buildStyleAdaptation,
+  collectTrackRangeNotes,
+  getStyleDef,
+  STYLE_DEFS,
+  type StyleChordSource,
+  type StyleHarmonyMode,
+  type StyleId,
+} from '../audio/style'
 import {
   isMetronomeSoundId,
   METRONOME_SOUNDS,
@@ -15,7 +31,13 @@ import {
 } from '../audio/Metronome'
 import type { AiToolDefinition } from '../api/mondoApi'
 import { analyzeAudioBuffer } from '../audio/analysis'
-import { parseMusicXml } from '../audio/musicXml'
+import {
+  groupRealizedNotesByPart,
+  parseMusicXmlData,
+} from '../score/musicXmlAdapter'
+import { scoreToPerformance } from '../score/performanceAdapter'
+import { scoreFromMidiClip } from '../score/midiAdapter'
+import { buildScoreCoachReport } from '../score/coach'
 
 export interface MondoTool {
   name: string
@@ -42,6 +64,7 @@ export function projectSnapshot() {
       name: p.name,
       tempo: p.tempo,
       timeSignature: p.timeSignature,
+      key: p.key,
       masterGain: p.masterGain,
       metronome: {
         enabled: p.metronomeEnabled === true,
@@ -71,7 +94,24 @@ export function projectSnapshot() {
       muted: t.muted,
       solo: t.solo,
       armed: t.armed ?? false,
+      instrument: t.instrument ?? null,
+      drumKit: t.drumKit === true,
+      sends: t.sends ?? null,
+      sampler: t.sampler
+        ? {
+            sampleName: t.sampler.sampleName,
+            rootNote: t.sampler.rootNote,
+            keyLow: t.sampler.keyLow,
+            keyHigh: t.sampler.keyHigh,
+          }
+        : null,
       clipCount: p.clips.filter((c) => c.trackId === t.id).length,
+    })),
+    chords: (p.chords ?? []).map((c) => ({
+      id: c.id,
+      startTime: c.startTime,
+      duration: c.duration,
+      symbol: c.symbol,
     })),
     clips: p.clips.map((c) => ({
       id: c.id,
@@ -107,6 +147,30 @@ function fail(message: string): { ok: false; error: string } {
   return { ok: false, error: message }
 }
 
+/** 解析 beat 单位的音符数组为 MidiNote（用于 midi_create_clip / midi_set_notes）。 */
+function parseBeatNotes(raw: unknown, secPerBeat: number): MidiNote[] {
+  const rawNotes = Array.isArray(raw) ? raw : []
+  return rawNotes
+    .map((v) => {
+      if (!v || typeof v !== 'object') return null
+      const o = v as Record<string, unknown>
+      const pitch = num(o.pitch)
+      const startBeat = num(o.start_beat)
+      const durationBeats = num(o.duration_beats)
+      if (pitch === undefined || startBeat === undefined || durationBeats === undefined) {
+        return null
+      }
+      return {
+        id: genId('note'),
+        pitch: Math.max(0, Math.min(127, Math.round(pitch))),
+        velocity: Math.max(1, Math.min(127, Math.round(num(o.velocity) ?? 100))),
+        startSec: Math.max(0, startBeat) * secPerBeat,
+        durationSec: Math.max(0.01, durationBeats) * secPerBeat,
+      }
+    })
+    .filter((n): n is NonNullable<typeof n> => n !== null)
+}
+
 const tools: MondoTool[] = [
   {
     name: 'project_get_snapshot',
@@ -117,7 +181,7 @@ const tools: MondoTool[] = [
   },
   {
     name: 'project_update',
-    description: '修改工程基本信息：名称、BPM、拍号。',
+    description: '修改工程基本信息：名称、BPM、拍号、调号。',
     parameters: {
       type: 'object',
       properties: {
@@ -128,6 +192,12 @@ const tools: MondoTool[] = [
           enum: ['4/4', '3/4', '6/8', '7/8'],
           description: '拍号',
         },
+        keyRoot: {
+          type: 'string',
+          enum: ['C', 'G', 'D', 'A', 'E', 'B', 'F#'],
+          description: '调号根音',
+        },
+        keyMode: { type: 'string', enum: ['major', 'minor'], description: '大调 / 小调' },
       },
       additionalProperties: false,
     },
@@ -136,9 +206,18 @@ const tools: MondoTool[] = [
       const name = str(args.name)
       const tempo = num(args.tempo)
       const ts = str(args.timeSignature)
+      const keyRoot = str(args.keyRoot)
+      const keyMode = str(args.keyMode)
       if (name) s.setProjectName(name)
       if (tempo !== undefined) s.setProjectTempo(tempo)
       if (ts) s.setProjectTimeSignature(ts as '4/4' | '3/4' | '6/8' | '7/8')
+      if (keyRoot || keyMode) {
+        const current = useProjectStore.getState().project.key
+        s.setProjectKey({
+          root: (keyRoot as typeof current.root) ?? current.root,
+          mode: (keyMode as typeof current.mode) ?? current.mode,
+        })
+      }
       return { ok: true, project: projectSnapshot().project }
     },
   },
@@ -179,11 +258,11 @@ const tools: MondoTool[] = [
   {
     name: 'musicxml_import',
     description:
-      '从绝对路径导入 MusicXML 乐谱；每个 part 建一条 MIDI 轨和片段。用于把多声部谱子组织成多轨。',
+      '从绝对路径导入 MusicXML 乐谱（.xml / .musicxml / 压缩 .mxl）；先形成 ScoreDocument 并按谱面语义（连音/反复/力度/奏法/速度）实现，每个 part 建一条 MIDI 轨和片段。',
     parameters: {
       type: 'object',
       properties: {
-        filePath: { type: 'string', description: '未压缩 .xml / .musicxml 文件绝对路径' },
+        filePath: { type: 'string', description: 'MusicXML 文件绝对路径（.xml / .musicxml / .mxl）' },
       },
       required: ['filePath'],
       additionalProperties: false,
@@ -193,13 +272,14 @@ const tools: MondoTool[] = [
       if (!filePath) return fail('缺少 filePath')
       try {
         const bytes = await window.mondo.readFile(filePath)
-        const content = new TextDecoder('utf-8').decode(bytes)
-        const score = parseMusicXml(content)
+        const score = await parseMusicXmlData({ bytes, fileName: filePath })
         if (score.parts.length === 0) return fail('乐谱没有 part')
+        const realization = scoreToPerformance(score, { expandRepeats: true })
+        const groups = groupRealizedNotesByPart(score, realization.notes)
+        if (groups.length === 0) return fail('乐谱没有可导入的音符')
         const s = useProjectStore.getState()
         const result: Array<{ trackId: string; name: string; notes: number }> = []
-        for (const part of score.parts) {
-          if (part.notes.length === 0) continue
+        for (const part of groups) {
           const duration = part.notes.reduce(
             (m, n) => Math.max(m, n.startSec + n.durationSec),
             0,
@@ -375,7 +455,8 @@ const tools: MondoTool[] = [
   },
   {
     name: 'track_update',
-    description: '修改轨道属性：名称、增益、声像、静音、独奏。',
+    description:
+      '修改轨道属性：名称、增益、声像、静音、独奏、混响发送；也可设置内置合成器音色（sine/square/sawtooth/triangle/none）或开启/关闭 GM 鼓组模式 drumKit。',
     parameters: {
       type: 'object',
       properties: {
@@ -385,6 +466,21 @@ const tools: MondoTool[] = [
         pan: { type: 'number', minimum: -1, maximum: 1 },
         muted: { type: 'boolean' },
         solo: { type: 'boolean' },
+        reverbSend: {
+          type: 'number',
+          minimum: 0,
+          maximum: 1,
+          description: '混响发送量（0~1，走全局 Reverb Bus）',
+        },
+        instrument: {
+          type: 'string',
+          enum: ['sine', 'square', 'sawtooth', 'triangle', 'none'],
+          description: '内置合成器波形；none 清除自定义音色（回到默认三角波）',
+        },
+        drumKit: {
+          type: 'boolean',
+          description: '是否按 GM 鼓组音高触发（36 底鼓 / 38 军鼓 / 42 闭镲 / 46 开镲 / 49 Crash 等）',
+        },
       },
       required: ['trackId'],
       additionalProperties: false,
@@ -400,12 +496,44 @@ const tools: MondoTool[] = [
       const pan = num(args.pan)
       const muted = bool(args.muted)
       const solo = bool(args.solo)
+      const instrument = str(args.instrument)
+      const drumKit = bool(args.drumKit)
+      const reverbSend = num(args.reverbSend)
+      if (reverbSend !== undefined) s.setTrackSend(trackId, Math.max(0, Math.min(1, reverbSend)))
+      if (instrument) {
+        if (instrument === 'none' || instrument === 'default') {
+          s.setInstrument(trackId, undefined)
+        } else {
+          const found = BUILT_IN_INSTRUMENTS.find(
+            (b) =>
+              b.waveform === instrument ||
+              b.id === instrument ||
+              b.source === instrument ||
+              b.name === instrument,
+          )
+          if (!found) {
+            return fail(`未知内置音色：${instrument}；可选 sine / square / sawtooth / triangle / none`)
+          }
+          s.setInstrument(trackId, {
+            source: found.source,
+            program: found.program,
+            name: found.name,
+          })
+        }
+      }
+      if (drumKit !== undefined) s.setDrumKit(trackId, drumKit)
       if (name) s.renameTrack(trackId, name)
       if (gain !== undefined) s.setTrackGain(trackId, Math.max(0, Math.min(2, gain)))
       if (pan !== undefined) s.setTrackPan(trackId, Math.max(-1, Math.min(1, pan)))
       if (muted !== undefined) s.setTrackMute(trackId, muted)
       if (solo !== undefined) s.setTrackSolo(trackId, solo)
-      return { ok: true, trackId }
+      const updated = useProjectStore.getState().project.tracks.find((t) => t.id === trackId)
+      return {
+        ok: true,
+        trackId,
+        instrument: updated?.instrument ?? null,
+        drumKit: updated?.drumKit === true,
+      }
     },
   },
   {
@@ -493,26 +621,7 @@ const tools: MondoTool[] = [
         track = s.addTrack('midi', 'AI MIDI')
         trackId = track.id
       }
-      const rawNotes = Array.isArray(args.notes) ? args.notes : []
-      const notes = rawNotes
-        .map((v) => {
-          if (!v || typeof v !== 'object') return null
-          const o = v as Record<string, unknown>
-          const pitch = num(o.pitch)
-          const startBeat = num(o.start_beat)
-          const durationBeats = num(o.duration_beats)
-          if (pitch === undefined || startBeat === undefined || durationBeats === undefined) {
-            return null
-          }
-          return {
-            id: genId('note'),
-            pitch: Math.max(0, Math.min(127, Math.round(pitch))),
-            velocity: Math.max(1, Math.min(127, Math.round(num(o.velocity) ?? 100))),
-            startSec: Math.max(0, startBeat) * secPerBeat,
-            durationSec: Math.max(0.01, durationBeats) * secPerBeat,
-          }
-        })
-        .filter((n): n is NonNullable<typeof n> => n !== null)
+      const notes = parseBeatNotes(args.notes, secPerBeat)
       const clip = s.addMidiClip(trackId!, [], durationSec)
       s.setMidiClipNotes(clip.id, notes)
       s.moveClip(clip.id, startSec)
@@ -543,6 +652,348 @@ const tools: MondoTool[] = [
       if (!clip) return fail(`找不到片段 ${clipId}`)
       if (clip.kind !== 'midi') return fail('该片段不是 MIDI 片段')
       return { ok: true, clipId, notes: clip.notes }
+    },
+  },
+  {
+    name: 'midi_set_notes',
+    description:
+      '整体替换一个已有 MIDI 片段的音符（用于修改、发展、变奏已有片段）。notes 字段与 midi_create_clip 相同：pitch、start_beat、duration_beats、velocity，均相对片段开头。',
+    parameters: {
+      type: 'object',
+      properties: {
+        clipId: { type: 'string' },
+        notes: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              pitch: { type: 'number', minimum: 0, maximum: 127 },
+              start_beat: { type: 'number', minimum: 0 },
+              duration_beats: { type: 'number', minimum: 0.01 },
+              velocity: { type: 'number', minimum: 1, maximum: 127 },
+            },
+            required: ['pitch', 'start_beat', 'duration_beats'],
+            additionalProperties: false,
+          },
+        },
+        bars: {
+          type: 'number',
+          minimum: 0.25,
+          description: '可选：设置片段长度（小节）；不填则保留原时长或扩展到最长音符',
+        },
+      },
+      required: ['clipId', 'notes'],
+      additionalProperties: false,
+    },
+    execute: (args) => {
+      const clipId = str(args.clipId)
+      if (!clipId) return fail('缺少 clipId')
+      const s = useProjectStore.getState()
+      const project = s.project
+      const clip = project.clips.find((c) => c.id === clipId)
+      if (!clip) return fail(`找不到片段 ${clipId}`)
+      if (clip.kind !== 'midi') return fail('该片段不是 MIDI 片段')
+      const beatsPerBar = metronomeBeatsPerBar(project.timeSignature)
+      const secPerBeat = 60 / project.tempo
+      const notes = parseBeatNotes(args.notes, secPerBeat)
+      const bars = num(args.bars)
+      const duration =
+        bars !== undefined ? Math.max(0.25, bars) * beatsPerBar * secPerBeat : undefined
+      const updated = s.replaceMidiClipNotes(clipId, notes, duration)
+      return {
+        ok: true,
+        clipId,
+        noteCount: notes.length,
+        duration: updated?.duration ?? clip.duration,
+      }
+    },
+  },
+  {
+    name: 'clip_duplicate',
+    description:
+      '复制一个已有片段（MIDI 音符 / 音频引用）到指定位置，用于重复段落。默认复制到同一轨并命名为「原名 副本」。',
+    parameters: {
+      type: 'object',
+      properties: {
+        clipId: { type: 'string' },
+        startBar: { type: 'number', minimum: 1, description: '目标起始小节，1 表示第 1 小节' },
+        startTime: { type: 'number', minimum: 0, description: '或直接指定目标起始秒数' },
+        trackId: { type: 'string', description: '目标轨道；不填则与原片段同轨' },
+        name: { type: 'string', description: '新片段名称' },
+      },
+      required: ['clipId'],
+      additionalProperties: false,
+    },
+    execute: (args) => {
+      const clipId = str(args.clipId)
+      if (!clipId) return fail('缺少 clipId')
+      const s = useProjectStore.getState()
+      const project = s.project
+      const src = project.clips.find((c) => c.id === clipId)
+      if (!src) return fail(`找不到片段 ${clipId}`)
+      const beatsPerBar = metronomeBeatsPerBar(project.timeSignature)
+      const secPerBeat = 60 / project.tempo
+      const startBar = num(args.startBar)
+      const startTime =
+        startBar !== undefined
+          ? Math.max(0, (startBar - 1) * beatsPerBar * secPerBeat)
+          : num(args.startTime)
+      const dup = s.duplicateClipAt(clipId, {
+        startTime,
+        trackId: str(args.trackId),
+        name: str(args.name),
+      })
+      if (!dup) return fail('复制失败：目标轨道不存在')
+      return {
+        ok: true,
+        clipId: dup.id,
+        trackId: dup.trackId,
+        name: dup.name,
+        startTime: dup.startTime,
+        duration: dup.duration,
+      }
+    },
+  },
+  {
+    name: 'clip_delete',
+    description: '删除一个片段（轨道保留；可撤销，不删除磁盘媒体）。',
+    parameters: {
+      type: 'object',
+      properties: { clipId: { type: 'string' } },
+      required: ['clipId'],
+      additionalProperties: false,
+    },
+    execute: (args) => {
+      const clipId = str(args.clipId)
+      if (!clipId) return fail('缺少 clipId')
+      const ok = useProjectStore.getState().removeClip(clipId)
+      return ok ? { ok: true, clipId } : fail(`找不到片段 ${clipId}`)
+    },
+  },
+  {
+    name: 'track_delete',
+    description: '删除一条轨道及其所有片段（可撤销，不删除磁盘媒体）。',
+    parameters: {
+      type: 'object',
+      properties: { trackId: { type: 'string' } },
+      required: ['trackId'],
+      additionalProperties: false,
+    },
+    execute: (args) => {
+      const trackId = str(args.trackId)
+      if (!trackId) return fail('缺少 trackId')
+      const s = useProjectStore.getState()
+      if (!s.project.tracks.some((t) => t.id === trackId)) return fail(`找不到轨道 ${trackId}`)
+      s.removeTrack(trackId)
+      return { ok: true, trackId }
+    },
+  },
+  {
+    name: 'style_adapt',
+    description:
+      '用内置规则引擎把一段旋律改编为 Jazz / Pop / Bossa / Funk 伴奏：保留源旋律不变，生成和弦轨（可关闭写入）、和弦伴奏、贝斯和 GM 鼓组轨，并写入工程。可传入 sourceClipId 或 sourceTrackId（合并该轨全部 MIDI 片段作为旋律范围）。',
+    parameters: {
+      type: 'object',
+      properties: {
+        sourceClipId: { type: 'string', description: '作为旋律来源的 MIDI 片段 id' },
+        sourceTrackId: {
+          type: 'string',
+          description: '或指定一条 MIDI 轨：合并该轨全部片段作为旋律范围（适合多段编曲）',
+        },
+        styleId: {
+          type: 'string',
+          enum: STYLE_DEFS.map((s) => s.id),
+          description: 'jazz / pop / bossa / funk',
+        },
+        chordSource: {
+          type: 'string',
+          enum: ['auto', 'project'],
+          description: 'auto 由旋律自动推导和弦；project 读取工程和弦轨（仅当和弦轨覆盖范围）',
+        },
+        writeChords: { type: 'boolean', description: '是否写入/替换工程和弦轨，默认 true' },
+        harmony: { type: 'string', enum: ['style', 'triads', 'sevenths'] },
+        compingDensity: { type: 'number', minimum: 0.3, maximum: 1 },
+        bassDensity: { type: 'number', minimum: 0.3, maximum: 1 },
+        drumDensity: { type: 'number', minimum: 0.3, maximum: 1 },
+        sectionName: { type: 'string', description: '可选段落名，用于生成轨道/片段名称，例如 A段 / 间奏' },
+        muteTrackIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '生成后要静音的源伴奏轨 id（源旋律轨不会被静音）',
+        },
+      },
+      required: ['styleId'],
+      additionalProperties: false,
+    },
+    execute: (args) => {
+      const s = useProjectStore.getState()
+      const p = s.project
+      const styleIdRaw = str(args.styleId)
+      if (!styleIdRaw || !STYLE_DEFS.some((d) => d.id === styleIdRaw)) {
+        return fail(`未知风格：${styleIdRaw ?? ''}；可选 ${STYLE_DEFS.map((d) => d.id).join(' / ')}`)
+      }
+      const styleId = styleIdRaw as StyleId
+      const sourceClipId = str(args.sourceClipId)
+      const sourceTrackId = str(args.sourceTrackId)
+      let sourceClip: MidiClip | undefined
+      let sourceName = ''
+      let startTime = 0
+      let duration = 0
+      let notes: MidiNote[] = []
+      let sourceMelodyTrackId = ''
+      if (sourceClipId) {
+        const found = p.clips.find((c) => c.id === sourceClipId)
+        if (!found) return fail(`找不到源片段 ${sourceClipId}`)
+        if (found.kind !== 'midi') return fail('sourceClipId 必须是 MIDI 片段')
+        sourceClip = found
+        sourceName = found.name
+        startTime = found.startTime
+        duration = found.duration
+        notes = found.notes
+        sourceMelodyTrackId = found.trackId
+      } else if (sourceTrackId) {
+        const track = p.tracks.find((t) => t.id === sourceTrackId)
+        if (!track) return fail(`找不到源轨道 ${sourceTrackId}`)
+        if (track.kind !== 'midi') return fail('sourceTrackId 必须是 MIDI 轨道')
+        const trackClips = p.clips
+          .filter((c): c is MidiClip => c.kind === 'midi' && c.trackId === sourceTrackId)
+          .sort((a, b) => a.startTime - b.startTime)
+        if (trackClips.length === 0) return fail('该源轨道没有 MIDI 片段')
+        startTime = Math.min(...trackClips.map((c) => c.startTime))
+        const endTime = Math.max(...trackClips.map((c) => c.startTime + c.duration))
+        duration = Math.max(0.05, endTime - startTime)
+        notes = collectTrackRangeNotes(track.id, p.clips, startTime, duration)
+        sourceName = track.name
+        sourceMelodyTrackId = track.id
+      } else {
+        return fail('需要 sourceClipId 或 sourceTrackId')
+      }
+      if (notes.length === 0) return fail('源旋律没有音符，无法改编')
+
+      const chordSourceRaw = str(args.chordSource)
+      const chordSource: StyleChordSource = chordSourceRaw === 'project' ? 'project' : 'auto'
+      const harmonyRaw = str(args.harmony)
+      const harmony: StyleHarmonyMode | undefined =
+        harmonyRaw === 'triads' || harmonyRaw === 'sevenths' ? harmonyRaw : undefined
+      const writeChords = bool(args.writeChords) ?? true
+      const sectionName = str(args.sectionName)?.trim()
+      let adaptation
+      try {
+        adaptation = buildStyleAdaptation({
+          sourceName,
+          sourceClipId: sourceClip?.id,
+          startTime,
+          notes,
+          duration,
+          tempo: p.tempo,
+          timeSignature: p.timeSignature,
+          projectChords: p.chords,
+          chordSource,
+          styleId,
+          recipe: {
+            harmony,
+            ...(num(args.compingDensity) !== undefined
+              ? { compingDensity: num(args.compingDensity)! }
+              : {}),
+            ...(num(args.bassDensity) !== undefined
+              ? { bassDensity: num(args.bassDensity)! }
+              : {}),
+            ...(num(args.drumDensity) !== undefined
+              ? { drumDensity: num(args.drumDensity)! }
+              : {}),
+          },
+        })
+      } catch (err) {
+        return fail(err instanceof Error ? err.message : String(err))
+      }
+
+      const chordEvents: ChordEvent[] = adaptation.chords.map((chord) => ({
+        id: genId('chord'),
+        startTime: startTime + chord.startSec,
+        duration: chord.durationSec,
+        symbol: chord.symbol,
+      }))
+      const validTrackIds = new Set(p.tracks.map((t) => t.id))
+      const requestedMutes = Array.isArray(args.muteTrackIds)
+        ? args.muteTrackIds.filter((id): id is string => typeof id === 'string')
+        : []
+      const warnings = [...adaptation.warnings]
+      const muteTrackIds: string[] = []
+      for (const id of requestedMutes) {
+        if (!validTrackIds.has(id)) {
+          warnings.push(`忽略不存在的静音轨：${id}`)
+          continue
+        }
+        if (id === sourceMelodyTrackId) {
+          warnings.push('源旋律轨不会被静音，已忽略该 muteTrackId')
+          continue
+        }
+        if (!muteTrackIds.includes(id)) muteTrackIds.push(id)
+      }
+      const labelPrefix = `风格${adaptation.style.name}${sectionName ? `（${sectionName}）` : ''}`
+      const layers = adaptation.layers.map((layer) => ({
+        name: `${labelPrefix} · ${layer.name}`,
+        notes: layer.notes,
+        instrument: layer.instrument,
+        drumKit: layer.drumKit,
+      }))
+      const out = s.acceptStyleAdaptation({
+        styleName: adaptation.style.name,
+        sourceClipId: sourceClip?.id,
+        startTime,
+        duration: adaptation.durationSec,
+        chords: chordEvents,
+        chordRange: chordEvents.length
+          ? {
+              start: startTime,
+              end: startTime + adaptation.bars * adaptation.barSec,
+            }
+          : null,
+        replaceChords: writeChords,
+        muteTrackIds,
+        layers,
+      })
+      return {
+        ok: true,
+        style: adaptation.style.name,
+        styleId,
+        lens: adaptation.lens.label,
+        bars: adaptation.bars,
+        durationSec: Math.round(adaptation.durationSec * 1000) / 1000,
+        chordSource: adaptation.chordSource,
+        recipe: adaptation.recipe,
+        chordsWritten: writeChords ? chordEvents.length : 0,
+        chords: adaptation.chords.map((c) => `${c.bar + 1}:${c.symbol}`).join(', '),
+        selected: {
+          sourceName,
+          sourceTrackId: sourceMelodyTrackId,
+          rangeStart: startTime,
+          rangeEnd: startTime + adaptation.durationSec,
+        },
+        created: adaptation.layers.map((layer, i) => ({
+          trackId: out.trackIds[i],
+          clipId: out.clipIds[i],
+          name: layers[i]!.name,
+          role: layer.role,
+          noteCount: layer.notes.length,
+          instrument: layer.instrument?.name ?? (layer.drumKit ? 'GM 鼓组' : null),
+          drumKit: layer.drumKit === true,
+        })),
+        mutedTrackIds: muteTrackIds,
+        warnings,
+        undoHint: '本次生成是一次可撤销提交（UI 撤销或 undo 工具可整体回退）',
+      }
+    },
+  },
+  {
+    name: 'project_save',
+    description: '把当前工程保存到当前工程目录；若工程尚无目录，会弹出选择文件夹对话框。',
+    parameters: { type: 'object', properties: {}, additionalProperties: false },
+    execute: async () => {
+      const result = await useProjectStore.getState().saveProject()
+      return result.ok
+        ? { ok: true, dirPath: result.dirPath }
+        : fail('保存已取消或失败')
     },
   },
   {
@@ -667,6 +1118,49 @@ const tools: MondoTool[] = [
         },
       )
       return { ok: true, trackId, metrics: analyzeAudioBuffer(buffer) }
+    },
+  },
+  {
+    name: 'score_coach_report',
+    description:
+      '只读分析 MIDI 片段并返回难度摘要与提案式读谱/练习建议（调性拼写、谱号/左右手双谱表、慢练小节与建议 BPM）。不修改工程；用户需在乐谱页“练习建议”面板中预览/接受/拒绝。',
+    parameters: {
+      type: 'object',
+      properties: {
+        clipId: { type: 'string', description: 'MIDI 片段 id；省略时使用当前选中 MIDI 片段' },
+      },
+      additionalProperties: false,
+    },
+    execute: (args) => {
+      const s = useProjectStore.getState()
+      const clipId = str(args.clipId) ?? s.currentClipId ?? undefined
+      const clip = clipId
+        ? s.project.clips.find((c) => c.id === clipId)
+        : s.project.clips.find((c) => isMidiClip(c))
+      if (!clip || !isMidiClip(clip)) return fail('找不到 MIDI 片段')
+      const track = s.project.tracks.find((t) => t.id === clip.trackId)
+      const score = scoreFromMidiClip(clip, {
+        tempo: s.project.tempo,
+        timeSignature: s.project.timeSignature,
+        key: s.project.key,
+        grid: '1/16',
+        partName: clip.name,
+        title: clip.name,
+        clef: track?.drumKit ? 'percussion' : undefined,
+      })
+      const report = buildScoreCoachReport(score, {
+        tempo: s.project.tempo,
+        currentKey: s.project.key,
+      })
+      return {
+        ok: true,
+        clipId: clip.id,
+        clipName: clip.name,
+        readOnly: true,
+        notice:
+          '本工具只读；建议仅用于乐谱页“练习建议”面板中的预览/接受/拒绝，不会自动修改工程或工程 BPM。',
+        ...report,
+      }
     },
   },
   {

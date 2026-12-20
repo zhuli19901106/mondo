@@ -10,6 +10,7 @@ import {
 } from './Clip'
 import { getSynthEngine, DEFAULT_SYNTH, type SynthParams } from './SynthEngine'
 import { triggerSampleNote } from './Sampler'
+import { triggerDrumNote } from './DrumSynth'
 import {
   SoundFontPlayer,
   resolveBuiltInSynthParams,
@@ -27,6 +28,7 @@ import {
   type TrackGraph,
 } from './graph'
 import { metronomeClicks, transportPosition } from './transportMath'
+import { scheduleTrackAutomationOnParams } from './automation'
 import {
   defaultMetronomePattern,
   metronomeBeatsPerBar,
@@ -270,6 +272,34 @@ class AudioEngine {
     osc.stop(at + 0.06)
   }
 
+  /**
+   * 演奏台实时输出（B0）：返回交互式 AudioContext 与目标节点。
+   * - 传入 MIDI 轨时走该轨的 gain/pan/effects/sends 链路（图输入节点）；
+   * - 不传轨时走 master 预览总线（临时预设试听）。
+   * 不启动整段 transport，也不写工程。
+   */
+  getLiveOutput(
+    track?: AudioTrack | null,
+    allTracks?: AudioTrack[],
+  ): { ctx: AudioContext; dest: AudioNode } {
+    const ctx = this.ensureContext()
+    if (ctx.state === 'suspended') void ctx.resume()
+    if (track) {
+      const tracks = allTracks && allTracks.length > 0 ? allTracks : [track]
+      this.tracksSnapshot = tracks
+      this.pruneTrackGraphs(tracks)
+      const graph = this.getOrCreateTrackGraph(track)
+      this.rebuildEffects(track)
+      this.applyAllTrackGains(tracks)
+      if (track.sends?.reverb !== undefined) {
+        this.trackSendAmounts.set(track.id, track.sends.reverb)
+      }
+      this.getOrCreateSend(track.id, graph)
+      return { ctx, dest: graph.input }
+    }
+    return { ctx, dest: this.master?.gain ?? ctx.destination }
+  }
+
   /** 采样乐器试听：按轨道当前的 sampler 设置触发一个音。 */
   previewSamplerNote(track: AudioTrack, pitch: number, durationSec = 0.5): void {
     const sampler = track.sampler
@@ -294,6 +324,97 @@ class AudioEngine {
         /* ignore */
       }
     }, (durationSec + sampler.release + 0.5) * 1000)
+  }
+
+  /** 试听一段 MIDI 音符（草稿/读法/建议卡用），不改工程，不经过轨道效果。 */
+  previewMidiNotes(track: AudioTrack, notes: MidiNote[]): void {
+    if (notes.length === 0) return
+    const ctx = this.ensureContext()
+    this.schedulePreviewMidiNotes(track, notes, ctx.currentTime + 0.04)
+  }
+
+  /**
+   * 试听一段 MIDI 音符并指定 AudioContext 起始时间（B4 循环叠录监听已录层用）。
+   * 返回 stop() 可立即淡出并断开本次试听输出，不影响工程播放/其他试听。
+   */
+  schedulePreviewMidiNotes(
+    track: AudioTrack,
+    notes: MidiNote[],
+    atCtxTime: number,
+  ): { stop: () => void } {
+    if (notes.length === 0) return { stop: () => undefined }
+    const ctx = this.ensureContext()
+    if (ctx.state === 'suspended') void ctx.resume()
+    const dest = ctx.createGain()
+    dest.gain.value = 1
+    dest.connect(this.master?.gain ?? ctx.destination)
+    const startAt = Number.isFinite(atCtxTime)
+      ? Math.max(atCtxTime, ctx.currentTime + 0.005)
+      : ctx.currentTime + 0.04
+    const sampler = track.sampler
+    const sampleBuffer = sampler ? this.getBuffer(sampler.sampleMediaId ?? sampler.sampleFile) : null
+    let sfPlayer: SoundFontPlayer | null = null
+    let builtinParams: SynthParams = DEFAULT_SYNTH
+    if (track.instrument && !sampler) {
+      if (track.instrument.source.startsWith('built-in:')) {
+        const p = resolveBuiltInSynthParams(track.instrument.source)
+        if (p) builtinParams = p
+      } else {
+        const sf = this.sfCache.get(track.instrument.source)
+        if (sf) sfPlayer = new SoundFontPlayer(sf)
+      }
+    }
+    let maxEnd = 0
+    for (const note of notes) {
+      const when = startAt + note.startSec
+      if (track.drumKit) {
+        triggerDrumNote(ctx, dest, note, when)
+      } else if (sampler && sampleBuffer) {
+        triggerSampleNote(ctx, dest, sampleBuffer, sampler, {
+          pitch: note.pitch,
+          velocity: note.velocity,
+          when,
+          durationSec: note.durationSec,
+        })
+      } else if (sfPlayer) {
+        sfPlayer.triggerNote(ctx, dest, note, when, {
+          program: track.instrument?.program ?? 0,
+        })
+      } else {
+        getSynthEngine().triggerNote(ctx, dest, note, when, builtinParams)
+      }
+      maxEnd = Math.max(maxEnd, note.startSec + note.durationSec)
+    }
+    let disconnected = false
+    const disconnect = () => {
+      if (disconnected) return
+      disconnected = true
+      try {
+        dest.disconnect()
+      } catch {
+        /* ignore */
+      }
+    }
+    const startLead = Math.max(0, startAt - ctx.currentTime)
+    const timer = window.setTimeout(disconnect, (maxEnd + 1.5 + startLead) * 1000)
+    let stopped = false
+    return {
+      stop: () => {
+        if (stopped) return
+        stopped = true
+        window.clearTimeout(timer)
+        const now = ctx.currentTime
+        try {
+          const value = dest.gain.value
+          dest.gain.cancelScheduledValues(now)
+          dest.gain.setValueAtTime(value, now)
+          dest.gain.linearRampToValueAtTime(0, now + 0.015)
+        } catch {
+          /* ignore */
+        }
+        window.setTimeout(disconnect, 40)
+      },
+    }
   }
 
   /**
@@ -683,6 +804,21 @@ class AudioEngine {
   ): void {
     if (!this.ctx || to <= from) return
     const trackMap = new Map(this.tracksSnapshot.map((t) => [t.id, t]))
+    // B4-2：轨道自动化（volume/pan）按窗口调度；实时与离线 Bounce 共用同一映射函数
+    for (const track of this.tracksSnapshot) {
+      if (!track.automation || track.automation.length === 0) continue
+      const graph = this.trackNodes.get(track.id) ?? this.getOrCreateTrackGraph(track)
+      scheduleTrackAutomationOnParams(
+        graph.gain.gain,
+        graph.panner.pan,
+        track.automation,
+        computeTrackGain(track, this.tracksSnapshot),
+        track.pan,
+        from,
+        to,
+        ctxStart,
+      )
+    }
 
     for (const clip of this.clipsSnapshot) {
       const track = trackMap.get(clip.trackId)
@@ -806,7 +942,9 @@ class AudioEngine {
       if (playEnd > maxEndSec) maxEndSec = playEnd
       const when = ctxStart + (playStart - from)
       const adjusted: MidiNote = { ...note, durationSec: duration }
-      if (sampler && sampleBuffer) {
+      if (track.drumKit) {
+        triggerDrumNote(this.ctx, midiGain, note, when)
+      } else if (sampler && sampleBuffer) {
         triggerSampleNote(this.ctx, midiGain, sampleBuffer, sampler, {
           pitch: note.pitch,
           velocity: note.velocity,

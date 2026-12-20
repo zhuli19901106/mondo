@@ -7,12 +7,15 @@ import { getAudioEngine } from './AudioEngine'
 import { getSynthEngine, DEFAULT_SYNTH, type SynthParams } from './SynthEngine'
 import { SoundFontPlayer, resolveBuiltInSynthParams } from './SoundFontLoader'
 import { triggerSampleNote } from './Sampler'
+import { triggerDrumNote } from './DrumSynth'
 import {
   applyClipFade,
   buildMasterGraph,
   buildReverbGraph,
   buildTrackGraph,
+  computeTrackGain,
 } from './graph'
+import { scheduleTrackAutomationOnParams } from './automation'
 import { encodeWavFromBuffer } from './wavEncoder'
 
 export interface BounceOptions {
@@ -63,6 +66,23 @@ export async function bounceProject(
 
   const from = options.startSec
   const to = options.endSec
+
+  // B4-2 轨道自动化：与实时 AudioEngine 共用同一映射/线性插值调度
+  for (const track of project.tracks) {
+    if (!track.automation || track.automation.length === 0) continue
+    const graph = trackGraphs.get(track.id)
+    if (!graph) continue
+    scheduleTrackAutomationOnParams(
+      graph.gain.gain,
+      graph.panner.pan,
+      track.automation,
+      computeTrackGain(track, project.tracks),
+      track.pan,
+      from,
+      to,
+      0,
+    )
+  }
 
   // 音频 clip
   for (const clip of project.clips) {
@@ -148,7 +168,9 @@ function scheduleMidiClipOffline(
     if (playEnd <= playStart) continue
     const adjusted: MidiNote = { ...note, durationSec: playEnd - playStart }
     const when = playStart - from
-    if (sampler && sampleBuffer) {
+    if (track.drumKit) {
+      triggerDrumNote(ctx, dest, note, when)
+    } else if (sampler && sampleBuffer) {
       triggerSampleNote(ctx, dest, sampleBuffer, sampler, {
         pitch: note.pitch,
         velocity: note.velocity,

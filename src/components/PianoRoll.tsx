@@ -23,6 +23,7 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { AudioTrack, MidiClip, MidiNote } from '../audio/Clip'
+import { LOW_NOTE_CONFIDENCE } from '../audio/Clip'
 import { useProjectStore } from '../state/projectStore'
 
 const KEYBAR_WIDTH = 120
@@ -175,10 +176,20 @@ export function PianoRoll({ clip, track }: Props) {
       const y = (MAX_PITCH - n.pitch) * PITCH_HEIGHT
       const h = PITCH_HEIGHT - 1
       const alpha = 0.4 + 0.5 * (n.velocity / 127)
+      const lowConfidence =
+        typeof n.confidence === 'number' && n.confidence < LOW_NOTE_CONFIDENCE
       ctx.globalAlpha = alpha
-      ctx.fillStyle = track.color
+      ctx.fillStyle = lowConfidence ? '#e0aa3e' : track.color
       ctx.fillRect(x, y + 1, w, h)
       ctx.globalAlpha = 1
+      // 低置信度转写音符：黄色虚线描边
+      if (lowConfidence) {
+        ctx.strokeStyle = '#ffd56a'
+        ctx.lineWidth = 1
+        ctx.setLineDash([3, 2])
+        ctx.strokeRect(x + 0.5, y + 1.5, Math.max(1, w - 1), h - 1)
+        ctx.setLineDash([])
+      }
       // 选中描边
       if (selSet.has(n.id)) {
         ctx.strokeStyle = 'var(--accent, #5a8fd0)'
@@ -458,6 +469,16 @@ export function PianoRoll({ clip, track }: Props) {
           {tool === 'draw' && '点击空白创建音符'}
           {tool === 'erase' && '点击音符删除'}
         </span>
+        {clip.notes.some(
+          (n) => typeof n.confidence === 'number' && n.confidence < LOW_NOTE_CONFIDENCE,
+        ) && (
+          <span
+            className="piano-roll-low-legend"
+            title="黄色虚线音符来自音频转写，识别置信度偏低；移动或改时值后视为已核对"
+          >
+            <i /> 黄色 = 低置信转写
+          </span>
+        )}
       </div>
 
       <div className="piano-roll-body">
@@ -488,23 +509,42 @@ export function PianoRoll({ clip, track }: Props) {
           const avgVel = Math.round(
             selected.reduce((s, n) => s + n.velocity, 0) / selected.length,
           )
+          const confNotes = selected.filter((n) => typeof n.confidence === 'number')
+          const avgConfidence =
+            confNotes.length > 0
+              ? confNotes.reduce((s, n) => s + (n.confidence ?? 0), 0) / confNotes.length
+              : null
+          const lowSelected = confNotes.filter(
+            (n) => (n.confidence ?? 1) < LOW_NOTE_CONFIDENCE,
+          ).length
           return (
-            <span className="velocity-control">
-              <span className="velocity-label">力度</span>
-              <input
-                type="range"
-                min={1}
-                max={127}
-                value={avgVel}
-                onChange={(e) => {
-                  const v = parseInt(e.target.value, 10)
-                  useProjectStore
-                    .getState()
-                    .setMidiNoteVelocity(clip.id, selection.noteIds, v)
-                }}
-              />
-              <span className="velocity-value">{avgVel}</span>
-            </span>
+            <>
+              {avgConfidence !== null && (
+                <span
+                  className={`note-confidence-info${lowSelected > 0 ? ' low' : ''}`}
+                  title="音频转写置信度；手动移动或改时值后清除"
+                >
+                  置信度 {Math.round(avgConfidence * 100)}%
+                  {lowSelected > 0 ? ` · 低置信 ${lowSelected}` : ''}
+                </span>
+              )}
+              <span className="velocity-control">
+                <span className="velocity-label">力度</span>
+                <input
+                  type="range"
+                  min={1}
+                  max={127}
+                  value={avgVel}
+                  onChange={(e) => {
+                    const v = parseInt(e.target.value, 10)
+                    useProjectStore
+                      .getState()
+                      .setMidiNoteVelocity(clip.id, selection.noteIds, v)
+                  }}
+                />
+                <span className="velocity-value">{avgVel}</span>
+              </span>
+            </>
           )
         })()}
       </div>

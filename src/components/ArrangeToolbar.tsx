@@ -11,6 +11,19 @@ export function ArrangeToolbar() {
   const setZoom = useProjectStore((s) => s.setZoom)
   const canUndo = useProjectStore((s) => s.past.length > 0)
   const canRedo = useProjectStore((s) => s.future.length > 0)
+  const riffOpen = useProjectStore((s) => s.ui.riffOpen)
+  const styleOpen = useProjectStore((s) => s.ui.styleOpen)
+  const togglePanel = (panel: 'riff' | 'style') => {
+    const s = useProjectStore.getState()
+    const wasOpen = panel === 'riff' ? s.ui.riffOpen : s.ui.styleOpen
+    useProjectStore.setState({
+      ui: {
+        ...s.ui,
+        riffOpen: panel === 'riff' && !wasOpen,
+        styleOpen: panel === 'style' && !wasOpen,
+      },
+    })
+  }
 
   const run = (id: string) => commandBus.dispatch(id, { source: 'button' })
 
@@ -34,6 +47,23 @@ export function ArrangeToolbar() {
           <Icon name="redo" />
         </button>
       </div>
+
+      <span className="toolbar-sep" />
+
+      <button
+        className={`toolbar-btn ${riffOpen ? 'active' : ''}`}
+        onClick={() => togglePanel('riff')}
+        title="草稿台：采集随手弹的 Riff，查看读法与建议"
+      >
+        草稿
+      </button>
+      <button
+        className={`toolbar-btn ${styleOpen ? 'active' : ''}`}
+        onClick={() => togglePanel('style')}
+        title="风格改编：主旋律不变，重编和声、伴奏与贝斯"
+      >
+        风格
+      </button>
 
       <span className="toolbar-sep" />
 

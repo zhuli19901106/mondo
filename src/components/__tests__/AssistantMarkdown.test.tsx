@@ -30,6 +30,14 @@ describe('AssistantMarkdown', () => {
     expect(html).toContain('assistant-table-wrap')
   })
 
+  it('renders inline media cards without invalid block elements inside paragraphs', () => {
+    const html = renderToStaticMarkup(
+      <AssistantMarkdown text={'**试听** [preview](file:///C:/Users/test/preview.mp3)'} />,
+    )
+    expect(html).toContain('assistant-media-card audio')
+    expect(html).not.toMatch(/<p>(?:(?!<\/p>).)*<div/s)
+  })
+
   it('renders user text with soft line breaks preserved', () => {
     const html = renderToStaticMarkup(
       <AssistantMarkdown variant="user" text={'第一行\n第二行'} />,

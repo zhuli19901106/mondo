@@ -6,6 +6,7 @@ import type {
   MediaListEntry,
   MondoSettings,
   MondoUserState,
+  MidiPermissionState,
   OpenFileResult,
   OpenMusicXmlResult,
   OpenMidiResult,
@@ -103,6 +104,17 @@ const api: MondoApi = {
     ipcRenderer.invoke('user:setSettings', patch),
   getMondoHome: (): Promise<string> => ipcRenderer.invoke('app:getMondoHome'),
   openMondoHome: (): Promise<boolean> => ipcRenderer.invoke('shell:openMondoHome'),
+
+  // 外接 MIDI 输入权限（主进程显式策略）
+  getMidiPermission: (): Promise<MidiPermissionState> =>
+    ipcRenderer.invoke('midi:getPermission'),
+  setMidiInputEnabled: (enabled: boolean): Promise<MondoUserState> =>
+    ipcRenderer.invoke('midi:setEnabled', enabled),
+  onMidiPermissionChanged: (cb: (enabled: boolean) => void): (() => void) => {
+    const listener = (_e: unknown, enabled: boolean) => cb(enabled !== false)
+    ipcRenderer.on('midi:permission-changed', listener)
+    return () => ipcRenderer.removeListener('midi:permission-changed', listener)
+  },
 
   // 内置 AI 助手
   aiGetConfig: () => ipcRenderer.invoke('ai:getConfig'),

@@ -4,6 +4,7 @@
 import { getAudioEngine } from '../audio/AudioEngine'
 import { useProjectStore } from '../state/projectStore'
 import { detailClipContext, seekDetailClip } from '../audio/detailTransport'
+import { scoreClipContext, seekScoreClip } from '../audio/scoreTransport'
 import { ensurePlayheadVisible } from '../components/playheadScroll'
 
 const INITIAL_SEC_PER_SEC = 0.35
@@ -50,6 +51,12 @@ function viewBounds(): { start: number; end: number } {
       return { start: ctx.clip.startTime, end: ctx.clip.startTime + ctx.clip.duration }
     }
   }
+  if (state.ui.view === 'score') {
+    const ctx = scoreClipContext()
+    if (ctx) {
+      return { start: ctx.clip.startTime, end: ctx.clip.startTime + ctx.clip.duration }
+    }
+  }
   return { start: 0, end: projectEnd() }
 }
 
@@ -62,6 +69,17 @@ function moveTo(targetTime: number): void {
     const t = ctx.clip.startTime + local
     if (Math.abs(t - state.currentTime) < 1e-6) return
     seekDetailClip(local)
+    return
+  }
+  if (state.ui.view === 'score') {
+    const ctx = scoreClipContext()
+    if (!ctx) return
+    const t = Math.max(
+      ctx.clip.startTime,
+      Math.min(ctx.clip.startTime + ctx.clip.duration, targetTime),
+    )
+    if (Math.abs(t - state.currentTime) < 1e-6) return
+    seekScoreClip(t)
     return
   }
   const t = Math.max(0, targetTime)

@@ -4,17 +4,27 @@ import { getAudioEngine } from '../audio/AudioEngine'
 import { ensurePlayheadVisible } from '../components/playheadScroll'
 import { TimelineRuler } from '../components/TimelineRuler'
 import { TrackLane } from '../components/TrackLane'
+import { useRecordingPreviewStore } from '../state/recordingPreviewStore'
 import { Playhead } from '../components/Playhead'
 import { TrackHeader as TrackHeaderV2 } from '../components/TrackHeader'
 import { MetronomeTrackHeader, MetronomeTrackLane } from '../components/MetronomeTrack'
+import {
+  CHORD_LANE_HEIGHT,
+  ChordEditorHost,
+  ChordTrackHeader,
+  ChordTrackLane,
+} from '../components/ChordTrack'
+import { RiffDrawer } from '../components/RiffDrawer'
+import { StyleDrawer } from '../components/StyleDrawer'
+import { computeArrangeWheel } from './arrangeNavigation'
 
 export function ArrangeView() {
   const tracks = useProjectStore((s) => s.project.tracks)
   const clips = useProjectStore((s) => s.project.clips)
+  const chords = useProjectStore((s) => s.project.chords)
   const currentTime = useProjectStore((s) => s.currentTime)
   const playStartMarker = useProjectStore((s) => s.playStartMarker)
   const pxPerSecond = useProjectStore((s) => s.pxPerSecond)
-  const setZoom = useProjectStore((s) => s.setZoom)
   const selectClip = useProjectStore((s) => s.selectClip)
   const showTimeRuler = useProjectStore((s) => s.ui.showTimeRuler)
   const trackHeight = useProjectStore((s) => s.ui.trackHeight)
@@ -38,6 +48,11 @@ export function ArrangeView() {
   } | null>(null)
   const marqueeStart = useRef<{ x: number; y: number } | null>(null)
   const suppressClick = useRef(false)
+  const wheelTrackHeightAccumRef = useRef(0)
+
+  const recordingPreviewEnd = useRecordingPreviewStore((s) =>
+    s.preview ? s.preview.startTime + s.preview.elapsedSec : 0,
+  )
 
   const totalDuration = useMemo(() => {
     let max = 30
@@ -45,61 +60,67 @@ export function ArrangeView() {
       const end = c.startTime + c.duration
       if (end > max) max = end
     }
+    for (const c of chords ?? []) {
+      const end = c.startTime + c.duration
+      if (end > max) max = end
+    }
+    if (recordingPreviewEnd > max) max = recordingPreviewEnd
     if (loopEnd !== null && loopEnd > max) max = loopEnd
     return max + 5
-  }, [clips, loopEnd])
+  }, [clips, chords, loopEnd, recordingPreviewEnd])
 
   const totalWidth = totalDuration * pxPerSecond
 
-  // 滚轮 / 触摸板捏合缩放：以鼠标位置为锚点
+  // 滚轮/触摸板（Audition 风格）：多轨区双指滑动平移，双指捏合缩放，左侧轨道面板上下滑动调轨高
   useEffect(() => {
     const root = arrangeRef.current
     const lanes = lanesRef.current
     if (!root || !lanes) return
     const onWheel = (e: WheelEvent) => {
       const target = e.target as HTMLElement | null
-      const scrollVertical = (delta: number) => {
-        const max = Math.max(0, lanes.scrollHeight - lanes.clientHeight)
-        lanes.scrollTop = Math.max(0, Math.min(max, lanes.scrollTop + delta))
-      }
-      // Ctrl + 滚轮：纵向滚动轨道；两条滚动容器同步
-      if (e.ctrlKey) {
-        e.preventDefault()
-        scrollVertical(e.deltaY !== 0 ? e.deltaY : e.deltaX)
-        return
-      }
-      if (target?.closest('.track-list')) return
-      e.preventDefault()
-      const absX = Math.abs(e.deltaX)
-      const absY = Math.abs(e.deltaY)
-      // Shift + 滚轮 / 触摸板横向双指：水平平移
-      if (e.shiftKey || absX > absY) {
-        const delta = e.shiftKey
-          ? absY >= absX
-            ? e.deltaY
-            : e.deltaX
-          : e.deltaX
-        lanes.scrollLeft = Math.max(0, lanes.scrollLeft + delta)
-        return
-      }
+      if (target?.closest('.riff-drawer, .style-drawer, .modal-backdrop, .assistant-panel')) return
+      // 轨道头输入设备下拉/输入框保留原生交互
+      if (target?.closest('.track-list select, .track-list input, .track-list textarea')) return
+      const state = useProjectStore.getState()
       const rect = lanes.getBoundingClientRect()
-      const localX = Math.max(0, Math.min(rect.width, e.clientX - rect.left))
-      const timeAtMouse = (lanes.scrollLeft + localX) / pxPerSecond
-      const factor = Math.exp(-e.deltaY * 0.0015)
-      const next = Math.max(20, Math.min(800, pxPerSecond * factor))
-      if (Math.abs(next - pxPerSecond) < 0.01) return
-      setZoom(next)
-      requestAnimationFrame(() => {
-        requestAnimationFrame(() => {
-          const el = lanesRef.current
-          if (!el) return
-          el.scrollLeft = Math.max(0, timeAtMouse * next - localX)
-        })
+      const result = computeArrangeWheel({
+        zone: target?.closest('.track-list') ? 'trackList' : 'lanes',
+        deltaX: e.deltaX,
+        deltaY: e.deltaY,
+        ctrlKey: e.ctrlKey,
+        shiftKey: e.shiftKey,
+        pxPerSecond: state.pxPerSecond,
+        scrollLeft: lanes.scrollLeft,
+        scrollTop: lanes.scrollTop,
+        maxScrollTop: Math.max(0, lanes.scrollHeight - lanes.clientHeight),
+        clientX: e.clientX,
+        rectLeft: rect.left,
+        rectWidth: rect.width,
+        trackHeight: state.ui.trackHeight,
+        trackHeightAccum: wheelTrackHeightAccumRef.current,
       })
+      wheelTrackHeightAccumRef.current = result.trackHeightAccum
+      if (!result.preventDefault) return
+      e.preventDefault()
+      const action = result.action
+      if (action.kind === 'trackHeight') {
+        state.setTrackHeight(action.trackHeight)
+      } else if (action.kind === 'zoom') {
+        state.setZoom(action.pxPerSecond)
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            const el = lanesRef.current
+            if (el) el.scrollLeft = action.scrollLeft
+          })
+        })
+      } else if (action.kind === 'pan') {
+        lanes.scrollLeft = action.scrollLeft
+        lanes.scrollTop = action.scrollTop
+      }
     }
     root.addEventListener('wheel', onWheel, { passive: false })
     return () => root.removeEventListener('wheel', onWheel)
-  }, [pxPerSecond, setZoom])
+  }, [])
 
   useEffect(() => {
     ensurePlayheadVisible(currentTime, pxPerSecond)
@@ -143,16 +164,14 @@ export function ArrangeView() {
     if ((e.target as HTMLElement).closest('.clip-block')) return
     e.preventDefault()
     const tracks = useProjectStore.getState().project.tracks
-    if (tracks.length === 0) return
     const rect = e.currentTarget.getBoundingClientRect()
     const y = e.clientY - rect.top + (lanesRef.current?.scrollTop ?? 0)
-    const index = Math.floor((y - laneHeight) / laneHeight)
-    if (index < 0 || index >= tracks.length) return
-    const track = tracks[index]
-    if (!track) return
+    const index = Math.floor((y - CHORD_LANE_HEIGHT - laneHeight) / laneHeight)
+    const track = index >= 0 && index < tracks.length ? tracks[index] : undefined
+    // 空轨区/空白区域右键也弹菜单，可直接新增音频轨 / MIDI 轨
     window.dispatchEvent(
       new CustomEvent('mondo:openTrackContextMenu', {
-        detail: { trackId: track.id, x: e.clientX, y: e.clientY },
+        detail: { trackId: track?.id ?? null, x: e.clientX, y: e.clientY },
       }),
     )
   }
@@ -196,7 +215,7 @@ export function ArrangeView() {
       .filter((clip) => {
         const idx = state.project.tracks.findIndex((t) => t.id === clip.trackId)
         if (idx < 0) return false
-        const top = laneHeight + idx * laneHeight
+        const top = CHORD_LANE_HEIGHT + laneHeight + idx * laneHeight
         const bottom = top + laneHeight
         return (
           clip.startTime < t2 &&
@@ -257,6 +276,8 @@ export function ArrangeView() {
     <div
       className="arrange-view"
       ref={arrangeRef}
+      data-track-height={trackHeight}
+      data-arrange-px-per-second={pxPerSecond}
       style={{ ['--row-height' as string]: `${laneHeight}px` } as React.CSSProperties}
     >
       {showTimeRuler && (
@@ -325,18 +346,21 @@ export function ArrangeView() {
       <div className="tracks-area">
         <div
           className="track-list"
-          onWheel={(e) => {
-            const lanes = lanesRef.current
-            if (!lanes) return
+          onContextMenu={(e) => {
+            if ((e.target as HTMLElement).closest('.track-header-v2')) return
             e.preventDefault()
-            const max = Math.max(0, lanes.scrollHeight - lanes.clientHeight)
-            lanes.scrollTop = Math.max(0, Math.min(max, lanes.scrollTop + e.deltaY))
+            window.dispatchEvent(
+              new CustomEvent('mondo:openTrackContextMenu', {
+                detail: { trackId: null, x: e.clientX, y: e.clientY },
+              }),
+            )
           }}
         >
           <div
             className="track-list-inner"
             style={{ transform: `translateY(-${scrollTop}px)` }}
           >
+            <ChordTrackHeader />
             <MetronomeTrackHeader />
             {tracks.map((track) => (
               <TrackHeaderV2 key={track.id} trackId={track.id} />
@@ -358,8 +382,12 @@ export function ArrangeView() {
         >
           <div
             className="lanes-inner"
-            style={{ width: Math.max(totalWidth, 800), minHeight: (tracks.length + 1) * laneHeight }}
+            style={{
+              width: Math.max(totalWidth, 800),
+              minHeight: CHORD_LANE_HEIGHT + (tracks.length + 1) * laneHeight,
+            }}
           >
+            <ChordTrackLane width={Math.max(totalWidth, 800)} pxPerSecond={pxPerSecond} />
             <MetronomeTrackLane
               width={Math.max(totalWidth, 800)}
               laneHeight={laneHeight}
@@ -403,6 +431,9 @@ export function ArrangeView() {
           )}
         </div>
       </div>
+      <RiffDrawer />
+      <StyleDrawer />
+      <ChordEditorHost />
     </div>
   )
 }

@@ -18,6 +18,7 @@ export const RECENT_MAX = 12
 
 const DEFAULT_SETTINGS: MondoSettings = {
   restoreLastProject: true,
+  midiInputEnabled: true,
 }
 
 export function mondoHomeDir(): string {
@@ -88,6 +89,10 @@ function cleanSettings(value: unknown): MondoSettings {
       typeof record['restoreLastProject'] === 'boolean'
         ? record['restoreLastProject']
         : DEFAULT_SETTINGS.restoreLastProject,
+    midiInputEnabled:
+      typeof record['midiInputEnabled'] === 'boolean'
+        ? record['midiInputEnabled']
+        : DEFAULT_SETTINGS.midiInputEnabled,
   }
 }
 

@@ -6,6 +6,8 @@ import { useProjectStore } from '../state/projectStore'
 import { TRACK_COLORS, isAudioClip } from '../audio/Clip'
 import { LevelMeter } from './LevelMeter'
 import { ValueKnob } from './ValueKnob'
+import { audioInputDeviceLabel } from '../audio/audioInput'
+import { useAudioInputDevices } from '../audio/useAudioInputDevices'
 import { commandBus } from '../commands/bus'
 import { CMD } from '../commands/ids'
 
@@ -51,6 +53,9 @@ export function TrackHeader({ trackId }: { trackId: string }) {
   const setTrackGain = useProjectStore((s) => s.setTrackGain)
   const setTrackPan = useProjectStore((s) => s.setTrackPan)
   const setTrackArmed = useProjectStore((s) => s.setTrackArmed)
+  const setTrackInputDevice = useProjectStore((s) => s.setTrackInputDevice)
+  const isRecording = useProjectStore((s) => s.isRecording)
+  const inputDevices = useAudioInputDevices()
   const removeTrack = useProjectStore((s) => s.removeTrack)
   const renameTrack = useProjectStore((s) => s.renameTrack)
   const toggleClipLock = useProjectStore((s) => s.toggleClipLock)
@@ -71,13 +76,18 @@ export function TrackHeader({ trackId }: { trackId: string }) {
   }
 
   const armed = track.armed ?? false
+  const isRecTrack = isRecording && armed && track.kind === 'audio'
   const colorBar = track.color
   const currentClip = useProjectStore.getState().project.clips.find((c) => c.id === currentClipId)
   const showArm = track.kind === 'audio'
+  const selectedInputId = track.inputDeviceId ?? ''
+  const selectedInputAvailable =
+    !selectedInputId || inputDevices.some((device) => device.deviceId === selectedInputId)
 
   return (
     <div
-      className={`track-header-v2 ${currentTrackId === trackId ? 'selected' : ''}`}
+      className={`track-header-v2 height-${trackHeight.toLowerCase()} ${currentTrackId === trackId ? 'selected' : ''} ${isRecTrack ? 'recording' : ''}`}
+      data-track-height={trackHeight}
       style={{ borderLeft: `4px solid ${colorBar}` }}
       onClick={() => selectTrack(trackId)}
       onContextMenu={(e) => {
@@ -111,44 +121,6 @@ export function TrackHeader({ trackId }: { trackId: string }) {
             {track.name}
           </div>
         )}
-        {track.kind === 'midi' && (
-          <button
-            className={`instrument-btn ${track.sampler ? 'sampler' : ''}`}
-            title={
-              track.sampler
-                ? `采样乐器：${track.sampler.sampleName}（点击编辑）`
-                : track.instrument?.name ?? '未选择音色'
-            }
-            onClick={(e) => {
-              e.stopPropagation()
-              if (track.sampler) {
-                window.dispatchEvent(
-                  new CustomEvent('mondo:openSamplerEditor', { detail: { trackId } }),
-                )
-                return
-              }
-              window.dispatchEvent(
-                new CustomEvent('mondo:openInstrumentPicker', {
-                  detail: { trackId, x: e.clientX, y: e.clientY },
-                }),
-              )
-            }}
-          >
-            {track.sampler ? '采样' : '🎹'}
-          </button>
-        )}
-        <button
-          className="mini-btn fx-btn"
-          title="轨道效果 / 插入"
-          onClick={(e) => {
-            e.stopPropagation()
-            const s = useProjectStore.getState()
-            s.selectTrack(trackId)
-            if (!s.effectRackOpen) s.toggleEffectRack()
-          }}
-        >
-          FX
-        </button>
         <button
           className={`mini-btn m ${track.muted ? 'active' : ''}`}
           title="静音"
@@ -166,7 +138,8 @@ export function TrackHeader({ trackId }: { trackId: string }) {
         {showArm && (
           <button
             className={`mini-btn r ${armed ? 'active' : ''}`}
-            title="录音预备"
+            title={isRecording ? '录音中不可更改预备状态' : '录音预备（R）'}
+            disabled={isRecording}
             onClick={() => setTrackArmed(trackId, !armed)}
           >
             R
@@ -180,6 +153,90 @@ export function TrackHeader({ trackId }: { trackId: string }) {
           ×
         </button>
       </div>
+      <div className="thv-row controls">
+        {showArm ? (
+          <select
+            className="track-input-select"
+            data-track-input-device={trackId}
+            data-track-input-row={trackId}
+            value={selectedInputId}
+            disabled={isRecording}
+            title={`录音输入设备：${audioInputDeviceLabel(track.inputDeviceId, inputDevices)}${
+              track.inputDeviceId ? ` · deviceId: ${track.inputDeviceId}` : ' · deviceId: 系统默认'
+            }`}
+            onClick={(e) => e.stopPropagation()}
+            onChange={(e) => {
+              e.stopPropagation()
+              setTrackInputDevice(trackId, e.target.value || undefined)
+            }}
+          >
+            <option value="">默认输入设备</option>
+            {inputDevices.map((device) => (
+              <option key={device.deviceId} value={device.deviceId} data-device-id={device.deviceId}>
+                {device.label}
+              </option>
+            ))}
+            {!selectedInputAvailable && (
+              <option value={selectedInputId} data-device-id={selectedInputId}>
+                已断开/不可用设备（{selectedInputId.slice(0, 8)}…）
+              </option>
+            )}
+          </select>
+        ) : track.kind === 'midi' ? (
+          <button
+            className={`instrument-btn ${track.sampler ? 'sampler' : ''}`}
+            title={
+              track.sampler
+                ? `采样乐器：${track.sampler.sampleName}（点击编辑）`
+                : track.drumKit
+                  ? 'GM 鼓组（点击可切换音色）'
+                  : track.instrument?.name ?? '未选择音色'
+            }
+            onClick={(e) => {
+              e.stopPropagation()
+              if (track.sampler) {
+                window.dispatchEvent(
+                  new CustomEvent('mondo:openSamplerEditor', { detail: { trackId } }),
+                )
+                return
+              }
+              window.dispatchEvent(
+                new CustomEvent('mondo:openInstrumentPicker', {
+                  detail: { trackId, x: e.clientX, y: e.clientY },
+                }),
+              )
+            }}
+          >
+            {track.sampler ? '采样' : track.drumKit ? 'GM 鼓组' : track.instrument?.name ?? '选择音色'}
+          </button>
+        ) : null}
+        <button
+          className={`mini-btn auto-btn ${track.automation?.length ? 'active' : ''}`}
+          title="轨道自动化（音量 / 声像；音频轨与 MIDI 轨均可编辑）"
+          data-track-automation-open={trackId}
+          onClick={(e) => {
+            e.stopPropagation()
+            useProjectStore.getState().selectTrack(trackId)
+            window.dispatchEvent(
+              new CustomEvent('mondo:openTrackAutomation', { detail: { trackId } }),
+            )
+          }}
+        >
+          AUTO
+        </button>
+        <button
+          className="mini-btn fx-btn"
+          title="轨道效果 / 插入"
+          onClick={(e) => {
+            e.stopPropagation()
+            const s = useProjectStore.getState()
+            s.selectTrack(trackId)
+            if (!s.effectRackOpen) s.toggleEffectRack()
+          }}
+        >
+          FX
+        </button>
+      </div>
       {showHeaderDetails && (
       <div className="thv-row bottom">
         <ValueKnob
@@ -189,6 +246,7 @@ export function TrackHeader({ trackId }: { trackId: string }) {
           max={1.5}
           step={0.01}
           defaultValue={1}
+          size={trackHeight === 'L' ? 20 : 16}
           format={(v) => `${linearToDb(Math.max(0.0001, v)).toFixed(1)} dB`}
           onChange={(v) => setTrackGain(trackId, v)}
         />
@@ -199,6 +257,8 @@ export function TrackHeader({ trackId }: { trackId: string }) {
           max={1}
           step={0.01}
           defaultValue={0}
+          size={trackHeight === 'L' ? 20 : 16}
+          orientation="horizontal"
           format={panLabel}
           onChange={(v) => setTrackPan(trackId, v)}
         />
@@ -244,7 +304,8 @@ export function TrackColorSwatches({ value, onPick }: { value?: string; onPick: 
 // 右键菜单：音频 / MIDI 片段菜单和轨道菜单。
 // 被 ArrangeView / TrackLane / TrackHeader 通过 CustomEvent 触发。
 type CtxDetail = {
-  trackId: string
+  /** null = 多轨空白区域菜单（可直接新增音轨） */
+  trackId: string | null
   clipId?: string | null
   x?: number
   y?: number
@@ -279,7 +340,7 @@ export function TrackContextMenu() {
   useEffect(() => {
     const onOpen = (e: Event) => {
       const detail = (e as CustomEvent<CtxDetail>).detail
-      setTrackId(detail.trackId)
+      setTrackId(detail.trackId ?? null)
       setClipId(detail.clipId ?? null)
       setPos({ x: detail.x ?? 0, y: detail.y ?? 0 })
       setOpen(true)
@@ -301,11 +362,10 @@ export function TrackContextMenu() {
     }
   }, [])
 
-  if (!open || !trackId) return null
+  if (!open) return null
   const state = useProjectStore.getState()
-  const track = state.project.tracks.find((t) => t.id === trackId)
-  if (!track) return null
-  const clip = clipId ? state.project.clips.find((c) => c.id === clipId) : null
+  const track = trackId ? state.project.tracks.find((t) => t.id === trackId) : null
+  const clip = trackId && clipId ? state.project.clips.find((c) => c.id === clipId) : null
 
   const close = () => setOpen(false)
   const run = (id: string) => {
@@ -314,7 +374,24 @@ export function TrackContextMenu() {
   }
 
   const left = Math.max(8, Math.min(pos.x, window.innerWidth - 300))
-  const estimatedHeight = clip ? 560 : 330
+
+  if (!trackId) {
+    const top = Math.max(8, Math.min(pos.y, window.innerHeight - 140))
+    return (
+      <div
+        ref={ref}
+        className="context-menu"
+        data-ctx-area="multitrack"
+        style={{ position: 'fixed', top, left, maxHeight: 'calc(100vh - 16px)', overflowY: 'auto' }}
+      >
+        <div className="ctx-header">多轨</div>
+        <CtxItem label="新增音频轨" onClick={() => run(CMD.MULTITRACK_ADD_AUDIO)} />
+        <CtxItem label="新增 MIDI 轨" onClick={() => run(CMD.MULTITRACK_ADD_MIDI)} />
+      </div>
+    )
+  }
+  if (!track) return null
+  const estimatedHeight = clip ? 560 : 420
   const top = Math.max(8, Math.min(pos.y, window.innerHeight - estimatedHeight - 8))
 
   if (!clip) {
@@ -322,9 +399,13 @@ export function TrackContextMenu() {
       <div
         ref={ref}
         className="context-menu"
+        data-ctx-area="track"
         style={{ position: 'fixed', top, left, maxHeight: 'calc(100vh - 16px)', overflowY: 'auto' }}
       >
         <div className="ctx-header">{track.name}</div>
+        <CtxItem label="新增音频轨" onClick={() => run(CMD.MULTITRACK_ADD_AUDIO)} />
+        <CtxItem label="新增 MIDI 轨" onClick={() => run(CMD.MULTITRACK_ADD_MIDI)} />
+        <div className="ctx-sep" />
         <CtxItem
           label="重命名轨道…"
           onClick={() => {
@@ -474,6 +555,8 @@ export function TrackContextMenu() {
           >
             删除轨道
           </button>
+          <button onClick={() => run(CMD.MULTITRACK_ADD_AUDIO)}>新增音频轨</button>
+          <button onClick={() => run(CMD.MULTITRACK_ADD_MIDI)}>新增 MIDI 轨</button>
         </div>
       </div>
       <div className="ctx-sep" />

@@ -38,7 +38,12 @@ export interface MidiNote {
   velocity: number   // 0~127
   startSec: number   // 在 clip 内的相对起点
   durationSec: number
+  /** 转写置信度（0~1）；仅音频转写写入的 notes 带此字段，手工编辑后会清除 */
+  confidence?: number
 }
+
+/** 低于该值的转写音符在结果卡 / 钢琴卷帘中标记为「低置信」 */
+export const LOW_NOTE_CONFIDENCE = 0.72
 
 // MidiClip —— 不持有 mediaBuffer，notes 直接落 JSON
 export interface MidiClip {
@@ -123,14 +128,20 @@ export interface AudioTrack {
   solo: boolean
   /** L6: 录音预备标志（per-track） */
   armed?: boolean
+  /** 音频轨录音输入设备 deviceId（undefined = 系统默认输入设备；含 Windows WASAPI 系统回环虚拟设备） */
+  inputDeviceId?: string
   /** L6: effect chain */
   effects?: EffectInstance[]
   /** L7: MIDI Track 的音色选择（仅 MIDI Track 有意义） */
   instrument?: InstrumentRef
   /** 采样乐器设置；有值时优先于 instrument 播放 */
   sampler?: SamplerSettings
+  /** 是否按 GM 鼓组音色播放（用于风格改编的鼓/打击乐轨） */
+  drumKit?: boolean
   /** L7: 每轨 send 量（0~1） */
   sends?: { reverb?: number }
+  /** B4-2：轨道自动化曲线（工程时间线秒；value 归一化 0..1，播放/离线共享映射） */
+  automation?: TrackAutomationLane[]
 }
 
 // ===== L8: 拍号 / 调号 =====
@@ -141,6 +152,39 @@ export interface ProjectKey { root: KeyRoot; mode: KeyMode }
 
 export const TIME_SIGNATURES: TimeSignature[] = ['4/4', '3/4', '6/8', '7/8']
 export const KEY_ROOTS: KeyRoot[] = ['C', 'G', 'D', 'A', 'E', 'B', 'F#']
+
+/** 创作工作流：草稿/种子卡。原样保留一段随手弹的 MIDI 动机。 */
+export interface SeedCard {
+  id: string
+  name: string
+  notes: MidiNote[]
+  duration: number
+  sourceClipId?: string
+  createdAt: number
+}
+
+/** 创作工作流：和弦轨事件（以工程时间线表示的符号和弦）。 */
+export interface ChordEvent {
+  id: string
+  startTime: number
+  duration: number
+  symbol: string
+}
+
+/** B4-2：轨道自动化参数白名单（首切片 CC7 音量 / CC10 声像；CC1/弯音/触后忽略） */
+export type TrackAutomationParameter = 'volume' | 'pan'
+
+export interface TrackAutomationPoint {
+  /** 工程时间线秒；播放/离线线性插值 */
+  timeSec: number
+  /** 归一化值 0..1（volume 乘到 track gain；pan 映射 -1..1） */
+  value: number
+}
+
+export interface TrackAutomationLane {
+  parameter: TrackAutomationParameter
+  points: TrackAutomationPoint[]
+}
 
 export interface Project {
   name: string
@@ -157,6 +201,10 @@ export interface Project {
   clips: AnyClip[]
   /** L6: clip 分组 */
   groups?: ClipGroup[]
+  /** 创作工作流：草稿/种子卡 */
+  seeds?: SeedCard[]
+  /** 创作工作流：和弦轨事件 */
+  chords?: ChordEvent[]
   /** L8: 节拍器总线开关（与工程一起保存） */
   metronomeEnabled?: boolean
   /** 节拍器轨道 M 静音 */
@@ -191,6 +239,8 @@ export function createProject(): Project {
     tracks: [],
     clips: [],
     groups: [],
+    seeds: [],
+    chords: [],
     metronomeEnabled: false,
     metronomeMuted: false,
     metronomePattern: ['strong', 'weak', 'weak', 'weak'],

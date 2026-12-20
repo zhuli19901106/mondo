@@ -7,6 +7,22 @@ export interface SampleTriggerOptions {
   durationSec: number
 }
 
+/** 实时采样演奏与离线 Bounce 共用同一重采样/滤波/增益映射。 */
+export function samplerPlaybackRate(pitch: number, rootNote: number): number {
+  return Math.pow(2, (pitch - rootNote) / 12)
+}
+
+export function samplerCutoffHz(cutoff: number): number {
+  return Math.max(40, Math.min(20000, cutoff))
+}
+
+export function samplerPeakGain(gain: number, velocity: number): number {
+  return (
+    Math.max(0, Math.min(1.5, gain)) *
+    Math.max(0, Math.min(1, velocity / 127))
+  )
+}
+
 /** 用 AudioBufferSourceNode 重采样一个 sample；短 one-shot 的默认方案。 */
 export function triggerSampleNote(
   ctx: BaseAudioContext,
@@ -15,18 +31,18 @@ export function triggerSampleNote(
   settings: SamplerSettings,
   opts: SampleTriggerOptions,
 ): void {
-  const rate = Math.pow(2, (opts.pitch - settings.rootNote) / 12)
+  const rate = samplerPlaybackRate(opts.pitch, settings.rootNote)
   const source = ctx.createBufferSource()
   source.buffer = buffer
   source.playbackRate.value = rate
 
   const filter = ctx.createBiquadFilter()
   filter.type = 'lowpass'
-  filter.frequency.value = Math.max(40, Math.min(20000, settings.cutoff))
+  filter.frequency.value = samplerCutoffHz(settings.cutoff)
   filter.Q.value = 0.7
 
   const gain = ctx.createGain()
-  const peak = Math.max(0, Math.min(1.5, settings.gain)) * Math.max(0, Math.min(1, opts.velocity / 127))
+  const peak = samplerPeakGain(settings.gain, opts.velocity)
   const attack = Math.max(0.001, settings.attack)
   const decay = Math.max(0.001, settings.decay)
   const sustain = Math.max(0, Math.min(1, settings.sustain))
