@@ -32,7 +32,14 @@ const MENUS: MenuDef[] = [
 export function MenuBar() {
   const [, setTick] = useState(0)
   const [openMenu, setOpenMenu] = useState<string | null>(null)
+  const openMenuRef = useRef<string | null>(null)
   const rootRef = useRef<HTMLDivElement>(null)
+
+  const applyOpenMenu = (next: string | null) => {
+    openMenuRef.current = next
+    setOpenMenu(next)
+  }
+  const closeMenu = () => applyOpenMenu(null)
 
   // 订阅 store + commandBus 触发重渲染
   useEffect(() => {
@@ -49,10 +56,16 @@ export function MenuBar() {
     if (!openMenu) return
     const onDown = (e: MouseEvent) => {
       if (!rootRef.current) return
-      if (!rootRef.current.contains(e.target as Node)) setOpenMenu(null)
+      if (!rootRef.current.contains(e.target as Node)) {
+        openMenuRef.current = null
+        setOpenMenu(null)
+      }
     }
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpenMenu(null)
+      if (e.key === 'Escape') {
+        openMenuRef.current = null
+        setOpenMenu(null)
+      }
     }
     window.addEventListener('mousedown', onDown)
     window.addEventListener('keydown', onKey)
@@ -63,19 +76,32 @@ export function MenuBar() {
   }, [openMenu])
 
   return (
-    <div ref={rootRef} className="menu-bar">
+    <div
+      ref={rootRef}
+      className="menu-bar"
+      onMouseLeave={() => {
+        openMenuRef.current = null
+        setOpenMenu(null)
+      }}
+    >
       {MENUS.map((m) => (
         <div className="menu-bar-item" key={m.label}>
           <button
             className={`menu-bar-btn ${openMenu === m.label ? 'open' : ''}`}
-            onClick={() => setOpenMenu((cur) => (cur === m.label ? null : m.label))}
+            onMouseEnter={() => {
+              // 已有菜单展开时，鼠标移到其他顶级菜单直接切换，无需再点一次
+              if (openMenuRef.current !== null && openMenuRef.current !== m.label) {
+                applyOpenMenu(m.label)
+              }
+            }}
+            onClick={() => applyOpenMenu(openMenuRef.current === m.label ? null : m.label)}
           >
             {m.label}
           </button>
           {openMenu === m.label && (
             <MenuPanel
               def={MENUS.find((def) => def.label === m.label)!}
-              onClose={() => setOpenMenu(null)}
+              onClose={closeMenu}
             />
           )}
         </div>
@@ -97,7 +123,7 @@ function MenuPanel({ def, onClose }: { def: MenuDef; onClose: () => void }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [def, state.favorites, state.ui.trackHeight, state.snapping, state.ui])
   return (
-    <div className="menu-panel" onMouseLeave={onClose}>
+    <div className="menu-panel">
       {items.length === 0 && <div className="menu-item disabled">（暂无）</div>}
       {items.map((it, i) =>
         it.kind === 'separator' ? (
@@ -368,6 +394,8 @@ function orderOf(id: string): number {
     trackHeightM: 931,
     trackHeightL: 932,
     switchArrange: 940,
+    switchScore: 945,
+    switchPerformance: 947,
     switchDetail: 950,
     // 助手
     toggle: 1010,

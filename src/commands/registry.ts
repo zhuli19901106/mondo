@@ -6,10 +6,18 @@ import { CMD } from './ids'
 import { useProjectStore } from '../state/projectStore'
 import { getAudioEngine } from '../audio/AudioEngine'
 import { detailClipContext, playDetailClip, seekDetailClip } from '../audio/detailTransport'
+import { playScoreClip, scoreClipContext, seekScoreClip } from '../audio/scoreTransport'
 import { encodeWavFromBuffer } from '../audio/wavEncoder'
 import { sliceAudioBuffer } from '../audio/bufferOps'
 import { parseMidi, toMidiNotes, dumpMidi, fromMidiNotes } from '../audio/smf'
-import { parseMusicXml, buildMusicXml } from '../audio/musicXml'
+import {
+  buildMusicXmlFromScore,
+  groupRealizedNotesByPart,
+  parseMusicXmlData,
+} from '../score/musicXmlAdapter'
+import { scoreFromMidiClip } from '../score/midiAdapter'
+import { scoreToPerformance } from '../score/performanceAdapter'
+import { buildMxlBytes } from '../score/mxl'
 import type { MidiNote } from '../audio/Clip'
 import { createTrack } from '../audio/Clip'
 import { METRONOME_SOUNDS } from '../audio/Metronome'
@@ -175,14 +183,27 @@ export function registerFileCommands(): void {
     id: CMD.FILE_IMPORT_MUSICXML,
     label: 'Import MusicXML...',
     run: async () => {
-      const meta = await window.mondo.openMusicXmlDialog()
-      if (!meta) return
-      const score = parseMusicXml(meta.content)
-      if (score.parts.length === 0) return
-      for (const part of score.parts) {
-        if (part.notes.length === 0) continue
-        const duration = computeDuration(part.notes)
-        ensureMidiTrackAndImport(meta.fileName, part.notes, duration, part.name)
+      try {
+        const meta = await window.mondo.openMusicXmlDialog()
+        if (!meta) return
+        // 先形成 ScoreDocument（保留 part/attributes/ties/力度/奏法/反复），再按谱面语义实现为 MIDI 音符
+        const score = await parseMusicXmlData({
+          content: meta.content,
+          bytes: meta.bytes,
+          fileName: meta.fileName,
+        })
+        const realization = scoreToPerformance(score, { expandRepeats: true })
+        const groups = groupRealizedNotesByPart(score, realization.notes)
+        if (groups.length === 0) {
+          window.alert('MusicXML 中没有可导入的音符')
+          return
+        }
+        for (const part of groups) {
+          const duration = Math.max(1, computeDuration(part.notes))
+          ensureMidiTrackAndImport(meta.fileName, part.notes, duration, part.name)
+        }
+      } catch (e) {
+        window.alert('导入 MusicXML 失败：' + (e instanceof Error ? e.message : String(e)))
       }
     },
   })
@@ -299,8 +320,29 @@ export function registerFileCommands(): void {
       if (!clip || clip.kind !== 'midi') return
       const target = await window.mondo.saveMusicXmlDialog(clip.name)
       if (!target) return
-      const xml = buildMusicXml({ partName: clip.name, notes: clip.notes, tempoBpm: s.project.tempo })
-      await window.mondo.writeFile(target, xml)
+      try {
+        const score = scoreFromMidiClip(clip, {
+          tempo: s.project.tempo,
+          timeSignature: s.project.timeSignature,
+          key: s.project.key,
+          grid: 'off',
+          title: clip.name,
+          partName: clip.name,
+        })
+        const xml = buildMusicXmlFromScore(score)
+        if (target.toLowerCase().endsWith('.mxl')) {
+          const bytes = await buildMxlBytes(xml, { compress: true })
+          const arrayBuffer = bytes.buffer.slice(
+            bytes.byteOffset,
+            bytes.byteOffset + bytes.byteLength,
+          ) as ArrayBuffer
+          await window.mondo.writeFile(target, arrayBuffer)
+        } else {
+          await window.mondo.writeFile(target, xml)
+        }
+      } catch (e) {
+        window.alert('导出 MusicXML 失败：' + (e instanceof Error ? e.message : String(e)))
+      }
     },
   })
 
@@ -1321,6 +1363,16 @@ export function registerViewSwitchCommands(): void {
     run: () => useProjectStore.getState().setView('detail'),
   })
   commandBus.register({
+    id: CMD.VIEW_SWITCH_SCORE,
+    label: 'View · Score',
+    run: () => useProjectStore.getState().setView('score'),
+  })
+  commandBus.register({
+    id: CMD.VIEW_SWITCH_PERFORMANCE,
+    label: 'View · Performance',
+    run: () => useProjectStore.getState().setView('performance'),
+  })
+  commandBus.register({
     id: CMD.REVERB_BUS_TOGGLE,
     label: 'Toggle Reverb Bus',
     run: () => {
@@ -1340,6 +1392,7 @@ export function registerTransportCommands(): void {
     run: async () => {
       const s = useProjectStore.getState()
       const engine = getAudioEngine()
+      if (s.ui.view === 'performance') return
       if (s.ui.view === 'detail') {
         if (engine.isPlaying) {
           engine.pause()
@@ -1347,6 +1400,16 @@ export function registerTransportCommands(): void {
           s.setPaused(true)
         } else {
           await playDetailClip()
+        }
+        return
+      }
+      if (s.ui.view === 'score') {
+        if (engine.isPlaying) {
+          engine.pause()
+          s.setPlaying(false)
+          s.setPaused(true)
+        } else {
+          await playScoreClip()
         }
         return
       }
@@ -1395,6 +1458,13 @@ export function registerTransportCommands(): void {
           return
         }
       }
+      if (s.ui.view === 'score') {
+        const ctx = scoreClipContext()
+        if (ctx) {
+          seekScoreClip(ctx.clip.startTime)
+          return
+        }
+      }
       s.setCurrentTime(0)
       s.setPaused(false)
       s.clearPlayStartMarker()
@@ -1412,6 +1482,13 @@ export function registerTransportCommands(): void {
         const ctx = detailClipContext()
         if (ctx) {
           seekDetailClip(ctx.clip.duration)
+          return
+        }
+      }
+      if (s.ui.view === 'score') {
+        const ctx = scoreClipContext()
+        if (ctx) {
+          seekScoreClip(ctx.clip.startTime + ctx.clip.duration)
           return
         }
       }
@@ -1434,6 +1511,13 @@ export function registerTransportCommands(): void {
         const ctx = detailClipContext()
         if (ctx) {
           seekDetailClip(0)
+          return
+        }
+      }
+      if (s.ui.view === 'score') {
+        const ctx = scoreClipContext()
+        if (ctx) {
+          seekScoreClip(ctx.clip.startTime)
           return
         }
       }
@@ -1463,6 +1547,13 @@ export function registerTransportCommands(): void {
         const ctx = detailClipContext()
         if (ctx) {
           seekDetailClip(ctx.clip.duration)
+          return
+        }
+      }
+      if (s.ui.view === 'score') {
+        const ctx = scoreClipContext()
+        if (ctx) {
+          seekScoreClip(ctx.clip.startTime + ctx.clip.duration)
           return
         }
       }

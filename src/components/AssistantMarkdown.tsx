@@ -159,8 +159,8 @@ function MediaShell({
   children: ReactNode
 }) {
   return (
-    <div className={`assistant-media-card ${kind}`}>
-      <div className="assistant-media-head">
+    <span className={`assistant-media-card ${kind}`}>
+      <span className="assistant-media-head">
         <span className="assistant-media-kind">{kind === 'audio' ? '音频' : kind === 'video' ? '视频' : '文件'}</span>
         <span className="assistant-media-title" title={label ?? baseName(src)}>
           {label ?? baseName(src)}
@@ -171,9 +171,9 @@ function MediaShell({
             打开
           </a>
         ) : null}
-      </div>
+      </span>
       {children}
-    </div>
+    </span>
   )
 }
 
@@ -183,7 +183,7 @@ export function AudioCard({ src, label }: { src: string; label?: string }) {
   return (
     <MediaShell kind="audio" src={src} meta={duration} label={label}>
       {failed ? (
-        <div className="assistant-media-error">无法加载音频，可在外部打开。</div>
+        <span className="assistant-media-error">无法加载音频，可在外部打开。</span>
       ) : (
         <audio
           controls
@@ -202,7 +202,7 @@ function VideoCard({ src }: { src: string }) {
   return (
     <MediaShell kind="video" src={src}>
       {failed ? (
-        <div className="assistant-media-error">无法加载视频，可在外部打开。</div>
+        <span className="assistant-media-error">无法加载视频，可在外部打开。</span>
       ) : (
         <video controls preload="metadata" src={src} onError={() => setFailed(true)} />
       )}
@@ -214,22 +214,24 @@ function ImageCard({ src, alt }: { src: string; alt?: string }) {
   const [failed, setFailed] = useState(false)
   if (failed) return <FileCard src={src} />
   return (
-    <figure className="assistant-image-card">
+    <span className="assistant-image-card">
       <img
         src={src}
         alt={alt ?? ''}
         loading="lazy"
         onError={() => setFailed(true)}
       />
-      <figcaption title={alt || baseName(src)}>{alt || baseName(src)}</figcaption>
-    </figure>
+      <span className="assistant-image-caption" title={alt || baseName(src)}>
+        {alt || baseName(src)}
+      </span>
+    </span>
   )
 }
 
 function FileCard({ src }: { src: string }) {
   return (
     <MediaShell kind="file" src={src}>
-      <div className="assistant-file-hint">本地文件 · 点击右上角打开</div>
+      <span className="assistant-file-hint">本地文件 · 点击右上角打开</span>
     </MediaShell>
   )
 }

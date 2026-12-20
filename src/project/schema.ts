@@ -13,6 +13,9 @@ import {
   type EffectInstance,
   type TimeSignature,
   type ProjectKey,
+  type SeedCard,
+  type ChordEvent,
+  type TrackAutomationLane,
 } from '../audio/Clip'
 import {
   isMetronomeSoundId,
@@ -20,10 +23,20 @@ import {
   type MetronomeAccent,
   type MetronomeSoundId,
 } from '../audio/Metronome'
+import { normalizeTrackAutomation } from '../audio/automation'
 
 // L8 schema v7：加拍号 / 调号 / 节拍器开关
 // M1 schema v8：加 masterGain / clip fade
-export const PROJECT_SCHEMA_VERSION = 8
+// B4-2 schema v9：加 track automation（CC7 音量 / CC10 声像；旧工程迁移 automation 缺省为空）
+// 录音输入设备 schema v10：加 track inputDeviceId（可选；旧工程默认跟随系统默认输入设备）
+export const PROJECT_SCHEMA_VERSION = 10
+
+function normalizePersistedInputDeviceId(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  if (!trimmed || trimmed === 'default') return undefined
+  return trimmed
+}
 
 export interface PersistedInstrument {
   source: string
@@ -34,7 +47,7 @@ export interface PersistedInstrument {
 export interface PersistedUi {
   trackHeight?: 'S' | 'M' | 'L'
   /** L7 */
-  view?: 'arrange' | 'detail' | 'mixer'
+  view?: 'arrange' | 'detail' | 'score' | 'performance' | 'mixer'
   reverbBusEnabled?: boolean
   reverbBusLevel?: number
 }
@@ -97,14 +110,20 @@ export interface PersistedTrack {
   muted: boolean
   solo: boolean
   armed?: boolean
+  /** v10: 音频轨录音输入设备 deviceId（undefined = 系统默认输入设备） */
+  inputDeviceId?: string
   /** L7: MIDI 音色引用 */
   instrument?: PersistedInstrument
   /** 采样乐器 */
   sampler?: SamplerSettings
+  /** 风格改编的 GM 鼓组轨 */
+  drumKit?: boolean
   /** L7: per-track sends */
   sends?: PersistedTrackSends
   /** L6: 插入效果链 */
   effects?: EffectInstance[]
+  /** B4-2: 轨道自动化（可选；旧工程缺省为空） */
+  automation?: TrackAutomationLane[]
   clips: PersistedClip[]
 }
 
@@ -141,6 +160,9 @@ export interface PersistedProject {
   metronomeGain?: number
   // v8 新增
   masterGain?: number
+  /** 创作工作流：种子卡与和弦轨（可选，向后兼容） */
+  seeds?: SeedCard[]
+  chords?: ChordEvent[]
 }
 
 export interface MediaBufferEntry {
@@ -227,6 +249,7 @@ export function toPersisted(
       muted: track.muted,
       solo: track.solo,
       armed: track.armed,
+      inputDeviceId: normalizePersistedInputDeviceId(track.inputDeviceId),
       instrument: track.instrument
         ? {
             source: track.instrument.source,
@@ -243,10 +266,15 @@ export function toPersisted(
               findSamplerMediaId(track.sampler, mediaEntries),
           }
         : undefined,
+      drumKit: track.drumKit,
       sends: track.sends
         ? { reverb: track.sends.reverb ?? 0 }
         : undefined,
       effects: track.effects ?? [],
+      automation: (() => {
+        const normalized = normalizeTrackAutomation(track.automation)
+        return normalized.length > 0 ? normalized : undefined
+      })(),
       clips: clips.map((c) => ({
         id: c.id,
         mediaId: opts?.mediaIdMap?.[c.filePath] ?? c.filePath,
@@ -306,14 +334,16 @@ export function toPersisted(
     metronomeSound: project.metronomeSound,
     metronomeGain: project.metronomeGain,
     masterGain: project.masterGain,
+    seeds: project.seeds ?? [],
+    chords: project.chords ?? [],
   }
 }
 
 export function fromPersisted(
   persisted: PersistedProject,
   mediaBuffers: Record<string, AudioBuffer>,
-): { project: Project; ui: { trackHeight: 'S' | 'M' | 'L'; view: 'arrange' | 'detail' | 'mixer'; reverbBusEnabled: boolean; reverbBusLevel: number }; snapping: { enabled: boolean; grid: boolean; clipEdges: boolean; playhead: boolean; gridDivision: 'bar' | 'beat' | 'half' | 'sixteenth' }; favorites: string[] } {
-  // v1 → v2 → v3 → v4 → v5 → v6 → v7 → v8 迁移
+): { project: Project; ui: { trackHeight: 'S' | 'M' | 'L'; view: 'arrange' | 'detail' | 'score' | 'performance' | 'mixer'; reverbBusEnabled: boolean; reverbBusLevel: number }; snapping: { enabled: boolean; grid: boolean; clipEdges: boolean; playhead: boolean; gridDivision: 'bar' | 'beat' | 'half' | 'sixteenth' }; favorites: string[] } {
+  // v1 → v2 → v3 → v4 → v5 → v6 → v7 → v8 → v9 迁移
   const m1 = migrateV1ToV2(persisted)
   const m2 = migrateV2ToV3(m1)
   const m3 = migrateV3ToV4(m2)
@@ -321,9 +351,11 @@ export function fromPersisted(
   const m5 = migrateV5ToV6(m4)
   const m6 = migrateV6ToV7(m5)
   const m7 = migrateV7ToV8(m6)
+  const m8 = migrateV8ToV9(m7)
+  const m9 = migrateV9ToV10(m8)
   const tracks: AudioTrack[] = []
   const clips: AnyClip[] = []
-  for (const pt of m7.tracks) {
+  for (const pt of m9.tracks) {
     const instrument: InstrumentRef | undefined = pt.instrument
       ? {
           source: pt.instrument.source,
@@ -335,7 +367,7 @@ export function fromPersisted(
       ? {
           ...pt.sampler,
           sampleMediaId:
-            pt.sampler.sampleMediaId ?? findSamplerMediaId(pt.sampler, m7.media),
+            pt.sampler.sampleMediaId ?? findSamplerMediaId(pt.sampler, m9.media),
         }
       : undefined
     tracks.push({
@@ -348,10 +380,16 @@ export function fromPersisted(
       muted: pt.muted,
       solo: pt.solo,
       armed: pt.armed,
+      inputDeviceId: normalizePersistedInputDeviceId(pt.inputDeviceId),
       instrument,
       sampler,
+      drumKit: pt.drumKit,
       sends: pt.sends ? { reverb: pt.sends.reverb ?? 0 } : undefined,
       effects: pt.effects ?? [],
+      automation: (() => {
+        const normalized = normalizeTrackAutomation(pt.automation)
+        return normalized.length > 0 ? normalized : undefined
+      })(),
     })
     for (const pc of pt.clips) {
       const buffer = mediaBuffers[pc.mediaId]
@@ -374,7 +412,7 @@ export function fromPersisted(
       clips.push(clip)
     }
   }
-  for (const { trackId, clip: mc } of m7.midiClips) {
+  for (const { trackId, clip: mc } of m9.midiClips) {
     clips.push({
       kind: 'midi',
       id: mc.id,
@@ -387,7 +425,7 @@ export function fromPersisted(
       locked: mc.locked,
     })
   }
-  const groups: ClipGroup[] = (m7.groups ?? []).map((g) => ({
+  const groups: ClipGroup[] = (m9.groups ?? []).map((g) => ({
     id: g.id,
     name: g.name,
     clipIds: g.clipIds,
@@ -395,41 +433,43 @@ export function fromPersisted(
   }))
   return {
     project: {
-      name: m7.name,
-      sampleRate: m7.sampleRate,
-      tempo: m7.tempo,
-      masterGain: m7.masterGain ?? 1,
-      timeSignature: m7.timeSignature ?? '4/4',
-      key: m7.key ?? { root: 'C', mode: 'major' },
-      metronomeEnabled: m7.metronomeEnabled ?? false,
-      metronomeMuted: m7.metronomeMuted ?? false,
+      name: m9.name,
+      sampleRate: m9.sampleRate,
+      tempo: m9.tempo,
+      masterGain: m9.masterGain ?? 1,
+      timeSignature: m9.timeSignature ?? '4/4',
+      key: m9.key ?? { root: 'C', mode: 'major' },
+      metronomeEnabled: m9.metronomeEnabled ?? false,
+      metronomeMuted: m9.metronomeMuted ?? false,
       metronomePattern: normalizeMetronomePattern(
-        m7.metronomePattern,
-        m7.timeSignature ?? '4/4',
+        m9.metronomePattern,
+        m9.timeSignature ?? '4/4',
       ),
-      metronomeSound: isMetronomeSoundId(m7.metronomeSound) ? m7.metronomeSound : 'beep',
+      metronomeSound: isMetronomeSoundId(m9.metronomeSound) ? m9.metronomeSound : 'beep',
       metronomeGain:
-        typeof m7.metronomeGain === 'number'
-          ? Math.max(0, Math.min(1.5, m7.metronomeGain))
+        typeof m9.metronomeGain === 'number'
+          ? Math.max(0, Math.min(1.5, m9.metronomeGain))
           : 0.6,
       tracks,
       clips,
       groups,
+      seeds: m9.seeds ?? [],
+      chords: m9.chords ?? [],
     },
     ui: {
-      trackHeight: m7.ui?.trackHeight ?? 'M',
-      view: m7.ui?.view ?? 'arrange',
-      reverbBusEnabled: m7.ui?.reverbBusEnabled ?? true,
-      reverbBusLevel: m7.ui?.reverbBusLevel ?? 0.5,
+      trackHeight: m9.ui?.trackHeight ?? 'M',
+      view: m9.ui?.view ?? 'arrange',
+      reverbBusEnabled: m9.ui?.reverbBusEnabled ?? true,
+      reverbBusLevel: m9.ui?.reverbBusLevel ?? 0.5,
     },
     snapping: {
-      enabled: m7.snapping?.enabled ?? true,
-      grid: m7.snapping?.grid ?? true,
-      clipEdges: m7.snapping?.clipEdges ?? true,
-      playhead: m7.snapping?.playhead ?? false,
-      gridDivision: m7.snapping?.gridDivision ?? 'sixteenth',
+      enabled: m9.snapping?.enabled ?? true,
+      grid: m9.snapping?.grid ?? true,
+      clipEdges: m9.snapping?.clipEdges ?? true,
+      playhead: m9.snapping?.playhead ?? false,
+      gridDivision: m9.snapping?.gridDivision ?? 'sixteenth',
     },
-    favorites: m7.favorites ?? [],
+    favorites: m9.favorites ?? [],
   }
 }
 
@@ -498,6 +538,34 @@ function migrateV6ToV7(p: PersistedProject): PersistedProject {
 function migrateV7ToV8(p: PersistedProject): PersistedProject {
   if (p.version >= 8) return p
   return { ...p, version: 8, masterGain: p.masterGain ?? 1 }
+}
+
+// v8 → v9: B4-2 轨道 automation（可选字段，旧工程缺省无自动化，保持兼容）
+function migrateV8ToV9(p: PersistedProject): PersistedProject {
+  if (p.version >= 9) return p
+  return {
+    ...p,
+    version: 9,
+    tracks: p.tracks.map((t) => ({
+      ...t,
+      automation: normalizeTrackAutomation(t.automation).length > 0
+        ? normalizeTrackAutomation(t.automation)
+        : undefined,
+    })),
+  }
+}
+
+// v9 → v10: 音频轨输入设备 deviceId（可选；旧工程默认跟随系统默认输入设备）
+function migrateV9ToV10(p: PersistedProject): PersistedProject {
+  if (p.version >= 10) return p
+  return {
+    ...p,
+    version: 10,
+    tracks: p.tracks.map((t) => ({
+      ...t,
+      inputDeviceId: normalizePersistedInputDeviceId(t.inputDeviceId),
+    })),
+  }
 }
 
 export function emptyMediaBufferEntry(): MediaBufferEntry {

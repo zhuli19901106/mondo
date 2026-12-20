@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="72" y1="40" x2="452" y2="488" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2a3550"/>
+      <stop offset="0.52" stop-color="#171e2e"/>
+      <stop offset="1" stop-color="#0d111a"/>
+    </linearGradient>
+    <radialGradient id="glowCyan" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(152 120) rotate(46) scale(300 250)">
+      <stop offset="0" stop-color="#4fd9cf" stop-opacity="0.42"/>
+      <stop offset="1" stop-color="#4fd9cf" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowViolet" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(410 430) rotate(-42) scale(280 240)">
+      <stop offset="0" stop-color="#8b7cf6" stop-opacity="0.35"/>
+      <stop offset="1" stop-color="#8b7cf6" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="note" x1="170" y1="106" x2="384" y2="404" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#8ff5e2"/>
+      <stop offset="0.46" stop-color="#6fc7ff"/>
+      <stop offset="1" stop-color="#9c8dff"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="96" y1="48" x2="420" y2="472" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.28"/>
+      <stop offset="0.5" stop-color="#ffffff" stop-opacity="0.04"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0.12"/>
+    </linearGradient>
+    <filter id="noteShadow" x="-30%" y="-30%" width="160%" height="170%">
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#050912" flood-opacity="0.55"/>
+    </filter>
+  </defs>
+
+  <rect x="24" y="24" width="464" height="464" rx="112" fill="url(#bg)"/>
+  <rect x="24" y="24" width="464" height="464" rx="112" fill="url(#glowCyan)"/>
+  <rect x="24" y="24" width="464" height="464" rx="112" fill="url(#glowViolet)"/>
+
+  <g filter="url(#noteShadow)">
+    <!-- 符杆 -->
+    <rect x="232" y="140" width="28" height="228" rx="14" fill="url(#note)"/>
+    <rect x="382" y="108" width="28" height="222" rx="14" fill="url(#note)"/>
+    <!-- 符杠 -->
+    <path d="M232 164 L410 132 L410 176 L232 208 Z" fill="url(#note)"/>
+    <!-- 符头 -->
+    <ellipse cx="188" cy="366" rx="64" ry="47" transform="rotate(-20 188 366)" fill="url(#note)"/>
+    <ellipse cx="338" cy="334" rx="64" ry="47" transform="rotate(-20 338 334)" fill="url(#note)"/>
+    <!-- 符头高光 -->
+    <ellipse cx="175" cy="352" rx="26" ry="12" transform="rotate(-20 175 352)" fill="#ffffff" opacity="0.22"/>
+    <ellipse cx="325" cy="320" rx="26" ry="12" transform="rotate(-20 325 320)" fill="#ffffff" opacity="0.22"/>
+  </g>
+
+  <!-- 细边高光 -->
+  <rect x="27" y="27" width="458" height="458" rx="109" fill="none" stroke="url(#rim)" stroke-width="6"/>
+</svg>

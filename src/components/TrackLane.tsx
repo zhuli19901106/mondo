@@ -8,6 +8,10 @@ import { MidiClipPreview } from './waveform/MidiClipPreview'
 import { snapTime } from '../state/snap'
 import { TRACK_HEIGHT_PX } from '../state/projectStore'
 import { getAudioEngine } from '../audio/AudioEngine'
+import {
+  useRecordingPreviewStore,
+  type RecordingPreviewState,
+} from '../state/recordingPreviewStore'
 
 interface Props {
   trackId: string
@@ -18,12 +22,18 @@ export function TrackLane({ trackId }: Props) {
   const clips = useProjectStore((s) => s.project.clips.filter((c) => c.trackId === trackId))
   const pxPerSecond = useProjectStore((s) => s.pxPerSecond)
   const trackHeight = useProjectStore((s) => s.ui.trackHeight)
+  const recordingPreview = useRecordingPreviewStore((s) =>
+    s.preview && s.preview.trackId === trackId ? s.preview : null,
+  )
   const laneHeight = TRACK_HEIGHT_PX[trackHeight]
 
   if (!track) return null
 
   return (
-    <div className={`lane lane--${trackHeight.toLowerCase()}`} style={{ height: laneHeight }}>
+    <div
+      className={`lane lane--${trackHeight.toLowerCase()} ${recordingPreview ? 'recording-lane' : ''}`}
+      style={{ height: laneHeight }}
+    >
       {clips.map((clip) =>
         isAudioClip(clip) ? (
           <ClipBlock key={clip.id} clip={clip} pxPerSecond={pxPerSecond} trackColor={track.color} />
@@ -31,6 +41,65 @@ export function TrackLane({ trackId }: Props) {
           <MidiClipBlock key={clip.id} clip={clip} pxPerSecond={pxPerSecond} trackColor={track.color} />
         ),
       )}
+      {recordingPreview && (
+        <RecordingPreviewBlock preview={recordingPreview} pxPerSecond={pxPerSecond} />
+      )}
+    </div>
+  )
+}
+
+function RecordingPreviewBlock({
+  preview,
+  pxPerSecond,
+}: {
+  preview: RecordingPreviewState
+  pxPerSecond: number
+}) {
+  const canvasRef = useRef<HTMLCanvasElement>(null)
+  const width = Math.max(2, preview.elapsedSec * pxPerSecond)
+  const peaks = preview.peaks
+
+  useEffect(() => {
+    const canvas = canvasRef.current
+    if (!canvas) return
+    const cssWidth = Math.max(2, width)
+    const cssHeight = canvas.parentElement?.clientHeight ?? 52
+    const dpr = window.devicePixelRatio || 1
+    canvas.width = Math.max(2, Math.round(cssWidth * dpr))
+    canvas.height = Math.max(1, Math.round(cssHeight * dpr))
+    canvas.style.width = `${cssWidth}px`
+    canvas.style.height = `${cssHeight}px`
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+    ctx.clearRect(0, 0, cssWidth, cssHeight)
+    if (peaks.length === 0) return
+    const mid = cssHeight / 2
+    const amp = (cssHeight / 2) * 0.9
+    const slot = cssWidth / peaks.length
+    const barWidth = Math.max(1, Math.min(3, slot))
+    ctx.fillStyle = '#ffe4e8'
+    ctx.globalAlpha = 0.95
+    for (let i = 0; i < peaks.length; i++) {
+      const level = Math.min(1, Math.pow(Math.max(0, peaks[i]!), 0.6))
+      const h = Math.max(1, level * amp * 2)
+      ctx.fillRect(i * slot, mid - h / 2, barWidth, h)
+    }
+    ctx.globalAlpha = 1
+  }, [peaks, width])
+
+  return (
+    <div
+      className="clip-block recording-clip-preview"
+      data-recording-preview
+      style={{
+        left: preview.startTime * pxPerSecond,
+        width,
+      }}
+      title="正在录音（实时预览，停止后写入片段）"
+    >
+      <canvas ref={canvasRef} />
+      <div className="label recording-label">● 录音中 {preview.elapsedSec.toFixed(1)}s</div>
     </div>
   )
 }

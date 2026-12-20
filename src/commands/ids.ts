@@ -131,6 +131,8 @@ export const CMD = {
   // View / Reverb Bus (L7.4)
   VIEW_SWITCH_ARRANGE: 'view:switchArrange',
   VIEW_SWITCH_DETAIL: 'view:switchDetail',
+  VIEW_SWITCH_SCORE: 'view:switchScore',
+  VIEW_SWITCH_PERFORMANCE: 'view:switchPerformance',
   REVERB_BUS_TOGGLE: 'reverbBus:toggle',
 
   // Transport (L8.1)

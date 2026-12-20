@@ -3,11 +3,12 @@ import { useProjectStore } from '../state/projectStore'
 import { useAssistantStore } from '../state/assistantStore'
 import type { MondoUserState } from '../api/mondoApi'
 
-type PrefCategory = 'startup' | 'storage' | 'ai'
+type PrefCategory = 'startup' | 'storage' | 'midi' | 'ai'
 
 const CATEGORIES: Array<{ id: PrefCategory; label: string; hint: string }> = [
   { id: 'startup', label: '启动', hint: '启动时恢复上次工程' },
   { id: 'storage', label: '配置与元信息', hint: '~/.mondo 与最近工程' },
+  { id: 'midi', label: 'MIDI 输入', hint: '外接 MIDI 设备权限' },
   { id: 'ai', label: 'AI 助手', hint: '模型 API 与安全存储' },
 ]
 
@@ -41,6 +42,14 @@ export function PreferencesDialog() {
     const updated = await window.mondo.setUserSettings({
       restoreLastProject: !state.settings.restoreLastProject,
     })
+    setState(updated)
+  }
+
+  const toggleMidiInput = async () => {
+    if (!state) return
+    const updated = await window.mondo.setMidiInputEnabled(
+      !(state.settings.midiInputEnabled ?? true),
+    )
     setState(updated)
   }
 
@@ -113,6 +122,30 @@ export function PreferencesDialog() {
                     清空最近工程（{state?.recent.length ?? 0}）
                   </button>
                 </div>
+              </>
+            )}
+
+            {category === 'midi' && (
+              <>
+                <div className="pref-section-title">外接 MIDI 输入</div>
+                <label className="pref-check">
+                  <input
+                    type="checkbox"
+                    checked={state?.settings.midiInputEnabled ?? true}
+                    disabled={!state}
+                    onChange={() => void toggleMidiInput()}
+                    data-pref-midi-enabled
+                  />
+                  <span>允许演奏台连接外接 MIDI 输入设备（Web MIDI）</span>
+                </label>
+                <p className="pref-hint">
+                  仅允许非 SysEx 的 MIDI 输入，Mondo 始终不请求 SysEx。主进程按此开关显式允许或拒绝
+                  Web MIDI 权限；关闭后演奏台会立即断开外接设备并停止其音符，仍可使用屏幕键盘、鼓垫与电脑键盘。
+                </p>
+                <p className="pref-hint">
+                  重新开启后，返回演奏台会自动尝试连接；当前开关保存在{' '}
+                  <code>~/.mondo/state.json</code>。
+                </p>
               </>
             )}
 

@@ -163,13 +163,15 @@ function systemPrompt(): string {
     '原则：',
     '1. 修改前先确认工程当前状态；不确定轨道/片段 id 时先调用 project_get_snapshot。',
     '2. 不要编造不存在的轨道、片段或音符。',
-    '3. 创建 MIDI 时优先给出真正的音符（pitch、start_beat、duration_beats），不要只建空片段。',
-    '4. 当前没有删除轨道/片段工具；用户要求删除时，请让用户在界面里操作，或先用 undo 撤销。',
-    '5. 每次操作后用一句话说明你改了什么；不要输出工具调用的原始 JSON。',
-    '6. 回答可以使用 Markdown；音频 / 视频链接会被界面渲染成可播放卡片。',
-    '7. 用户要求试听、播放成品或检查混音时，调用 render_audio_preview，并在回答里用 Markdown 音频链接，例如：[试听](file:///...)。',
-    '8. 评价响度、动态、声场、削波或某条轨是否太响时，先调用 analyze_mix / analyze_track；所有数值必须来自工具结果，不要编造。',
-    '9. 可用工具：' + MONDO_TOOLS.map((t) => t.name).join(', '),
+    '3. 创建 MIDI 时优先给出真正的音符（pitch、start_beat、duration_beats），不要只建空片段；改已有片段用 midi_set_notes，重复段落可用 clip_duplicate。',
+    '4. 需要删除轨道或片段时用 track_delete / clip_delete（可撤销、不删除磁盘媒体）；重要删除前先确认 id。',
+    '5. 配器可用 track_update 设置内置音色（sine / square / sawtooth / triangle）与 GM 鼓组 drumKit；鼓谱使用 GM 音高（36 底鼓、38 军鼓、42 闭镲、46 开镲、49 Crash 等）。',
+    '6. 规则化编配可用 style_adapt（jazz / pop / bossa / funk）：保留源旋律并生成和弦轨、和弦伴奏、贝斯和 GM 鼓组；一次调用可撤销。',
+    '7. 每次操作后用一句话说明你改了什么；不要输出工具调用的原始 JSON。不要一次输出过长音符数组，复杂段落可分多次写入。',
+    '8. 回答可以使用 Markdown；音频 / 视频链接会被界面渲染成可播放卡片。',
+    '9. 用户要求试听、播放成品或检查混音时，调用 render_audio_preview，并在回答里用 Markdown 音频链接，例如：[试听](file:///...)。',
+    '10. 评价响度、动态、声场、削波或某条轨是否太响时，先调用 analyze_mix / analyze_track；所有数值必须来自工具结果，不要编造。',
+    '11. 可用工具：' + MONDO_TOOLS.map((t) => t.name).join(', '),
     ...(skill ? ['', `【已加载技能：${skill.name}】`, skill.content] : []),
     ...(extra ? ['', '用户附加要求：', extra] : []),
     '',
@@ -193,12 +195,16 @@ function handleAiEvent(event: AiStreamEvent): void {
   if (event.type === 'done') {
     const id = activeMessageId
     if (id) {
+      const emptyResponse = !event.content.trim() && event.toolCalls.length === 0
+      const emptyNotice = emptyResponse
+        ? `模型返回了空响应${event.finishReason ? `（finish_reason=${event.finishReason}）` : ''}。可能是最大输出 token 不足或接口未返回内容；请重试，或在模型设置里调高最大输出，也可以把任务拆小后再试。`
+        : ''
       useAssistantStore.setState((s) => ({
         messages: s.messages.map((m) =>
           m.id === id
             ? {
                 ...m,
-                content: event.content || m.content,
+                content: event.content || m.content || emptyNotice,
                 toolCalls: event.toolCalls,
                 streaming: false,
               }
@@ -465,7 +471,7 @@ export const useAssistantStore = create<AssistantState>((set, get) => ({
         ...buildApiMessages(get().messages),
       ]
 
-      for (let turn = 0; turn < 8; turn++) {
+      for (let turn = 0; turn < 12; turn++) {
         if (abortRequested) break
         const done = await callModel(apiMessages)
         if (done.aborted || abortRequested) break

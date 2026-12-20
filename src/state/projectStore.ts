@@ -17,9 +17,15 @@ import {
   quantizeNotes,
   type TimeSignature,
   type ProjectKey,
+  type SeedCard,
+  type ChordEvent,
+  type TrackAutomationLane,
 } from '../audio/Clip'
+import { normalizeTrackAutomation } from '../audio/automation'
+import { normalizeInputDeviceId } from '../audio/audioInput'
 import { UNDO_COALESCE_MS, UNDO_MAX_ENTRIES } from './undo'
 import { getAudioEngine } from '../audio/AudioEngine'
+import { removeNotesInPunchRange } from '../performance/punch'
 import type { PersistedProject, MediaBufferEntry } from '../project/schema'
 import { toPersisted, fromPersisted } from '../project/schema'
 import type { MediaBufferPayload, RecentProjectEntry } from '../api/mondoApi'
@@ -33,7 +39,7 @@ import {
   type ClipboardPayload,
 } from '../audio/bufferOps'
 import { genId } from '../audio/Clip'
-import type { ClipGroup, EffectInstance, SamplerSettings } from '../audio/Clip'
+import type { ClipGroup, EffectInstance, InstrumentRef, SamplerSettings } from '../audio/Clip'
 import { TRACK_COLORS } from '../audio/Clip'
 import { defaultParams, type EffectType } from '../audio/effects'
 import { BUILT_IN_LOOPS, getBuiltinNotes, type Loop } from '../audio/Loop'
@@ -43,6 +49,8 @@ import {
   type MetronomeAccent,
   type MetronomeSoundId,
 } from '../audio/Metronome'
+import type { InstrumentPreset } from '../performance/events'
+import { builtInProgramForSource } from '../performance/presets'
 
 // ===== L6.5 View / Snapping / Favorites =====
 
@@ -61,11 +69,15 @@ export interface UiState {
   showLevelMeters: boolean
   trackHeight: TrackHeight
   /** L7: 当前主视图 */
-  view: 'arrange' | 'detail' | 'mixer'
+  view: 'arrange' | 'detail' | 'score' | 'performance' | 'mixer'
   /** L7: Reverb Bus 总开关 */
   reverbBusEnabled: boolean
   /** L7: Reverb Bus 全局电平 */
   reverbBusLevel: number
+  /** 创作工作流：草稿抽屉开关 */
+  riffOpen: boolean
+  /** 风格改编抽屉开关 */
+  styleOpen: boolean
 }
 
 export type SnapGridDivision = 'bar' | 'beat' | 'half' | 'sixteenth'
@@ -88,6 +100,8 @@ export const DEFAULT_UI: UiState = {
   view: 'arrange',
   reverbBusEnabled: true,
   reverbBusLevel: 0.5,
+  riffOpen: false,
+  styleOpen: false,
 }
 
 export const DEFAULT_SNAPPING: SnappingState = {
@@ -169,7 +183,7 @@ interface ProjectState {
   scaleHighlightEnabled: boolean
 
   toggleUi: (key: keyof Omit<UiState, 'trackHeight' | 'view' | 'reverbBusEnabled' | 'reverbBusLevel'>) => void
-  setView: (v: 'arrange' | 'detail' | 'mixer') => void
+  setView: (v: 'arrange' | 'detail' | 'score' | 'performance' | 'mixer') => void
   setReverbBusEnabled: (enabled: boolean) => void
   setReverbBusLevel: (level: number) => void
   setMasterGain: (value: number) => void
@@ -235,6 +249,8 @@ interface ProjectState {
   pasteMidiNotes: (targetClipId: string) => void
   /** L7: 设置 MIDI Track 的音色（undefined = 清除） */
   setInstrument: (trackId: string, instrument: import('../audio/Clip').InstrumentRef | undefined) => void
+  /** 设置/取消 GM 鼓组模式 */
+  setDrumKit: (trackId: string, drumKit: boolean) => void
   /** L7: 用户导入的 Loop 列表 */
   userLoops: import('../audio/Loop').Loop[]
   addUserLoop: (loop: import('../audio/Loop').Loop) => void
@@ -275,6 +291,7 @@ interface ProjectState {
   setTrackPan: (trackId: string, pan: number) => void
   setTrackColor: (trackId: string, color: string) => void
   setTrackArmed: (trackId: string, armed: boolean) => void
+  setTrackInputDevice: (trackId: string, deviceId?: string) => void
   setTrackMute: (trackId: string, muted: boolean) => void
   setTrackSolo: (trackId: string, solo: boolean) => void
   bulkSetMuted: (muted: boolean) => void
@@ -343,6 +360,100 @@ interface ProjectState {
   addMidiClip: (trackId: string, notes?: MidiNote[], duration?: number) => MidiClip
   setMidiClipNotes: (clipId: string, notes: MidiNote[]) => void
   setMidiClipDuration: (clipId: string, duration: number) => void
+  /** 一次提交地替换 MIDI 片段音符，可选同时设置片段时长 */
+  replaceMidiClipNotes: (clipId: string, notes: MidiNote[], duration?: number) => MidiClip | null
+  /** 复制片段到指定时间/轨道（可撤销） */
+  duplicateClipAt: (
+    clipId: string,
+    opts?: { startTime?: number; trackId?: string; name?: string },
+  ) => AnyClip | null
+  removeClip: (clipId: string) => boolean
+  // 创作工作流：种子 / 和弦轨 / 建议接受
+  addSeed: (input: {
+    name: string
+    notes: MidiNote[]
+    duration: number
+    sourceClipId?: string
+  }) => SeedCard
+  removeSeed: (seedId: string) => void
+  acceptMidiProposal: (input: {
+    name: string
+    notes: MidiNote[]
+    duration: number
+    startTime: number
+    trackId?: string | null
+  }) => MidiClip
+  acceptChordProposal: (events: ChordEvent[], rangeStart: number, rangeEnd: number) => void
+  setChords: (chords: ChordEvent[]) => void
+  acceptStrategyProposal: (input: {
+    name: string
+    notes: MidiNote[]
+    duration: number
+    startTime: number
+    trackId?: string | null
+    chords: ChordEvent[]
+    chordRange?: { start: number; end: number } | null
+  }) => MidiClip
+  acceptTranscription: (input: {
+    sourceName: string
+    notes: MidiNote[]
+    startTime: number
+    duration: number
+    trackId?: string | null
+    /** 新轨/片段名称前缀，默认“转写”（A3 抓谱草稿传“抓谱草稿”） */
+    label?: string
+  }) => MidiClip
+  /** 接受演奏 Take：单次 commit 写入目标 MIDI clip（无目标轨时新建轨 + 按预设写入音色）。 */
+  acceptPerformanceTake: (input: {
+    name?: string
+    /** 目标 MIDI 轨 id；null/空字符串/已不存在时新建 MIDI 轨 */
+    targetTrackId: string | null
+    preset: InstrumentPreset
+    notes: MidiNote[]
+    startTime: number
+    duration: number
+    /** B4 Punch：仅替换目标 MIDI 轨在 [startTime,endTime) 内的旧音符，区间外保留；不写工程 schema */
+    punchRange?: { startTime: number; endTime: number } | null
+  }) => {
+    clip: MidiClip
+    trackId: string
+    trackName: string
+    createdTrack: boolean
+    punch?: {
+      startTime: number
+      endTime: number
+      removedNotes: number
+      trimmedNotes: number
+      removedClips: number
+    }
+  }
+  /** B4-2/B4-2c 接受轨道自动化：单次 commit 替换任意已存在轨（MIDI/音频）automation（schema v9，可撤销）；不改动 track gain/pan 静态值。 */
+  acceptTrackAutomation: (input: {
+    trackId: string
+    lanes: TrackAutomationLane[]
+    label?: string
+  }) => { ok: boolean; pointCount: number }
+  /** B4-2d 清除轨道已有自动化：单次 commit 移除 automation（可撤销）；无自动化/缺失轨不提交。 */
+  clearTrackAutomation: (input: { trackId: string }) => {
+    ok: boolean
+    removedPoints: number
+  }
+  acceptStyleAdaptation: (input: {
+    styleName: string
+    sourceClipId?: string
+    startTime: number
+    duration: number
+    chords: ChordEvent[]
+    chordRange: { start: number; end: number } | null
+    replaceChords: boolean
+    muteTrackIds?: string[]
+    layers: Array<{
+      name: string
+      notes: MidiNote[]
+      instrument?: InstrumentRef
+      drumKit?: boolean
+    }>
+  }) => { trackIds: string[]; clipIds: string[] }
   // Import (SMF / MusicXML)
   importMidiClip: (trackId: string, name: string, notes: MidiNote[], duration: number) => MidiClip
   // Recording
@@ -925,9 +1036,31 @@ export const useProjectStore = create<ProjectState>((set, get) => {
     },
 
     setTrackArmed: (trackId, armed) => {
-      updateProject('setTrackArmed', (p) => ({
+      updateProject('setTrackArmed', (p) => {
+        const target = p.tracks.find((t) => t.id === trackId)
+        if (!target) return p
+        // 单录音流：预备一条音频轨时取消其他音频轨的 R，避免录到非预期轨道
+        if (armed && target.kind === 'audio') {
+          return {
+            ...p,
+            tracks: p.tracks.map((t) =>
+              t.id === trackId ? { ...t, armed: true } : t.kind === 'audio' ? { ...t, armed: false } : t,
+            ),
+          }
+        }
+        return {
+          ...p,
+          tracks: updateTrack(p.tracks, trackId, { armed }),
+        }
+      })
+    },
+
+    setTrackInputDevice: (trackId, deviceId) => {
+      const normalized = normalizeInputDeviceId(deviceId)
+      // 不同轨/不同设备的选择各自形成独立撤销步骤，不被 500ms 合并窗口吞掉
+      updateProject(`setTrackInputDevice:${trackId}:${normalized ?? 'default'}`, (p) => ({
         ...p,
-        tracks: updateTrack(p.tracks, trackId, { armed }),
+        tracks: updateTrack(p.tracks, trackId, { inputDeviceId: normalized }),
       }))
     },
 
@@ -1141,6 +1274,8 @@ export const useProjectStore = create<ProjectState>((set, get) => {
                     ...n,
                     startSec: Math.max(0, n.startSec + deltaSec),
                     pitch: Math.max(0, Math.min(127, n.pitch + deltaPitch)),
+                    // 手动改音高/位置后视为已核对，不再保留转写置信度
+                    confidence: undefined,
                   }
                 : n,
             )
@@ -1172,12 +1307,12 @@ export const useProjectStore = create<ProjectState>((set, get) => {
             const updated = c.notes.map((n) => {
               if (!idSet.has(n.id)) return n
               if (edge === 'right') {
-                return { ...n, durationSec: nd }
+                return { ...n, durationSec: nd, confidence: undefined }
               } else {
                 // left edge: keep right edge fixed, adjust start + duration
                 const rightEdge = n.startSec + n.durationSec
                 const newStart = Math.max(0, rightEdge - nd)
-                return { ...n, startSec: newStart, durationSec: rightEdge - newStart }
+                return { ...n, startSec: newStart, durationSec: rightEdge - newStart, confidence: undefined }
               }
             })
             const maxEnd = updated.reduce(
@@ -2103,6 +2238,66 @@ export const useProjectStore = create<ProjectState>((set, get) => {
       commit('setMidiClipDuration')
     },
 
+    replaceMidiClipNotes: (clipId, notes, duration) => {
+      const clip = get().project.clips.find((c) => c.id === clipId)
+      if (!clip || clip.kind !== 'midi') return null
+      const maxEnd = notes.reduce((m, n) => Math.max(m, n.startSec + n.durationSec), 0)
+      const nextDuration = Math.max(0.25, duration ?? Math.max(clip.duration, maxEnd))
+      const updated: MidiClip = { ...clip, notes, duration: nextDuration }
+      updateProject('replaceMidiClipNotes', (p) => ({
+        ...p,
+        clips: p.clips.map((c) => (c.id === clipId ? updated : c)),
+      }))
+      getAudioEngine().updateMidiClip(clip.trackId, clipId, notes, nextDuration)
+      return updated
+    },
+
+    duplicateClipAt: (clipId, opts) => {
+      const state = get()
+      const src = state.project.clips.find((c) => c.id === clipId)
+      if (!src) return null
+      const targetTrackId = opts?.trackId ?? src.trackId
+      const track = state.project.tracks.find((t) => t.id === targetTrackId)
+      if (!track) return null
+      const startTime = Math.max(0, opts?.startTime ?? src.startTime)
+      const name = opts?.name ?? `${src.name} 副本`
+      let dup: AnyClip
+      if (src.kind === 'midi') {
+        dup = {
+          ...createMidiClip(
+            targetTrackId,
+            src.notes.map((n) => ({ ...n, id: genId('note') })),
+            src.duration,
+            startTime,
+            name,
+          ),
+          color: src.color,
+          locked: false,
+        }
+      } else {
+        dup = {
+          ...src,
+          id: genId('clip'),
+          trackId: targetTrackId,
+          startTime,
+          name,
+          locked: false,
+          buffer: src.buffer ?? getAudioEngine().getBuffer(src.filePath),
+        }
+      }
+      updateProject('duplicateClipAt', (p) => ({ ...p, clips: [...p.clips, dup] }))
+      return dup
+    },
+
+    removeClip: (clipId) => {
+      if (!get().project.clips.some((c) => c.id === clipId)) return false
+      updateProject('removeClip', (p) => ({
+        ...p,
+        clips: p.clips.filter((c) => c.id !== clipId),
+      }))
+      return true
+    },
+
     importMidiClip: (trackId, name, notes, duration) => {
       const clip = createMidiClip(trackId, notes, duration, 0, name)
       set((s) => ({
@@ -2110,6 +2305,394 @@ export const useProjectStore = create<ProjectState>((set, get) => {
       }))
       commit('importMidiClip')
       return clip
+    },
+
+    // ===== 创作工作流：种子 / 建议 / 和弦轨 =====
+    addSeed: (input) => {
+      const cleanNotes = input.notes.map((n) => ({
+        ...n,
+        id: genId('note'),
+        pitch: Math.max(0, Math.min(127, Math.round(n.pitch))),
+        velocity: Math.max(1, Math.min(127, Math.round(n.velocity))),
+        startSec: Math.max(0, n.startSec),
+        durationSec: Math.max(0.03, n.durationSec),
+      }))
+      const maxEnd = cleanNotes.reduce((m, n) => Math.max(m, n.startSec + n.durationSec), 0)
+      const seed: SeedCard = {
+        id: genId('seed'),
+        name: input.name.trim() || '草稿',
+        notes: cleanNotes,
+        duration: Math.max(0.25, input.duration, maxEnd + 0.05),
+        sourceClipId: input.sourceClipId,
+        createdAt: Date.now(),
+      }
+      updateProject('addSeed', (p) => ({ ...p, seeds: [...(p.seeds ?? []), seed] }))
+      return seed
+    },
+
+    removeSeed: (seedId) => {
+      updateProject('removeSeed', (p) => ({
+        ...p,
+        seeds: (p.seeds ?? []).filter((s) => s.id !== seedId),
+      }))
+    },
+
+    acceptMidiProposal: (input) => {
+      const state = get()
+      const notes = input.notes.map((n) => ({ ...n, id: genId('note') }))
+      const existingTrack = input.trackId
+        ? state.project.tracks.find((t) => t.id === input.trackId && t.kind === 'midi')
+        : undefined
+      let newTrack: AudioTrack | null = null
+      let trackId: string
+      if (existingTrack) {
+        trackId = existingTrack.id
+      } else {
+        newTrack = createTrack(state.project.tracks.length, 'midi', 'Riff 草稿')
+        trackId = newTrack.id
+      }
+      const clip = createMidiClip(
+        trackId,
+        notes,
+        Math.max(0.25, input.duration),
+        Math.max(0, input.startTime),
+        input.name,
+      )
+      updateProject('acceptMidiProposal', (p) => ({
+        ...p,
+        tracks: newTrack ? [...p.tracks, newTrack] : p.tracks,
+        clips: [...p.clips, clip],
+      }))
+      set({
+        currentClipId: clip.id,
+        selectedClipIds: [clip.id],
+        currentTrackId: trackId,
+      })
+      return clip
+    },
+
+    acceptChordProposal: (events, rangeStart, rangeEnd) => {
+      updateProject('acceptChordProposal', (p) => {
+        const kept = (p.chords ?? []).filter(
+          (c) => !(c.startTime < rangeEnd && c.startTime + c.duration > rangeStart),
+        )
+        return { ...p, chords: [...kept, ...events] }
+      })
+    },
+
+    setChords: (chords) => {
+      updateProject('setChords', (p) => ({ ...p, chords }))
+    },
+
+    acceptStrategyProposal: (input) => {
+      const state = get()
+      const notes = input.notes.map((n) => ({ ...n, id: genId('note') }))
+      const existingTrack = input.trackId
+        ? state.project.tracks.find((t) => t.id === input.trackId && t.kind === 'midi')
+        : undefined
+      let newTrack: AudioTrack | null = null
+      let trackId: string
+      if (existingTrack) {
+        trackId = existingTrack.id
+      } else {
+        newTrack = createTrack(state.project.tracks.length, 'midi', 'AI 编排方案')
+        trackId = newTrack.id
+      }
+      const clip = createMidiClip(
+        trackId,
+        notes,
+        Math.max(0.25, input.duration),
+        Math.max(0, input.startTime),
+        input.name,
+      )
+      updateProject('acceptStrategyProposal', (p) => {
+        let chords = p.chords ?? []
+        if (input.chords.length > 0) {
+          const range = input.chordRange
+          const kept = range
+            ? chords.filter(
+                (c) => !(c.startTime < range.end && c.startTime + c.duration > range.start),
+              )
+            : chords
+          chords = [...kept, ...input.chords]
+        }
+        return {
+          ...p,
+          tracks: newTrack ? [...p.tracks, newTrack] : p.tracks,
+          clips: [...p.clips, clip],
+          chords,
+        }
+      })
+      set({
+        currentClipId: clip.id,
+        selectedClipIds: [clip.id],
+        currentTrackId: trackId,
+      })
+      return clip
+    },
+
+    acceptTrackAutomation: (input) => {
+      const state = get()
+      const target = state.project.tracks.find((track) => track.id === input.trackId)
+      if (!target) return { ok: false, pointCount: 0 }
+      const lanes = normalizeTrackAutomation(input.lanes)
+      const pointCount = lanes.reduce((sum, lane) => sum + lane.points.length, 0)
+      if (lanes.length === 0 || pointCount === 0) return { ok: false, pointCount: 0 }
+      updateProject('acceptTrackAutomation', (p) => ({
+        ...p,
+        tracks: p.tracks.map((track) =>
+          track.id === target.id
+            ? {
+                ...track,
+                automation: lanes.map((lane) => ({
+                  parameter: lane.parameter,
+                  points: lane.points.map((point) => ({ ...point })),
+                })),
+              }
+            : track,
+        ),
+      }))
+      return { ok: true, pointCount }
+    },
+
+    clearTrackAutomation: (input) => {
+      const state = get()
+      const target = state.project.tracks.find((track) => track.id === input.trackId)
+      if (!target) return { ok: false, removedPoints: 0 }
+      const normalized = normalizeTrackAutomation(target.automation)
+      const removedPoints = normalized.reduce((sum, lane) => sum + lane.points.length, 0)
+      if (removedPoints === 0) return { ok: false, removedPoints: 0 }
+      updateProject('clearTrackAutomation', (p) => ({
+        ...p,
+        tracks: p.tracks.map((track) => {
+          if (track.id !== target.id) return track
+          const { automation: _removed, ...rest } = track
+          return rest
+        }),
+      }))
+      return { ok: true, removedPoints }
+    },
+
+    acceptStyleAdaptation: (input) => {
+      const state = get()
+      const newTracks: AudioTrack[] = []
+      const newClips: MidiClip[] = []
+      input.layers.forEach((layer, i) => {
+        const track = createTrack(state.project.tracks.length + i, 'midi', layer.name)
+        if (layer.instrument) track.instrument = layer.instrument
+        if (layer.drumKit) track.drumKit = true
+        const notes = layer.notes.map((n) => ({ ...n, id: genId('note') }))
+        const clip = createMidiClip(
+          track.id,
+          notes,
+          Math.max(0.25, input.duration),
+          Math.max(0, input.startTime),
+          layer.name,
+        )
+        newTracks.push(track)
+        newClips.push(clip)
+      })
+      updateProject('acceptStyleAdaptation', (p) => {
+        let chords = p.chords ?? []
+        if (input.replaceChords && input.chords.length > 0) {
+          const range = input.chordRange
+          const kept = range
+            ? chords.filter(
+                (c) => !(c.startTime < range.end && c.startTime + c.duration > range.start),
+              )
+            : chords
+          chords = [...kept, ...input.chords]
+        }
+        const muteSet = new Set(input.muteTrackIds ?? [])
+        const tracks = [...p.tracks, ...newTracks].map((t) =>
+          muteSet.has(t.id) ? { ...t, muted: true, solo: false } : t,
+        )
+        return {
+          ...p,
+          tracks,
+          clips: [...p.clips, ...newClips],
+          chords,
+        }
+      })
+      set({
+        currentClipId: newClips[0]?.id ?? state.currentClipId,
+        selectedClipIds: newClips.map((c) => c.id),
+        currentTrackId: newTracks[0]?.id ?? state.currentTrackId,
+      })
+      return {
+        trackIds: newTracks.map((t) => t.id),
+        clipIds: newClips.map((c) => c.id),
+      }
+    },
+
+    acceptTranscription: (input) => {
+      const state = get()
+      const existing = input.trackId
+        ? state.project.tracks.find((t) => t.id === input.trackId && t.kind === 'midi')
+        : undefined
+      let track: AudioTrack | null = null
+      let trackId: string
+      const namePrefix = input.label || '转写'
+      const trackName = `${namePrefix} · ${input.sourceName}`
+      if (existing) {
+        trackId = existing.id
+      } else {
+        track = createTrack(state.project.tracks.length, 'midi', trackName)
+        track.instrument = { source: 'built-in:triangle', program: 83, name: '三角波' }
+        trackId = track.id
+      }
+      const notes = input.notes.map((n) => ({ ...n, id: genId('note') }))
+      const clip = createMidiClip(
+        trackId,
+        notes,
+        Math.max(0.25, input.duration),
+        Math.max(0, input.startTime),
+        trackName,
+      )
+      updateProject('acceptTranscription', (p) => ({
+        ...p,
+        tracks: track ? [...p.tracks, track] : p.tracks,
+        clips: [...p.clips, clip],
+      }))
+      set({
+        currentClipId: clip.id,
+        selectedClipIds: [clip.id],
+        currentTrackId: trackId,
+      })
+      return clip
+    },
+
+    acceptPerformanceTake: (input) => {
+      const state = get()
+      const existing = input.targetTrackId
+        ? state.project.tracks.find(
+            (t) => t.id === input.targetTrackId && t.kind === 'midi',
+          )
+        : undefined
+      let newTrack: AudioTrack | null = null
+      let trackId: string
+      let trackName: string
+      if (existing) {
+        trackId = existing.id
+        trackName = existing.name
+      } else {
+        newTrack = createTrack(
+          state.project.tracks.length,
+          'midi',
+          `演奏 · ${input.preset.name || 'Take'}`,
+        )
+        if (typeof input.preset.volume === 'number' && Number.isFinite(input.preset.volume)) {
+          newTrack.gain = Math.max(0, Math.min(2, input.preset.volume))
+        }
+        if (typeof input.preset.pan === 'number' && Number.isFinite(input.preset.pan)) {
+          newTrack.pan = Math.max(-1, Math.min(1, input.preset.pan))
+        }
+        if (input.preset.kind === 'drumKit' || input.preset.source === 'gm:drums') {
+          newTrack.drumKit = true
+        } else if (input.preset.kind === 'synth' || input.preset.kind === 'sf2') {
+          newTrack.instrument = {
+            source: input.preset.source,
+            program:
+              input.preset.program ?? builtInProgramForSource(input.preset.source),
+            name: input.preset.name,
+          }
+        } else {
+          // 采样预设目前不能仅从 Take 重建采样设置；回退到内置三角波并写明。
+          newTrack.instrument = {
+            source: 'built-in:triangle',
+            program: builtInProgramForSource('built-in:triangle'),
+            name: '三角波（采样预设回退）',
+          }
+        }
+        trackId = newTrack.id
+        trackName = newTrack.name
+      }
+      const cleanNotes = input.notes
+        .filter(
+          (n) =>
+            Number.isFinite(n.pitch) &&
+            Number.isFinite(n.velocity) &&
+            Number.isFinite(n.startSec) &&
+            Number.isFinite(n.durationSec),
+        )
+        .map((n) => ({
+          ...n,
+          id: genId('note'),
+          pitch: Math.max(0, Math.min(127, Math.round(n.pitch))),
+          velocity: Math.max(1, Math.min(127, Math.round(n.velocity))),
+          startSec: Math.max(0, n.startSec),
+          durationSec: Math.max(0.01, n.durationSec),
+        }))
+      const safeStart = Number.isFinite(input.startTime)
+        ? Math.max(0, input.startTime)
+        : 0
+      const safeDuration = Number.isFinite(input.duration)
+        ? Math.max(0.25, input.duration)
+        : 0.25
+      const sourcePunch = input.punchRange
+      const punchStart =
+        sourcePunch && Number.isFinite(sourcePunch.startTime)
+          ? Math.max(0, sourcePunch.startTime)
+          : null
+      const punchEnd =
+        sourcePunch && Number.isFinite(sourcePunch.endTime)
+          ? Math.max(0, sourcePunch.endTime)
+          : null
+      const punchRange =
+        punchStart !== null && punchEnd !== null && punchEnd > punchStart + 1e-6
+          ? { startTime: punchStart, endTime: punchEnd }
+          : null
+      const clipStart = punchRange ? punchRange.startTime : safeStart
+      const startShift = safeStart - clipStart
+      const placedNotes =
+        Math.abs(startShift) > 1e-9
+          ? cleanNotes.map((note) => ({
+              ...note,
+              startSec: Math.max(0, note.startSec + startShift),
+            }))
+          : cleanNotes
+      const maxEnd = placedNotes.reduce(
+        (m, n) => Math.max(m, n.startSec + n.durationSec),
+        0,
+      )
+      const punchLength = punchRange ? punchRange.endTime - punchRange.startTime : 0
+      const clip = createMidiClip(
+        trackId,
+        placedNotes,
+        Math.max(0.25, safeDuration, maxEnd, punchLength),
+        clipStart,
+        input.name?.trim() || `演奏 · ${input.preset.name || 'Take'}`,
+      )
+      const clearedPunch = punchRange
+        ? removeNotesInPunchRange(state.project.clips, trackId, punchRange)
+        : null
+      updateProject('acceptPerformanceTake', (p) => ({
+        ...p,
+        tracks: newTrack ? [...p.tracks, newTrack] : p.tracks,
+        clips: [...(clearedPunch ? clearedPunch.clips : p.clips), clip],
+      }))
+      set({
+        currentClipId: clip.id,
+        selectedClipIds: [clip.id],
+        currentTrackId: trackId,
+      })
+      return {
+        clip,
+        trackId,
+        trackName,
+        createdTrack: Boolean(newTrack),
+        ...(punchRange && clearedPunch
+          ? {
+              punch: {
+                startTime: punchRange.startTime,
+                endTime: punchRange.endTime,
+                removedNotes: clearedPunch.removedNotes,
+                trimmedNotes: clearedPunch.trimmedNotes,
+                removedClips: clearedPunch.removedClips,
+              },
+            }
+          : {}),
+      }
     },
 
     isRecording: false,
@@ -2241,14 +2824,15 @@ export const useProjectStore = create<ProjectState>((set, get) => {
 
     // ===== L7 =====
     setInstrument: (trackId, instrument) =>
-      set((s) => ({
-        project: {
-          ...s.project,
-          tracks: s.project.tracks.map((t) =>
-            t.id === trackId ? { ...t, instrument } : t,
-          ),
-        },
-        isDirty: true,
+      updateProject('setInstrument', (p) => ({
+        ...p,
+        tracks: p.tracks.map((t) => (t.id === trackId ? { ...t, instrument } : t)),
+      })),
+
+    setDrumKit: (trackId, drumKit) =>
+      updateProject('setDrumKit', (p) => ({
+        ...p,
+        tracks: p.tracks.map((t) => (t.id === trackId ? { ...t, drumKit } : t)),
       })),
 
     addUserLoop: (loop) =>
@@ -2266,16 +2850,35 @@ export const useProjectStore = create<ProjectState>((set, get) => {
       if (s.isPlaying || s.isPaused) getAudioEngine().stop()
       let currentTime = s.currentTime
       let arrangeTime = s.arrangeTime
+      let scoreClipId: string | null = null
+      let scoreTrackId: string | null = null
       if (v === 'detail') {
         // 暂存编排播放头，详情页从片段开头开始。
         if (s.ui.view === 'arrange') arrangeTime = s.currentTime
         const clip = s.project.clips.find((c) => c.id === s.currentClipId)
         if (clip) currentTime = clip.startTime
-      } else if (v === 'arrange' && s.ui.view === 'detail') {
+      } else if (v === 'score') {
+        if (s.ui.view === 'arrange') arrangeTime = s.currentTime
+        const current =
+          s.project.clips.find((c) => c.id === s.currentClipId && c.kind === 'midi') ??
+          s.project.clips.find((c) => c.kind === 'midi')
+        if (current && current.kind === 'midi') {
+          scoreClipId = current.id
+          scoreTrackId = current.trackId
+          currentTime = current.startTime
+        }
+      } else if (v === 'arrange' && (s.ui.view === 'detail' || s.ui.view === 'score')) {
         currentTime = arrangeTime
       }
       set({
         ui: { ...s.ui, view: v },
+        ...(scoreClipId
+          ? {
+              currentClipId: scoreClipId,
+              selectedClipIds: [scoreClipId],
+              currentTrackId: scoreTrackId ?? s.currentTrackId,
+            }
+          : {}),
         currentTime,
         arrangeTime,
         isPlaying: false,
@@ -2303,16 +2906,13 @@ export const useProjectStore = create<ProjectState>((set, get) => {
 
     setTrackSend: (trackId, amount) => {
       const clamped = Math.max(0, Math.min(1, amount))
-      set((s) => ({
-        project: {
-          ...s.project,
-          tracks: s.project.tracks.map((t) =>
-            t.id === trackId
-              ? { ...t, sends: { ...(t.sends ?? {}), reverb: clamped } }
-              : t,
-          ),
-        },
-        isDirty: true,
+      updateProject('setTrackSend', (p) => ({
+        ...p,
+        tracks: p.tracks.map((t) =>
+          t.id === trackId
+            ? { ...t, sends: { ...(t.sends ?? {}), reverb: clamped } }
+            : t,
+        ),
       }))
       getAudioEngine().setTrackSend(trackId, clamped)
     },

@@ -1,13 +1,15 @@
-import { useEffect, useMemo } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import type { ReactNode } from 'react'
 import { useProjectStore } from '../state/projectStore'
 import { seekDetailClip } from '../audio/detailTransport'
 import { MiniMap } from '../components/waveform/MiniMap'
 import { Waveform } from '../components/waveform/Waveform'
-import { isAudioClip } from '../audio/Clip'
+import { isAudioClip, LOW_NOTE_CONFIDENCE } from '../audio/Clip'
 import { PianoRoll } from '../components/PianoRoll'
 import { commandBus } from '../commands/bus'
 import { Icon } from '../components/Icon'
+import { TranscribeDialog } from '../components/TranscribeDialog'
+import { ChordAnalysisDialog } from '../components/ChordAnalysisDialog'
 
 export function DetailView() {
   const currentClipId = useProjectStore((s) => s.currentClipId)
@@ -31,6 +33,14 @@ export function DetailView() {
   const undo = useProjectStore((s) => s.undo)
   const redo = useProjectStore((s) => s.redo)
   const showMiniMap = useProjectStore((s) => s.ui.showMiniMap)
+  const [transcribeRequest, setTranscribeRequest] = useState<{
+    clipId: string
+    range: { start: number; end: number } | null
+  } | null>(null)
+  const [chordRequest, setChordRequest] = useState<{
+    clipId: string
+    range: { start: number; end: number } | null
+  } | null>(null)
 
   // 切换 clip 时把 viewport 重置为整段
   useEffect(() => {
@@ -116,6 +126,9 @@ export function DetailView() {
     const instrumentName = sampler
       ? `采样乐器 · ${sampler.sampleName}`
       : track?.instrument?.name ?? '未选择音色'
+    const lowConfidenceCount = clip.notes.filter(
+      (n) => n.confidence !== undefined && n.confidence < LOW_NOTE_CONFIDENCE,
+    ).length
     const samplerInfo = sampler
       ? `root ${midiNoteName(sampler.rootNote)} · ${midiNoteName(sampler.keyLow)}–${midiNoteName(sampler.keyHigh)}`
       : ''
@@ -126,6 +139,7 @@ export function DetailView() {
           <div className="meta">
             {track?.name ?? '无轨道'} · MIDI 片段 · {clip.notes.length} 个音符 · {instrumentName}
             {samplerInfo ? ` · ${samplerInfo}` : ''}
+            {lowConfidenceCount > 0 ? ` · 低置信 ${lowConfidenceCount}（黄色）` : ''}
           </div>
           <div className="spacer" />
           {sampler && track ? (
@@ -162,6 +176,37 @@ export function DetailView() {
           {track?.name ?? '无轨道'} · {clip.duration.toFixed(2)}s · {(clip.buffer?.numberOfChannels ?? 0)} 声道
         </div>
         <div className="spacer" />
+        <button
+          className="mini-btn detail-sound-btn"
+          title="音频转 MIDI：识别单声部旋律并生成可编辑 MIDI 片段（有选区时可选只转写选区）"
+          onClick={() =>
+            setTranscribeRequest({
+              clipId: clip.id,
+              range:
+                localSel && localSel.clipId === clip.id && localSel.endLocal - localSel.startLocal >= 0.05
+                  ? { start: localSel.startLocal, end: localSel.endLocal }
+                  : null,
+            })
+          }
+        >
+          转 MIDI
+        </button>
+        <button
+          className="mini-btn detail-sound-btn"
+          title="识别和弦：本地分析当前音频选区的和弦进行，预览/编辑后可写入和弦轨（单次提交，可撤销）"
+          onClick={() =>
+            setChordRequest({
+              clipId: clip.id,
+              range:
+                localSel && localSel.clipId === clip.id && localSel.endLocal - localSel.startLocal >= 0.05
+                  ? { start: localSel.startLocal, end: localSel.endLocal }
+                  : null,
+            })
+          }
+          data-detail-chord-analysis
+        >
+          识别和弦
+        </button>
         <div className="toolbar">
           <ToolButton
             label={<Icon name="scissors" />}
@@ -232,6 +277,22 @@ export function DetailView() {
           )}
         </div>
       </div>
+      {transcribeRequest && (
+        <TranscribeDialog
+          key={`${transcribeRequest.clipId}:${transcribeRequest.range?.start ?? 'full'}:${transcribeRequest.range?.end ?? 'full'}`}
+          clipId={transcribeRequest.clipId}
+          range={transcribeRequest.range}
+          onClose={() => setTranscribeRequest(null)}
+        />
+      )}
+      {chordRequest && (
+        <ChordAnalysisDialog
+          key={`${chordRequest.clipId}:${chordRequest.range?.start ?? 'full'}:${chordRequest.range?.end ?? 'full'}`}
+          clipId={chordRequest.clipId}
+          range={chordRequest.range}
+          onClose={() => setChordRequest(null)}
+        />
+      )}
     </div>
   )
 }

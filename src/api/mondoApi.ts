@@ -30,6 +30,8 @@ export interface OpenMusicXmlResult {
   filePath: string
   fileName: string
   content: string
+  /** .mxl 压缩容器时提供原始 ZIP 字节（渲染进程用 DecompressionStream 解包） */
+  bytes?: ArrayBuffer
 }
 
 export interface OpenMidiResult {
@@ -73,6 +75,13 @@ export interface MondoWindowState {
 export interface MondoSettings {
   /** 启动时自动打开上次的工程 */
   restoreLastProject: boolean
+  /** 允许演奏台连接外接 MIDI 输入（Web MIDI；不请求 SysEx） */
+  midiInputEnabled: boolean
+}
+
+export interface MidiPermissionState {
+  enabled: boolean
+  sysexAllowed: boolean
 }
 
 export interface MondoUserState {
@@ -247,6 +256,11 @@ export interface MondoApi {
   setUserSettings: (patch: Partial<MondoSettings>) => Promise<MondoUserState>
   getMondoHome: () => Promise<string>
   openMondoHome: () => Promise<boolean>
+
+  // 外接 MIDI 输入权限（Electron 主进程显式策略）
+  getMidiPermission: () => Promise<MidiPermissionState>
+  setMidiInputEnabled: (enabled: boolean) => Promise<MondoUserState>
+  onMidiPermissionChanged: (cb: (enabled: boolean) => void) => () => void
 
   // 内置 AI 助手
   aiGetConfig: () => Promise<AiPublicConfig>

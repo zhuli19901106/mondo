@@ -1,7 +1,7 @@
-import { app, BrowserWindow, ipcMain, dialog, shell, Menu, MenuItemConstructorOptions, screen, protocol } from 'electron'
+import { app, BrowserWindow, desktopCapturer, ipcMain, dialog, shell, Menu, MenuItemConstructorOptions, screen, protocol, session } from 'electron'
 import { join } from 'node:path'
 import * as path from 'node:path'
-import { promises as fs } from 'node:fs'
+import { existsSync, promises as fs } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import {
   addRecentProject,
@@ -19,6 +19,8 @@ import { registerMp3Ipc } from './mp3Encode'
 import { registerAiSessionsIpc } from './aiSessions'
 import { registerSkillsIpc } from './skills'
 import { getCurrentProjectDir, setCurrentProjectDir } from './projectDir'
+import { decideMidiPermission } from './midiPermission'
+import { selectLoopbackStreams } from './displayMedia'
 
 const isDev = !app.isPackaged
 
@@ -41,12 +43,58 @@ let mainWindow: BrowserWindow | null = null
 let lastMenuSnapshot = ''
 let lastFavorites: string[] = []
 let lastRecent: RecentProjectEntry[] = []
+let midiInputEnabled = true
 const dirtyWindowIds = new Set<number>()
 
 function sendMenuAction(action: string, payload?: unknown): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('menu:action', action, payload)
   }
+}
+
+function notifyMidiPermissionChanged(enabled: boolean): void {
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (!win.isDestroyed()) win.webContents.send('midi:permission-changed', enabled)
+  }
+}
+
+/** 显式 Web MIDI 权限策略：仅允许非 SysEx MIDI，且受用户偏好开关控制；其他权限保持默认允许。 */
+function installMidiPermissionPolicy(): void {
+  const ses = session.defaultSession
+  ses.setPermissionCheckHandler((_webContents, permission) => {
+    const decision = decideMidiPermission(permission, midiInputEnabled)
+    if (decision === 'not-midi') return true
+    return decision === 'allow'
+  })
+  ses.setPermissionRequestHandler((_webContents, permission, callback) => {
+    const decision = decideMidiPermission(permission, midiInputEnabled)
+    if (decision === 'not-midi') {
+      callback(true)
+      return
+    }
+    callback(decision === 'allow')
+  })
+}
+
+/**
+ * Windows 系统内录（Stereo Mix 式回环）：
+ * 渲染进程 Recorder(source:'system') 调 getDisplayMedia 时，返回主屏视频源并附带系统音频回环。
+ * 仅 Windows Electron 支持 audio:'loopback'；其他平台由 Recorder 回退到 Stereo Mix 输入设备。
+ */
+function installSystemAudioLoopbackPolicy(): void {
+  if (process.platform !== 'win32') return
+  const ses = session.defaultSession
+  ses.setDisplayMediaRequestHandler(async (_request, callback) => {
+    try {
+      const sources = await desktopCapturer.getSources({
+        types: ['screen'],
+        thumbnailSize: { width: 1, height: 1 },
+      })
+      callback(selectLoopbackStreams(sources, process.platform))
+    } catch {
+      callback({})
+    }
+  })
 }
 
 /**
@@ -390,6 +438,8 @@ function buildAppMenu(): void {
           label: 'View Mode',
           submenu: [
             mkItem('Arrange', 'view:switchArrange', { type: 'checkbox' }),
+            mkItem('Score', 'view:switchScore', { type: 'checkbox' }),
+            mkItem('Performance', 'view:switchPerformance', { type: 'checkbox' }),
             mkItem('Detail', 'view:switchDetail', { type: 'checkbox' }),
           ],
         },
@@ -463,8 +513,26 @@ function windowBoundsFromState(
   return { x, y, width, height, maximized: saved.maximized }
 }
 
+/** 解析应用图标：开发/构建产物从项目 resources 读取，打包后兼容 process.resourcesPath。 */
+function resolveAppIcon(): string | undefined {
+  const candidates = [
+    join(__dirname, '../../resources/icon.png'),
+    join(process.resourcesPath ?? '', 'icon.png'),
+    join(process.resourcesPath ?? '', 'app.asar.unpacked/resources/icon.png'),
+  ].filter((p) => p.length > 0 && !p.startsWith('icon.png'))
+  for (const candidate of candidates) {
+    try {
+      if (existsSync(candidate)) return candidate
+    } catch {
+      // ignore
+    }
+  }
+  return undefined
+}
+
 function createProjectWindow(savedWindow: MondoWindowState | null = null): BrowserWindow {
   const bounds = windowBoundsFromState(savedWindow)
+  const icon = resolveAppIcon()
   const win = new BrowserWindow({
     x: bounds.x,
     y: bounds.y,
@@ -473,6 +541,7 @@ function createProjectWindow(savedWindow: MondoWindowState | null = null): Brows
     minWidth: 1024,
     minHeight: 640,
     backgroundColor: '#1a1d23',
+    icon: icon ?? undefined,
     show: false,
     autoHideMenuBar: true,
     webPreferences: {
@@ -546,8 +615,13 @@ function createProjectWindow(savedWindow: MondoWindowState | null = null): Brows
 }
 
 app.whenReady().then(async () => {
+  const icon = resolveAppIcon()
+  if (process.platform === 'darwin' && icon && app.dock) app.dock.setIcon(icon)
   const userState = await getUserState()
   lastRecent = userState.recent
+  midiInputEnabled = userState.settings.midiInputEnabled !== false
+  installMidiPermissionPolicy()
+  installSystemAudioLoopbackPolicy()
   buildAppMenu()
 
   protocol.handle('mondo-media', async (request) => {
@@ -970,12 +1044,19 @@ ipcMain.handle('dialog:openMusicXml', async () => {
   })
   if (result.canceled || result.filePaths.length === 0) return null
   const filePath = result.filePaths[0]
-  // .mxl 是 zip 压缩的 MusicXML；本版本不支持
+  const fileName = filePath.split(/[\\/]/).pop() ?? filePath
   if (filePath.toLowerCase().endsWith('.mxl')) {
-    throw new Error('.mxl (compressed MusicXML) is not supported in this version')
+    // .mxl：把 ZIP 字节交给渲染进程，由 score/mxl.ts 解析容器并解压
+    const buf = await fs.readFile(filePath)
+    return {
+      filePath,
+      fileName,
+      content: '',
+      bytes: buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength),
+    }
   }
   const buf = await fs.readFile(filePath, 'utf8')
-  return { filePath, fileName: filePath.split(/[\\/]/).pop() ?? filePath, content: buf }
+  return { filePath, fileName, content: buf }
 })
 
 ipcMain.handle('dialog:saveMusicXml', async (_event, defaultName: string) => {
@@ -983,7 +1064,7 @@ ipcMain.handle('dialog:saveMusicXml', async (_event, defaultName: string) => {
     title: 'Save MusicXML',
     defaultPath: defaultName.endsWith('.xml') ? defaultName : `${defaultName}.xml`,
     filters: [
-      { name: 'MusicXML', extensions: ['xml', 'musicxml'] },
+      { name: 'MusicXML', extensions: ['xml', 'musicxml', 'mxl'] },
       { name: 'All Files', extensions: ['*'] },
     ],
   })
@@ -1121,7 +1202,25 @@ ipcMain.handle('user:setLastProject', async (_event, projectPath: unknown) => {
 ipcMain.handle('user:setSettings', async (_event, patch: unknown) => {
   const safePatch =
     patch && typeof patch === 'object' ? (patch as Parameters<typeof setUserSettings>[0]) : {}
-  return setUserSettings(safePatch)
+  const before = midiInputEnabled
+  const state = await setUserSettings(safePatch)
+  midiInputEnabled = state.settings.midiInputEnabled !== false
+  if (midiInputEnabled !== before) notifyMidiPermissionChanged(midiInputEnabled)
+  return state
+})
+
+ipcMain.handle('midi:getPermission', async () => ({
+  enabled: midiInputEnabled,
+  sysexAllowed: false,
+}))
+
+ipcMain.handle('midi:setEnabled', async (_event, enabled: unknown) => {
+  const before = midiInputEnabled
+  const nextEnabled = Boolean(enabled)
+  const state = await setUserSettings({ midiInputEnabled: nextEnabled })
+  midiInputEnabled = state.settings.midiInputEnabled !== false
+  if (midiInputEnabled !== before) notifyMidiPermissionChanged(midiInputEnabled)
+  return state
 })
 
 ipcMain.handle('app:getMondoHome', async () => mondoHomeDir())

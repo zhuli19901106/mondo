@@ -3,9 +3,17 @@ import { useProjectStore } from '../state/projectStore'
 import { getAudioEngine } from '../audio/AudioEngine'
 import { LevelMeter } from './LevelMeter'
 import { Recorder } from '../audio/Recorder'
+import {
+  audioInputDeviceLabel,
+  isLoopbackInputDeviceId,
+} from '../audio/audioInput'
+import { useAudioInputDevices } from '../audio/useAudioInputDevices'
+import { useRecordingPreviewStore } from '../state/recordingPreviewStore'
 import { detailClipContext, playDetailClip, seekDetailClip } from '../audio/detailTransport'
+import { playScoreClip, scoreClipContext, seekScoreClip } from '../audio/scoreTransport'
 import { createClip, TIME_SIGNATURES, KEY_ROOTS } from '../audio/Clip'
 
+// 录音实时反馈 + 每轨输入设备 + 可清空 BPM 输入
 export function TransportBar() {
   const isPlaying = useProjectStore((s) => s.isPlaying)
   const isPaused = useProjectStore((s) => s.isPaused)
@@ -31,13 +39,48 @@ export function TransportBar() {
   const [error, setError] = useState<string | null>(null)
   const [recorder, setRecorder] = useState<Recorder | null>(null)
   const [recElapsed, setRecElapsed] = useState(0)
+  const [tempoDraft, setTempoDraft] = useState(String(tempo))
+  const [tempoEditing, setTempoEditing] = useState(false)
+
+  useEffect(() => {
+    if (!tempoEditing) setTempoDraft(String(tempo))
+  }, [tempo, tempoEditing])
+
+  const commitTempoDraft = () => {
+    const raw = tempoDraft.trim()
+    const parsed = raw === '' ? Number.NaN : Number(raw)
+    const previous = useProjectStore.getState().project.tempo
+    if (!Number.isFinite(parsed) || parsed < 20 || parsed > 300) {
+      setTempoDraft(String(previous))
+      return
+    }
+    setProjectTempo(parsed)
+    setTempoDraft(String(useProjectStore.getState().project.tempo))
+  }
+  const inputDevices = useAudioInputDevices()
+  const armedAudioTrack = useProjectStore((s) =>
+    s.project.tracks.find((t) => t.kind === 'audio' && t.armed),
+  )
+  const armedInputLabel = armedAudioTrack
+    ? audioInputDeviceLabel(armedAudioTrack.inputDeviceId, inputDevices)
+    : null
+  const recordingDeviceRef = useRef<string | undefined>(undefined)
   const recStartRef = useRef(0)
   const recTrimRef = useRef(0)
   const countInTimerRef = useRef<number | null>(null)
 
   const handlePlay = async () => {
+    if (view === 'performance') return
     if (view === 'detail') {
       await playDetailClip()
+      return
+    }
+    if (view === 'score') {
+      try {
+        await playScoreClip()
+      } catch (e) {
+        setError(e instanceof Error ? e.message : String(e))
+      }
       return
     }
     const state = useProjectStore.getState()
@@ -58,6 +101,7 @@ export function TransportBar() {
   }
 
   const handlePause = async () => {
+    if (view === 'performance') return
     const engine = getAudioEngine()
     const state = useProjectStore.getState()
     if (view === 'detail') {
@@ -67,6 +111,20 @@ export function TransportBar() {
         setPlaying(false)
       } else {
         await playDetailClip()
+      }
+      return
+    }
+    if (view === 'score') {
+      if (engine.isPlaying) {
+        await engine.pause()
+        setPaused(true)
+        setPlaying(false)
+      } else {
+        try {
+          await playScoreClip()
+        } catch (e) {
+          setError(e instanceof Error ? e.message : String(e))
+        }
       }
       return
     }
@@ -102,6 +160,11 @@ export function TransportBar() {
       seekDetailClip(0)
       return
     }
+    if (view === 'score') {
+      const ctx = scoreClipContext()
+      if (ctx) seekScoreClip(ctx.clip.startTime)
+      return
+    }
     state.setCurrentTime(0)
     state.setPaused(false)
     state.clearPlayStartMarker()
@@ -113,6 +176,11 @@ export function TransportBar() {
     if (view === 'detail') {
       const ctx = detailClipContext()
       if (ctx) seekDetailClip(ctx.clip.duration)
+      return
+    }
+    if (view === 'score') {
+      const ctx = scoreClipContext()
+      if (ctx) seekScoreClip(ctx.clip.startTime + ctx.clip.duration)
       return
     }
     let max = 0
@@ -134,6 +202,10 @@ export function TransportBar() {
     if (view === 'detail') {
       const ctx = detailClipContext()
       if (ctx) seekDetailClip(state.currentTime - ctx.clip.startTime + direction * delta)
+      return
+    }
+    if (view === 'score') {
+      seekScoreClip(state.currentTime + direction * delta)
       return
     }
     let maxEnd = 0
@@ -165,8 +237,9 @@ export function TransportBar() {
           const newId = `rec_${Date.now().toString(36)}`
           engine.setBuffer(newId, buffer, 'recording')
           const startSec = recStartRef.current
+          const clipName = '录音'
           const clip = {
-            ...createClip(armed.id, '录音', newId, buffer.duration, startSec),
+            ...createClip(armed.id, clipName, newId, buffer.duration, startSec),
             buffer,
             fadeIn: 0.01,
             fadeOut: 0.01,
@@ -187,6 +260,7 @@ export function TransportBar() {
       setRecorder(null)
       setRecording(false)
       setRecElapsed(0)
+      useRecordingPreviewStore.getState().clear()
       return
     }
 
@@ -197,16 +271,45 @@ export function TransportBar() {
       return
     }
 
+    let pendingRecorder: Recorder | null = null
     try {
+      setError(null)
       engine.stop()
       setPlaying(false)
       setPaused(false)
       const ctx = engine.ensureContext()
+      const deviceId = armed.inputDeviceId
+      const useLoopback = isLoopbackInputDeviceId(deviceId)
+      recordingDeviceRef.current = deviceId
+      recStartRef.current = state.currentTime
+      recTrimRef.current = 0
       const r = new Recorder()
-      await r.prepare({ context: ctx, onTick: setRecElapsed })
+      pendingRecorder = r
+      // 先触发输入授权/系统回环请求（保留点击手势），再等待 AudioContext 恢复
+      await r.prepare({
+        context: ctx,
+        onTick: (elapsed) => {
+          setRecElapsed(elapsed)
+          if (useLoopback) {
+            // 回环输入不播放工程，仍推进播放头/时间显示，提供实时录音反馈
+            useProjectStore.getState().setCurrentTime(recStartRef.current + elapsed)
+          }
+          useRecordingPreviewStore.getState().setElapsed(elapsed)
+        },
+        onPeak: (peak) => useRecordingPreviewStore.getState().pushPeak(peak),
+        deviceId,
+        channelCount: 2,
+      })
+      if (ctx.state === 'suspended') await ctx.resume()
       setRecorder(r)
       setRecording(true)
-      recStartRef.current = state.currentTime
+      useRecordingPreviewStore.getState().start(armed.id, recStartRef.current)
+
+      if (useLoopback) {
+        // Windows 回环虚拟输入：直接捕获系统输出，不播放预备拍/工程，避免把自身输出再录进去
+        r.startCapture()
+        return
+      }
 
       const beatsPerBar = Math.max(1, parseInt(state.project.timeSignature.split('/')[0] ?? '4', 10))
       const secPerBeat = 60 / Math.max(1, state.project.tempo)
@@ -238,9 +341,11 @@ export function TransportBar() {
           .catch((e) => setError(e instanceof Error ? e.message : String(e)))
       }, Math.max(50, (countInSec + 0.1) * 1000))
     } catch (e) {
+      if (pendingRecorder) void pendingRecorder.dispose()
       setError(e instanceof Error ? e.message : String(e))
       setRecording(false)
       setRecorder(null)
+      useRecordingPreviewStore.getState().clear()
     }
   }
 
@@ -251,8 +356,15 @@ export function TransportBar() {
     }
   }, [recorder])
 
+  // 仅在组件真正卸载时清理录音预览；不能在 recorder 状态切换时清，否则刚开始录音预览就被清空
+  useEffect(() => {
+    return () => {
+      useRecordingPreviewStore.getState().clear()
+    }
+  }, [])
+
   const detailClip =
-    view === 'detail'
+    view === 'detail' || view === 'score'
       ? useProjectStore.getState().project.clips.find((c) => c.id === currentClipId)
       : undefined
   const displayTime = detailClip
@@ -304,10 +416,22 @@ export function TransportBar() {
         <button
           className={`transport-btn rec ${isRecording ? 'on' : ''}`}
           onClick={handleRec}
-          title={isRecording ? `停止录音 ${recElapsed.toFixed(1)}s` : '录音'}
+          title={
+            isRecording
+              ? `停止录音 ${recElapsed.toFixed(1)}s`
+              : armedInputLabel
+                ? `开始录音（输入：${armedInputLabel}）`
+                : '录音（先在音频轨头按 R 预备并选择输入设备）'
+          }
+          data-record-input-device={isRecording ? recordingDeviceRef.current ?? '' : armedAudioTrack?.inputDeviceId ?? ''}
         >
           ●
         </button>
+        {isRecording && (
+          <span className="transport-rec-status" data-recording-indicator>
+            ● REC {recElapsed.toFixed(1)}s
+          </span>
+        )}
         {soloCount > 0 && (
           <button
             className="transport-btn solo-indicator"
@@ -320,10 +444,10 @@ export function TransportBar() {
       </div>
 
       <div className="transport-position">
-        <div className="bars" title={view === 'detail' ? '片段内时间' : '绝对时间'}>
+        <div className="bars" title={view === 'detail' || view === 'score' ? '片段内时间' : '绝对时间'}>
           {formatSeconds(displayTime)}
         </div>
-        <div className="seconds" title={view === 'detail' ? '片段内 小节 . 拍 . tick' : '小节 . 拍 . tick'}>
+        <div className="seconds" title={view === 'detail' || view === 'score' ? '片段内 小节 . 拍 . tick' : '小节 . 拍 . tick'}>
           {formatBarsBeats(displayTime, tempo, timeSig)}
         </div>
       </div>
@@ -334,14 +458,25 @@ export function TransportBar() {
         <input
           type="number"
           className="tempo-input"
-          value={tempo}
+          value={tempoDraft}
           min={20}
           max={300}
-          onChange={(e) => {
-            const v = Number(e.target.value)
-            if (Number.isFinite(v)) setProjectTempo(v)
+          onFocus={() => setTempoEditing(true)}
+          onChange={(e) => setTempoDraft(e.target.value)}
+          onBlur={() => {
+            setTempoEditing(false)
+            commitTempoDraft()
           }}
-          title="速度（BPM）"
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              e.currentTarget.blur()
+            } else if (e.key === 'Escape') {
+              setTempoDraft(String(useProjectStore.getState().project.tempo))
+              setTempoEditing(false)
+              e.currentTarget.blur()
+            }
+          }}
+          title="速度（BPM，20–300；可清空重输，回车/失焦生效，无效回退）"
         />
         <span>BPM</span>
       </label>
@@ -383,6 +518,15 @@ export function TransportBar() {
       <div className="view-switch">
         <button className={view === 'arrange' ? 'active' : ''} onClick={() => setView('arrange')}>
           编排
+        </button>
+        <button className={view === 'score' ? 'active' : ''} onClick={() => setView('score')}>
+          乐谱
+        </button>
+        <button
+          className={view === 'performance' ? 'active' : ''}
+          onClick={() => setView('performance')}
+        >
+          演奏
         </button>
         <button className={view === 'detail' ? 'active' : ''} onClick={() => setView('detail')}>
           编辑器

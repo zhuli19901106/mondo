@@ -2,6 +2,8 @@ import { useEffect, useRef } from 'react'
 import { TransportBar } from './components/TransportBar'
 import { ArrangeView } from './views/ArrangeView'
 import { DetailView } from './views/DetailView'
+import { ScoreWorkspace } from './components/score/ScoreWorkspace'
+import { PerformanceWorkspace } from './components/performance/PerformanceWorkspace'
 import { MediaBrowser } from './components/MediaBrowser'
 import { MenuBar } from './components/MenuBar'
 import { StatusBar } from './components/StatusBar'
@@ -20,6 +22,7 @@ import { EffectRack } from './components/EffectRack'
 import { TrackContextMenu } from './components/TrackHeader'
 import { HelpDialogs } from './components/HelpDialogs'
 import { InstrumentPickerHost } from './components/InstrumentPicker'
+import { TrackAutomationHost } from './components/performance/TrackAutomationHost'
 import { SamplerEditor } from './components/SamplerEditor'
 import { MixAnalysisDialog } from './components/MixAnalysisDialog'
 import { AssistantBall } from './components/AssistantBall'
@@ -181,6 +184,7 @@ export default function App() {
       <TrackContextMenu />
       <HelpDialogs />
       <InstrumentPickerHost />
+      <TrackAutomationHost />
       <SamplerEditor />
       <MixAnalysisDialog />
       <AssistantBall />
@@ -192,6 +196,20 @@ export default function App() {
 function ViewSwitch() {
   const view = useProjectStore((s) => s.ui.view)
 
+  if (view === 'performance') {
+    return (
+      <div className="view-container">
+        <PerformanceWorkspace />
+      </div>
+    )
+  }
+  if (view === 'score') {
+    return (
+      <div className="view-container">
+        <ScoreWorkspace />
+      </div>
+    )
+  }
   if (view === 'detail') {
     return (
       <div className="view-container">

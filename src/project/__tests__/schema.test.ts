@@ -104,6 +104,75 @@ describe('project schema', () => {
     expect(loaded.project.tracks[0]?.effects?.[0]?.params.lowGain).toBe(3)
   })
 
+  it('roundtrips seeds and chord track', () => {
+    const project = createProject()
+    project.seeds = [
+      {
+        id: 'seed_1',
+        name: '草稿 1',
+        duration: 1.4,
+        createdAt: 123,
+        notes: [createMidiNote(60, 0, 0.4), createMidiNote(64, 0.5, 0.4)],
+      },
+    ]
+    project.chords = [
+      { id: 'chord_1', startTime: 0, duration: 2.5, symbol: 'C' },
+      { id: 'chord_2', startTime: 2.5, duration: 2.5, symbol: 'Am7' },
+    ]
+    const persisted = toPersisted(project, {})
+    expect(persisted.seeds).toHaveLength(1)
+    expect(persisted.chords).toHaveLength(2)
+    const loaded = fromPersisted(persisted, {})
+    expect(loaded.project.seeds?.[0]?.name).toBe('草稿 1')
+    expect(loaded.project.seeds?.[0]?.notes.map((n) => n.pitch)).toEqual([60, 64])
+    expect(loaded.project.chords?.map((c) => c.symbol)).toEqual(['C', 'Am7'])
+  })
+
+  it('roundtrips track automation and migrates v8 to v9', () => {
+    const project = createProject()
+    const track = createTrack(0, 'midi', 'AutoTrack')
+    track.automation = [
+      {
+        parameter: 'volume',
+        points: [
+          { timeSec: 1, value: 0.8 },
+          { timeSec: 0, value: 0.4 },
+        ],
+      },
+      {
+        parameter: 'pan',
+        points: [{ timeSec: 0.5, value: 0.5 }],
+      },
+    ]
+    project.tracks.push(track)
+    const persisted = toPersisted(project, {})
+    expect(persisted.version).toBe(PROJECT_SCHEMA_VERSION)
+    expect(persisted.version).toBe(10)
+    expect(persisted.tracks[0]!.automation).toEqual([
+      {
+        parameter: 'volume',
+        points: [
+          { timeSec: 0, value: 0.4 },
+          { timeSec: 1, value: 0.8 },
+        ],
+      },
+      { parameter: 'pan', points: [{ timeSec: 0.5, value: 0.5 }] },
+    ])
+    const loaded = fromPersisted(persisted, {})
+    expect(loaded.project.tracks[0]?.automation).toEqual(persisted.tracks[0]!.automation)
+
+    // old v8 project without automation loads with undefined automation (no hidden fields)
+    const old = createProject()
+    const oldTrack = createTrack(0, 'audio', 'Old')
+    old.tracks.push(oldTrack)
+    const oldPersisted = toPersisted(old, {})
+    oldPersisted.version = 8
+    delete oldPersisted.tracks[0]!.automation
+    const migrated = fromPersisted(oldPersisted, {})
+    expect(migrated.project.tracks[0]?.automation).toBeUndefined()
+    expect(migrated.project.masterGain).toBe(1)
+  })
+
   it('migrates a v7 project to v8', () => {    const v7: PersistedProject = {
       version: 7,
       name: 'Old',
@@ -120,5 +189,27 @@ describe('project schema', () => {
     }
     const loaded = fromPersisted(v7, {})
     expect(loaded.project.masterGain).toBe(1)
+  })
+
+  it('roundtrips per-track audio input device and migrates v9 to v10', () => {
+    const project = createProject()
+    const track = createTrack(0, 'audio', 'Mic')
+    track.inputDeviceId = 'stereo-mix-device-id'
+    project.tracks.push(track)
+    const persisted = toPersisted(project, {})
+    expect(persisted.version).toBe(10)
+    expect(persisted.version).toBe(PROJECT_SCHEMA_VERSION)
+    expect(persisted.tracks[0]!.inputDeviceId).toBe('stereo-mix-device-id')
+    expect(fromPersisted(persisted, {}).project.tracks[0]?.inputDeviceId).toBe(
+      'stereo-mix-device-id',
+    )
+
+    const oldProject = createProject()
+    oldProject.tracks.push(createTrack(0, 'audio', 'Old Mic'))
+    const old = toPersisted(oldProject, {})
+    old.version = 9
+    delete old.tracks[0]!.inputDeviceId
+    const migrated = fromPersisted(old, {})
+    expect(migrated.project.tracks[0]?.inputDeviceId).toBeUndefined()
   })
 })

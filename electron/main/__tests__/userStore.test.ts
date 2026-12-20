@@ -36,6 +36,7 @@ describe('userStore (~/.mondo/state.json)', () => {
     expect(state.lastProjectPath).toBeNull()
     expect(state.window).toBeNull()
     expect(state.settings.restoreLastProject).toBe(true)
+    expect(state.settings.midiInputEnabled).toBe(true)
   })
 
   it('moves an existing project to the front instead of duplicating it', async () => {
@@ -77,18 +78,33 @@ describe('userStore (~/.mondo/state.json)', () => {
   it('persists last project, window state and settings and reloads them', async () => {
     await setLastProject('D:\\music\\Alpha')
     await setWindowState({ x: 10, y: 20, width: 1600, height: 900, maximized: false })
-    await setUserSettings({ restoreLastProject: false })
+    await setUserSettings({ restoreLastProject: false, midiInputEnabled: false })
 
     const raw = JSON.parse(await readFile(userStateFile(), 'utf8'))
     expect(raw.lastProjectPath).toBe('D:\\music\\Alpha')
     expect(raw.window.width).toBe(1600)
     expect(raw.settings.restoreLastProject).toBe(false)
+    expect(raw.settings.midiInputEnabled).toBe(false)
 
     _resetUserStoreForTests()
     const state = await getUserState()
     expect(state.lastProjectPath).toBe('D:\\music\\Alpha')
     expect(state.window).toMatchObject({ x: 10, y: 20, width: 1600, height: 900 })
     expect(state.settings.restoreLastProject).toBe(false)
+    expect(state.settings.midiInputEnabled).toBe(false)
+  })
+
+  it('defaults midiInputEnabled to true for old state files without the field', async () => {
+    const { writeFile } = await import('node:fs/promises')
+    await writeFile(
+      userStateFile(),
+      JSON.stringify({ version: 1, settings: { restoreLastProject: false } }),
+      'utf8',
+    )
+    _resetUserStoreForTests()
+    const state = await getUserState()
+    expect(state.settings.restoreLastProject).toBe(false)
+    expect(state.settings.midiInputEnabled).toBe(true)
   })
 
   it('clears recents without touching the last project', async () => {
@@ -109,5 +125,6 @@ describe('userStore (~/.mondo/state.json)', () => {
     warn.mockRestore()
     expect(state.recent).toEqual([])
     expect(state.settings.restoreLastProject).toBe(true)
+    expect(state.settings.midiInputEnabled).toBe(true)
   })
 })
