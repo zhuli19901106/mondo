@@ -11,6 +11,7 @@ import {
   type MetronomeAccent,
   type MetronomeSoundId,
 } from '../audio/Metronome'
+import { useModalFocus } from './useModalFocus'
 
 export function MetronomeDialog() {
   const [open, setOpen] = useState(false)
@@ -41,6 +42,8 @@ export function MetronomeDialog() {
       window.removeEventListener('keydown', onKey)
     }
   }, [open])
+
+  useModalFocus(open)
 
   if (!open) return null
 

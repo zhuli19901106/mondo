@@ -332,6 +332,7 @@ export class InputRouter {
    * 返回是否命中并发出自动化事件。
    */
   handleControlChange(controller: number, value: number, channel?: number): boolean {
+    this.runtime.setController?.(controller, value)
     const resolved = resolveControllerAutomation(
       this.controllerMappings,
       controller,
@@ -353,6 +354,11 @@ export class InputRouter {
   /** B4-3 MPE：成员通道独立音高弯音 -1..1（不改变全局弯音/录制音高）。 */
   setChannelPitchBend(channel: number, value: number): void {
     if (this.prepared) this.runtime.setChannelPitchBend?.(channel, value)
+  }
+
+  /** R0-BQ：外部 MIDI 通道压力转发给 SF2 默认调制器求值。 */
+  setChannelPressure(value: number): void {
+    this.runtime.setChannelPressure?.(value)
   }
 
   /** B4-3 MPE：关闭/切换时清除成员通道弯音（恢复仅全局弯音）。 */

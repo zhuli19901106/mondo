@@ -3,6 +3,7 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useProjectStore } from '../state/projectStore'
+import { requestConfirm } from '../state/confirmStore'
 import type { ProjectTreeEntry } from '../api/mondoApi'
 
 function formatSize(bytes: number): string {
@@ -115,7 +116,13 @@ export function WorkspaceTree() {
 
   const deleteEntry = async (entry: ProjectTreeEntry) => {
     setMenu(null)
-    const ok = window.confirm(`删除“${entry.name}”？\n只删除工程目录里的文件，不影响工程数据。`)
+    const ok = await requestConfirm({
+      title: '删除文件',
+      message: `删除“${entry.name}”？`,
+      detail: '只删除工程目录里的文件，不影响工程数据。',
+      confirmLabel: '删除',
+      danger: true,
+    })
     if (!ok) return
     const result = await window.mondo.deleteProjectEntry(entry.path)
     if (!result.ok) setError(result.error ?? '删除失败')

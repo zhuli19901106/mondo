@@ -6,12 +6,34 @@ import { Recorder } from '../audio/Recorder'
 import {
   audioInputDeviceLabel,
   isLoopbackInputDeviceId,
+  normalizeInputDeviceId,
 } from '../audio/audioInput'
 import { useAudioInputDevices } from '../audio/useAudioInputDevices'
 import { useRecordingPreviewStore } from '../state/recordingPreviewStore'
+import { useNotificationStore } from '../state/notificationStore'
+import { useAudioHardwareStore } from '../state/audioHardwareStore'
 import { detailClipContext, playDetailClip, seekDetailClip } from '../audio/detailTransport'
 import { playScoreClip, scoreClipContext, seekScoreClip } from '../audio/scoreTransport'
 import { createClip, TIME_SIGNATURES, KEY_ROOTS } from '../audio/Clip'
+
+interface RecordingSession {
+  recorder: Recorder
+  trackId: string
+  deviceId?: string
+  useLoopback: boolean
+  startTime: number
+  trimSec: number
+}
+
+async function disposeRecordingSessions(sessions: RecordingSession[]): Promise<void> {
+  for (const session of sessions) {
+    try {
+      await session.recorder.dispose()
+    } catch {
+      /* 释放单个录音器失败不影响其余轨与已生成的录音片段 */
+    }
+  }
+}
 
 // 录音实时反馈 + 每轨输入设备 + 可清空 BPM 输入
 export function TransportBar() {
@@ -37,8 +59,8 @@ export function TransportBar() {
   const unsoloAll = useProjectStore((s) => s.unsoloAll)
 
   const [error, setError] = useState<string | null>(null)
-  const [recorder, setRecorder] = useState<Recorder | null>(null)
   const [recElapsed, setRecElapsed] = useState(0)
+  const [monitorEnabled, setMonitorEnabled] = useState(false)
   const [tempoDraft, setTempoDraft] = useState(String(tempo))
   const [tempoEditing, setTempoEditing] = useState(false)
 
@@ -61,12 +83,15 @@ export function TransportBar() {
   const armedAudioTrack = useProjectStore((s) =>
     s.project.tracks.find((t) => t.kind === 'audio' && t.armed),
   )
+  const armedAudioTrackCount = useProjectStore(
+    (s) => s.project.tracks.filter((t) => t.kind === 'audio' && t.armed).length,
+  )
   const armedInputLabel = armedAudioTrack
     ? audioInputDeviceLabel(armedAudioTrack.inputDeviceId, inputDevices)
     : null
   const recordingDeviceRef = useRef<string | undefined>(undefined)
   const recStartRef = useRef(0)
-  const recTrimRef = useRef(0)
+  const sessionsRef = useRef<RecordingSession[]>([])
   const countInTimerRef = useRef<number | null>(null)
 
   const handlePlay = async () => {
@@ -219,6 +244,24 @@ export function TransportBar() {
     void getAudioEngine().seek(state.project.tracks, state.project.clips, target)
   }
 
+  const toggleMonitor = () => {
+    const next = !monitorEnabled
+    setMonitorEnabled(next)
+    for (const session of sessionsRef.current) {
+      session.recorder.setMonitoring(next)
+    }
+    const notify = useNotificationStore.getState().notify
+    if (next) {
+      notify({
+        kind: 'warning',
+        message: '输入监听已开启',
+        detail: '建议佩戴耳机；外放可能导致啸叫/反馈（系统回环输入不启用监听）。',
+      })
+    } else {
+      notify({ kind: 'info', message: '输入监听已关闭' })
+    }
+  }
+
   const handleRec = async () => {
     const engine = getAudioEngine()
     if (isRecording) {
@@ -226,38 +269,38 @@ export function TransportBar() {
         window.clearTimeout(countInTimerRef.current)
         countInTimerRef.current = null
       }
+      const sessions = sessionsRef.current
+      sessionsRef.current = []
+      const createdClips: ReturnType<typeof createClip>[] = []
       try {
-        const raw = recorder ? await recorder.stop() : null
-        const buffer = raw ? trimRecordedBuffer(raw, recTrimRef.current) : null
-        const state = useProjectStore.getState()
-        const armed =
-          state.project.tracks.find((t) => t.kind === 'audio' && t.armed) ??
-          state.project.tracks.find((t) => t.kind === 'audio')
-        if (buffer && armed) {
-          const newId = `rec_${Date.now().toString(36)}`
+        let clipIndex = 0
+        for (const session of sessions) {
+          const raw = await session.recorder.stop()
+          const buffer = raw ? trimRecordedBuffer(raw, session.trimSec) : null
+          if (!buffer) continue
+          const newId = `rec_${Date.now().toString(36)}_${clipIndex++}`
           engine.setBuffer(newId, buffer, 'recording')
-          const startSec = recStartRef.current
-          const clipName = '录音'
-          const clip = {
-            ...createClip(armed.id, clipName, newId, buffer.duration, startSec),
+          createdClips.push({
+            ...createClip(session.trackId, '录音', newId, buffer.duration, session.startTime),
             buffer,
             fadeIn: 0.01,
             fadeOut: 0.01,
-          }
+          })
+        }
+        if (createdClips.length > 0) {
           useProjectStore.setState((s) => ({
-            project: { ...s.project, clips: [...s.project.clips, clip] },
+            project: { ...s.project, clips: [...s.project.clips, ...createdClips] },
           }))
-          useProjectStore.getState().selectClip(clip.id)
+          useProjectStore.getState().selectClip(createdClips[0]!.id)
           useProjectStore.getState().commit('recording')
         }
-        if (recorder) await recorder.dispose()
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e))
       }
+      await disposeRecordingSessions(sessions)
       engine.stop()
       setPlaying(false)
       setPaused(false)
-      setRecorder(null)
       setRecording(false)
       setRecElapsed(0)
       useRecordingPreviewStore.getState().clear()
@@ -265,49 +308,97 @@ export function TransportBar() {
     }
 
     const state = useProjectStore.getState()
-    const armed = state.project.tracks.find((t) => t.kind === 'audio' && t.armed)
-    if (!armed) {
+    const armedTracks = state.project.tracks.filter((t) => t.kind === 'audio' && t.armed)
+    if (armedTracks.length === 0) {
       setError('请先在轨道头按 R 给一条音频轨录音预备')
       return
     }
 
-    let pendingRecorder: Recorder | null = null
+    const pending: RecordingSession[] = []
     try {
       setError(null)
+      setRecElapsed(0)
+      useRecordingPreviewStore.getState().clear()
       engine.stop()
       setPlaying(false)
       setPaused(false)
       const ctx = engine.ensureContext()
-      const deviceId = armed.inputDeviceId
-      const useLoopback = isLoopbackInputDeviceId(deviceId)
-      recordingDeviceRef.current = deviceId
-      recStartRef.current = state.currentTime
-      recTrimRef.current = 0
-      const r = new Recorder()
-      pendingRecorder = r
-      // 先触发输入授权/系统回环请求（保留点击手势），再等待 AudioContext 恢复
-      await r.prepare({
-        context: ctx,
-        onTick: (elapsed) => {
-          setRecElapsed(elapsed)
-          if (useLoopback) {
-            // 回环输入不播放工程，仍推进播放头/时间显示，提供实时录音反馈
-            useProjectStore.getState().setCurrentTime(recStartRef.current + elapsed)
-          }
-          useRecordingPreviewStore.getState().setElapsed(elapsed)
-        },
-        onPeak: (peak) => useRecordingPreviewStore.getState().pushPeak(peak),
-        deviceId,
-        channelCount: 2,
+      let hw = useAudioHardwareStore.getState()
+      if (!hw.loaded) {
+        try {
+          const user = await window.mondo.getUserState()
+          hw.applySettings(user.settings)
+          hw = useAudioHardwareStore.getState()
+        } catch {
+          // 用户状态读取失败时使用当前内存偏好（空禁用列表 + 系统默认输入）
+        }
+      }
+      if (
+        armedTracks.some(
+          (track) =>
+            track.inputDeviceId && hw.disabledInputIds.includes(track.inputDeviceId),
+        )
+      ) {
+        setError('所选录音输入设备已在首选项音频硬件页禁用，请改用其他输入或重新启用')
+        setRecording(false)
+        return
+      }
+      const defaultInputId =
+        hw.inputDeviceId && !hw.disabledInputIds.includes(hw.inputDeviceId)
+          ? hw.inputDeviceId
+          : null
+      const startTime = state.currentTime
+      recStartRef.current = startTime
+      const inputs = armedTracks.map((track) => {
+        const deviceId = track.inputDeviceId ?? normalizeInputDeviceId(defaultInputId)
+        return {
+          track,
+          deviceId,
+          useLoopback: isLoopbackInputDeviceId(deviceId),
+        }
       })
+      recordingDeviceRef.current = inputs.map((item) => item.deviceId ?? 'default').join(',')
+      // 并发准备所有已预备轨（保留点击手势；同一 AudioContext 复用一次 worklet 模块注册）
+      await Promise.all(
+        inputs.map(async ({ track, deviceId, useLoopback }) => {
+          const recorder = new Recorder()
+          const session: RecordingSession = {
+            recorder,
+            trackId: track.id,
+            deviceId,
+            useLoopback,
+            startTime,
+            trimSec: 0,
+          }
+          pending.push(session)
+          await recorder.prepare({
+            context: ctx,
+            onTick: (elapsed) => {
+              // 计时文本保留 10Hz 刷新；多轨取最大已录时长
+              setRecElapsed((prev) => (elapsed > prev ? elapsed : prev))
+            },
+            onBlock: (elapsed, peak) => {
+              if (useLoopback) {
+                // 回环输入不播放工程：播放头/时间显示也只在录音块完成时推进
+                useProjectStore.getState().setCurrentTime(startTime + elapsed)
+              }
+              useRecordingPreviewStore.getState().commitBlock(track.id, elapsed, peak)
+            },
+            monitor: monitorEnabled && !useLoopback,
+            channelMap: hw.inputChannelMap,
+            deviceId,
+            channelCount: 2,
+          })
+          useRecordingPreviewStore.getState().start(track.id, startTime)
+        }),
+      )
       if (ctx.state === 'suspended') await ctx.resume()
-      setRecorder(r)
+      sessionsRef.current = pending
       setRecording(true)
-      useRecordingPreviewStore.getState().start(armed.id, recStartRef.current)
 
-      if (useLoopback) {
-        // Windows 回环虚拟输入：直接捕获系统输出，不播放预备拍/工程，避免把自身输出再录进去
-        r.startCapture()
+      if (inputs.every((item) => item.useLoopback)) {
+        // 全为 Windows 回环虚拟输入：直接同时捕获系统输出，不播放预备拍/工程
+        for (const session of pending) session.recorder.startCapture()
         return
       }
 
@@ -318,47 +409,50 @@ export function TransportBar() {
       for (let i = 0; i < beatsPerBar; i++) {
         engine.playClickAt(clickAt + i * secPerBeat, i === 0)
       }
+      const playProject = inputs.every((item) => !item.useLoopback)
 
       countInTimerRef.current = window.setTimeout(() => {
         countInTimerRef.current = null
-        r.startCapture()
-        const captureStart = r.captureStartCtxTime
+        for (const session of pending) session.recorder.startCapture()
+        if (!playProject) return
         const s = useProjectStore.getState()
         void engine
-          .play(s.project.tracks, s.project.clips, recStartRef.current, {
+          .play(s.project.tracks, s.project.clips, startTime, {
             tempoBpm: s.project.tempo,
             timeSig: s.project.timeSignature,
             loopStart: null,
             loopEnd: null,
           })
           .then(() => {
-            recTrimRef.current = Math.max(
-              0,
-              engine.getScheduledStartCtxTime() - captureStart,
-            )
+            const scheduledAt = engine.getScheduledStartCtxTime()
+            for (const session of pending) {
+              session.trimSec = Math.max(
+                0,
+                scheduledAt - session.recorder.captureStartCtxTime,
+              )
+            }
             useProjectStore.getState().setPlaying(true)
           })
           .catch((e) => setError(e instanceof Error ? e.message : String(e)))
       }, Math.max(50, (countInSec + 0.1) * 1000))
     } catch (e) {
-      if (pendingRecorder) void pendingRecorder.dispose()
+      await disposeRecordingSessions(pending)
+      sessionsRef.current = []
+      useRecordingPreviewStore.getState().clear()
       setError(e instanceof Error ? e.message : String(e))
       setRecording(false)
-      setRecorder(null)
-      useRecordingPreviewStore.getState().clear()
     }
   }
 
   useEffect(() => {
     return () => {
-      if (countInTimerRef.current !== null) window.clearTimeout(countInTimerRef.current)
-      if (recorder) void recorder.dispose()
-    }
-  }, [recorder])
-
-  // 仅在组件真正卸载时清理录音预览；不能在 recorder 状态切换时清，否则刚开始录音预览就被清空
-  useEffect(() => {
-    return () => {
+      if (countInTimerRef.current !== null) {
+        window.clearTimeout(countInTimerRef.current)
+        countInTimerRef.current = null
+      }
+      const sessions = sessionsRef.current
+      sessionsRef.current = []
+      void disposeRecordingSessions(sessions)
       useRecordingPreviewStore.getState().clear()
     }
   }, [])
@@ -418,18 +512,33 @@ export function TransportBar() {
           onClick={handleRec}
           title={
             isRecording
-              ? `停止录音 ${recElapsed.toFixed(1)}s`
-              : armedInputLabel
-                ? `开始录音（输入：${armedInputLabel}）`
+              ? `停止录音 ${recElapsed.toFixed(1)}s${armedAudioTrackCount > 1 ? `（${armedAudioTrackCount} 条音频轨）` : ''}`
+              : armedAudioTrackCount > 0
+                ? `开始录音（${armedAudioTrackCount > 1 ? `${armedAudioTrackCount} 条音频轨` : `输入：${armedInputLabel}`}）`
                 : '录音（先在音频轨头按 R 预备并选择输入设备）'
           }
           data-record-input-device={isRecording ? recordingDeviceRef.current ?? '' : armedAudioTrack?.inputDeviceId ?? ''}
+          data-record-track-count={armedAudioTrackCount}
         >
           ●
+        </button>
+        <button
+          className={`transport-btn input-monitor ${monitorEnabled ? 'on' : ''}`}
+          onClick={toggleMonitor}
+          aria-pressed={monitorEnabled}
+          title={
+            monitorEnabled
+              ? '关闭输入监听（当前开启；建议佩戴耳机，外放可能啸叫）'
+              : '开启输入监听（将麦克风等输入直通输出；外放可能啸叫，建议耳机）'
+          }
+          data-input-monitor={monitorEnabled ? 'on' : 'off'}
+        >
+          监听
         </button>
         {isRecording && (
           <span className="transport-rec-status" data-recording-indicator>
             ● REC {recElapsed.toFixed(1)}s
+            {armedAudioTrackCount > 1 ? ` · ${armedAudioTrackCount} 轨` : ''}
           </span>
         )}
         {soloCount > 0 && (

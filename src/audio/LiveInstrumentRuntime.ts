@@ -5,10 +5,17 @@ import type { SamplerSettings } from './Clip'
 import { triggerDrumNote } from './DrumSynth'
 import {
   samplerCutoffHz,
+  samplerKeyInRange,
   samplerPeakGain,
   samplerPlaybackRate,
 } from './Sampler'
-import type { SoundFont } from './SoundFontLoader'
+import { selectSf2Zones, type SoundFont } from './SoundFontLoader'
+import {
+  applySoundFontModulators,
+  mergeSoundFontModulators,
+  sf2FilterCutoffHz,
+  sf2FilterQ,
+} from './soundFontModulators'
 import {
   DEFAULT_SYNTH,
   midiNoteToFreq,
@@ -37,6 +44,10 @@ export interface LiveRuntimeLike {
   setChannelPitchBend?(channel: number, value: number): void
   /** B4-3 MPE：清空全部成员通道弯音并恢复仅全局弯音 */
   clearChannelPitchBends?(): void
+  /** R0-BQ：SF2 默认 CC 调制器输入（CC1/CC7/CC10/CC11 等） */
+  setController?(controller: number, value: number): void
+  /** R0-BQ：SF2 默认通道压力调制器输入（0..127） */
+  setChannelPressure?(value: number): void
   noteOn(pitch: number, velocity: number, when?: number, channel?: number): void
   noteOff(pitch: number, when?: number, channel?: number): void
   triggerOnce(pitch: number, velocity: number, durationSec?: number): void
@@ -91,6 +102,8 @@ export class LiveInstrumentRuntime implements LiveRuntimeLike {
   private sustainDown = false
   private pitchBend = 0
   private channelBends = new Map<number, number>()
+  private controllers = new Map<number, number>()
+  private channelPressure: number | null = null
   private volume = 0.8
   private nextVoiceId = 1
 
@@ -180,6 +193,18 @@ export class LiveInstrumentRuntime implements LiveRuntimeLike {
     if (this.channelBends.size === 0) return
     this.channelBends.clear()
     this.applyVoiceBends()
+  }
+
+  setController(controller: number, value: number): void {
+    if (!Number.isInteger(controller) || controller < 0 || controller > 127) return
+    this.controllers.set(
+      controller,
+      Number.isFinite(value) ? clamp(Math.round(value), 0, 127) : 0,
+    )
+  }
+
+  setChannelPressure(value: number): void {
+    this.channelPressure = Number.isFinite(value) ? clamp(Math.round(value), 0, 127) : 0
   }
 
   private applyVoiceBends(): void {
@@ -313,6 +338,8 @@ export class LiveInstrumentRuntime implements LiveRuntimeLike {
     this.output = null
     this.ctx = null
     this.dest = null
+    this.controllers.clear()
+    this.channelPressure = null
   }
 
   // ===== 各音源 voice 构造 =====
@@ -333,6 +360,7 @@ export class LiveInstrumentRuntime implements LiveRuntimeLike {
       this.config.samplerSettings &&
       this.config.sampleBuffer
     ) {
+      if (!samplerKeyInRange(this.config.samplerSettings, pitch)) return null
       return this.buildSamplerVoice(
         this.config.samplerSettings,
         this.config.sampleBuffer,
@@ -566,22 +594,198 @@ export class LiveInstrumentRuntime implements LiveRuntimeLike {
     const output = this.output!
     const presetInfo = sf.findByProgram(program)
     if (!presetInfo) return null
-    const sample = sf.samples[presetInfo.sampleIndex]
-    if (!sample) return null
+    // R0-AH：实时 voice 按 pitch/velocity 触发全部匹配 zone，并合并为一个 LiveVoice
+    // （统一释放/弯音/抢占计数；多个重叠 zone 可同时叠加发声）。
+    const zones = selectSf2Zones(presetInfo, pitch, velocity)
+    if (zones.length === 0) return null
     const releaseTime = 0.06
-    const source = ctx.createBufferSource()
-    source.buffer = sample.buffer
-    source.playbackRate.value = Math.pow(
-      2,
-      (pitch + this.pitchBend * 2 - presetInfo.rootKey) / 12,
-    )
-    const gain = ctx.createGain()
     const peak = clamp(velocity / 127, 0, 1)
-    gain.gain.setValueAtTime(0, when)
-    gain.gain.linearRampToValueAtTime(peak, when + 0.005)
-    source.connect(gain)
-    gain.connect(output)
-    source.start(when)
+    const layers: Array<{
+      source: AudioBufferSourceNode
+      filter: BiquadFilterNode | null
+      gain: GainNode
+      panner: StereoPannerNode | null
+      zoneRootKey: number
+      pitchOffset: number
+      lfoOscs: OscillatorNode[]
+      modEnvSource: ConstantSourceNode | null
+      releaseSec: number
+      modGains: GainNode[]
+    }> = []
+    for (const zone of zones) {
+      const sample = sf.samples[zone.sampleIndex]
+      if (!sample) continue
+      const ccValues: Record<number, number> = {}
+      for (const [controller, value] of this.controllers) ccValues[controller] = value
+      const modulation = applySoundFontModulators(
+        mergeSoundFontModulators(presetInfo.modulators, zone.modulators),
+        {
+          velocity,
+          key: pitch,
+          cc: ccValues,
+          channelPressure: this.channelPressure ?? undefined,
+        },
+        {
+          attenuationCb: zone.attenuationCb ?? 0,
+          pan: zone.pan ?? 0,
+          filterFcCents: zone.filterFcCents ?? 13500,
+          filterQCb: zone.filterQCb ?? 0,
+          vibLfoToPitchCents: zone.vibLfo?.toPitchCents ?? 0,
+        },
+      )
+      const pitchOffset = modulation.coarseTuneSemitones + modulation.fineTuneCents / 100
+      const source = ctx.createBufferSource()
+      source.buffer = sample.buffer
+      source.playbackRate.value = Math.pow(
+        2,
+        (pitch + this.pitchBend * 2 - zone.rootKey + pitchOffset) / 12,
+      )
+      if (sample.loop && sample.loopEnd > sample.loopStart && sample.sampleRate > 0) {
+        source.loop = true
+        source.loopStart = sample.loopStart / sample.sampleRate
+        source.loopEnd = sample.loopEnd / sample.sampleRate
+      }
+      // R0-BH：igen 48 衰减与 igen 17 pan；R0-BL：叠加 pmod/imod 调制后的衰减/声像/音高
+      const attenuationGain = modulation.attenuationCb
+        ? Math.pow(10, -modulation.attenuationCb / 200)
+        : 1
+      const zonePeak = peak * attenuationGain
+      const gain = ctx.createGain()
+      gain.gain.setValueAtTime(0, when)
+      gain.gain.linearRampToValueAtTime(zonePeak, when + 0.005)
+      let panner: StereoPannerNode | null = null
+      if (modulation.pan !== 0) {
+        panner = ctx.createStereoPanner()
+        panner.pan.value = Math.max(-1, Math.min(1, modulation.pan / 500))
+      }
+      let filter: BiquadFilterNode | null = null
+      const hasFilterMod =
+        Math.abs(zone.modLfo?.toFilterFcCents ?? 0) > 1e-6 ||
+        Math.abs(zone.modEnv?.toFilterFcCents ?? 0) > 1e-6
+      if (
+        !(
+          modulation.filterFcCents >= 13400 &&
+          modulation.filterQCb <= 0 &&
+          !hasFilterMod
+        )
+      ) {
+        filter = ctx.createBiquadFilter()
+        filter.type = 'lowpass'
+        const nyquistLimit = Math.max(20, ctx.sampleRate * 0.49)
+        filter.frequency.value = Math.max(
+          20,
+          Math.min(nyquistLimit, sf2FilterCutoffHz(modulation.filterFcCents)),
+        )
+        filter.Q.value = sf2FilterQ(modulation.filterQCb)
+        source.connect(filter)
+        filter.connect(gain)
+      } else {
+        source.connect(gain)
+      }
+      if (panner) {
+        gain.connect(panner)
+        panner.connect(output)
+      } else {
+        gain.connect(output)
+      }
+
+      // R0-BQ：实时 ModLFO / VibLFO（Oscillator→depth Gain→detune；delay 通过 Gain 0→depth）
+      const lfoOscs: OscillatorNode[] = []
+      const modGains: GainNode[] = []
+      const attachLiveLfo = (
+        freqHz: number,
+        delaySec: number,
+        targets: Array<{ param: AudioParam; depth: number }>,
+      ) => {
+        const active = targets.filter((target) => Math.abs(target.depth) > 1e-6)
+        if (active.length === 0) return
+        const osc = ctx.createOscillator()
+        osc.type = 'sine'
+        osc.frequency.value = Math.max(0.01, Math.min(100, freqHz))
+        osc.start(when)
+        lfoOscs.push(osc)
+        const delay = Math.max(0, Number.isFinite(delaySec) ? delaySec : 0)
+        for (const target of active) {
+          const depthGain = ctx.createGain()
+          if (delay > 0) {
+            depthGain.gain.setValueAtTime(0, when)
+            depthGain.gain.setValueAtTime(target.depth, when + delay)
+          } else {
+            depthGain.gain.value = target.depth
+          }
+          osc.connect(depthGain)
+          depthGain.connect(target.param)
+          modGains.push(depthGain)
+        }
+      }
+      if (zone.modLfo) {
+        const targets: Array<{ param: AudioParam; depth: number }> = [
+          { param: source.detune, depth: zone.modLfo.toPitchCents },
+        ]
+        if (filter) {
+          targets.push({ param: filter.detune, depth: zone.modLfo.toFilterFcCents })
+        }
+        attachLiveLfo(zone.modLfo.freqHz, zone.modLfo.delaySec, targets)
+      }
+      if (zone.vibLfo || Math.abs(modulation.vibLfoToPitchCents) > 1e-6) {
+        const vibFreq = zone.vibLfo?.freqHz ?? 8.176
+        const vibDelay = zone.vibLfo?.delaySec ?? 0
+        attachLiveLfo(vibFreq, vibDelay, [
+          { param: source.detune, depth: modulation.vibLfoToPitchCents },
+        ])
+      }
+      let modEnvSource: ConstantSourceNode | null = null
+      let releaseSec = 0.06
+      if (
+        zone.modEnv &&
+        (Math.abs(zone.modEnv.toPitchCents) > 1e-6 ||
+          Math.abs(zone.modEnv.toFilterFcCents) > 1e-6)
+      ) {
+        const env = zone.modEnv
+        releaseSec = Math.max(0.01, env.releaseSec)
+        modEnvSource = ctx.createConstantSource()
+        const offset = modEnvSource.offset
+        offset.value = 0
+        const delayEnd = when + Math.max(0, env.delaySec)
+        offset.setValueAtTime(0, when)
+        offset.setValueAtTime(0, delayEnd)
+        const attackEnd = delayEnd + Math.max(0.001, env.attackSec)
+        offset.linearRampToValueAtTime(1, attackEnd)
+        const holdEnd = attackEnd + Math.max(0, env.holdSec)
+        offset.setValueAtTime(1, holdEnd)
+        const decayEnd = holdEnd + Math.max(0.001, env.decaySec)
+        offset.linearRampToValueAtTime(clamp(env.sustain, 0, 1), decayEnd)
+        modEnvSource.start(when)
+        if (Math.abs(env.toPitchCents) > 1e-6) {
+          const depthGain = ctx.createGain()
+          depthGain.gain.value = env.toPitchCents
+          modEnvSource.connect(depthGain)
+          depthGain.connect(source.detune)
+          modGains.push(depthGain)
+        }
+        if (filter && Math.abs(env.toFilterFcCents) > 1e-6) {
+          const depthGain = ctx.createGain()
+          depthGain.gain.value = env.toFilterFcCents
+          modEnvSource.connect(depthGain)
+          depthGain.connect(filter.detune)
+          modGains.push(depthGain)
+        }
+      }
+      source.start(when)
+      layers.push({
+        source,
+        filter,
+        gain,
+        panner,
+        zoneRootKey: zone.rootKey,
+        pitchOffset,
+        lfoOscs,
+        modEnvSource,
+        releaseSec,
+        modGains,
+      })
+    }
+    if (layers.length === 0) return null
 
     let cleaned = false
     let voice: LiveVoice | null = null
@@ -592,17 +796,65 @@ export class LiveInstrumentRuntime implements LiveRuntimeLike {
         voice.active = false
         this.removeVoice(voice)
       }
-      try {
-        source.disconnect()
-      } catch {
-        /* ignore */
-      }
-      try {
-        gain.disconnect()
-      } catch {
-        /* ignore */
+      for (const layer of layers) {
+        for (const lfo of layer.lfoOscs) {
+          try {
+            lfo.stop()
+          } catch {
+            /* ignore */
+          }
+          try {
+            lfo.disconnect()
+          } catch {
+            /* ignore */
+          }
+        }
+        if (layer.modEnvSource) {
+          try {
+            layer.modEnvSource.stop()
+          } catch {
+            /* ignore */
+          }
+          try {
+            layer.modEnvSource.disconnect()
+          } catch {
+            /* ignore */
+          }
+        }
+        for (const modGain of layer.modGains) {
+          try {
+            modGain.disconnect()
+          } catch {
+            /* ignore */
+          }
+        }
+        try {
+          layer.source.disconnect()
+        } catch {
+          /* ignore */
+        }
+        if (layer.filter) {
+          try {
+            layer.filter.disconnect()
+          } catch {
+            /* ignore */
+          }
+        }
+        try {
+          layer.gain.disconnect()
+        } catch {
+          /* ignore */
+        }
+        if (layer.panner) {
+          try {
+            layer.panner.disconnect()
+          } catch {
+            /* ignore */
+          }
+        }
       }
     }
+    for (const layer of layers) layer.source.onended = cleanup
     voice = {
       id: this.nextVoiceId++,
       pitch,
@@ -615,37 +867,66 @@ export class LiveInstrumentRuntime implements LiveRuntimeLike {
         if (!voice || !voice.active) return
         voice.active = false
         const t = Math.max(ctx.currentTime, releaseAt)
-        safeCancelAndHold(gain.gain, t)
-        try {
-          gain.gain.linearRampToValueAtTime(0.0001, t + releaseTime)
-        } catch {
-          /* ignore */
-        }
-        try {
-          source.stop(t + releaseTime + 0.03)
-        } catch {
-          /* ignore */
+        for (const layer of layers) {
+          safeCancelAndHold(layer.gain.gain, t)
+          try {
+            layer.gain.gain.linearRampToValueAtTime(0.0001, t + releaseTime)
+          } catch {
+            /* ignore */
+          }
+          if (layer.modEnvSource) {
+            const envRelease = Math.max(layer.releaseSec, releaseTime)
+            safeCancelAndHold(layer.modEnvSource.offset, t)
+            try {
+              layer.modEnvSource.offset.linearRampToValueAtTime(0, t + envRelease)
+            } catch {
+              /* ignore */
+            }
+            try {
+              layer.modEnvSource.stop(t + envRelease + 0.03)
+            } catch {
+              /* ignore */
+            }
+          }
+          for (const lfo of layer.lfoOscs) {
+            try {
+              lfo.stop(t + releaseTime + 0.05)
+            } catch {
+              /* ignore */
+            }
+          }
+          try {
+            layer.source.stop(t + releaseTime + 0.03)
+          } catch {
+            /* ignore */
+          }
         }
       },
       setBend: (bendSemitones: number) => {
-        const rate = Math.pow(2, (pitch + bendSemitones - presetInfo.rootKey) / 12)
-        try {
-          source.playbackRate.setTargetAtTime(rate, ctx.currentTime, 0.01)
-        } catch {
-          source.playbackRate.value = rate
+        for (const layer of layers) {
+          const rate = Math.pow(
+            2,
+            (pitch + bendSemitones - layer.zoneRootKey + layer.pitchOffset) / 12,
+          )
+          try {
+            layer.source.playbackRate.setTargetAtTime(rate, ctx.currentTime, 0.01)
+          } catch {
+            layer.source.playbackRate.value = rate
+          }
         }
       },
       kill: () => {
         if (voice) voice.active = false
-        try {
-          source.stop()
-        } catch {
-          /* ignore */
+        for (const layer of layers) {
+          try {
+            layer.source.stop()
+          } catch {
+            /* ignore */
+          }
         }
         cleanup()
       },
     }
-    source.onended = cleanup
     return voice
   }
 }

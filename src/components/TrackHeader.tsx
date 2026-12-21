@@ -1,13 +1,15 @@
 // Track Header v2 —— L6 重做：kind 徽章 + M/S/R + Gain dB (双击输入) + Pan 旋钮 + 右键菜单
 // 替换原 ArrangeView 里的 inline TrackHeader
 
-import { useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useRef, useState } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import { useProjectStore } from '../state/projectStore'
 import { TRACK_COLORS, isAudioClip } from '../audio/Clip'
 import { LevelMeter } from './LevelMeter'
 import { ValueKnob } from './ValueKnob'
 import { audioInputDeviceLabel } from '../audio/audioInput'
 import { useAudioInputDevices } from '../audio/useAudioInputDevices'
+import { useAudioHardwareStore } from '../state/audioHardwareStore'
 import { commandBus } from '../commands/bus'
 import { CMD } from '../commands/ids'
 
@@ -24,18 +26,6 @@ const FAVORITE_CANDIDATES = [
   'view:showHeaderDetails',
 ] as const
 
-const FAVORITE_LABELS: Record<string, string> = {
-  'view:zoomIn': '放大',
-  'view:zoomOut': '缩小',
-  'view:zoomFit': '缩放到全曲',
-  'view:zoomSelection': '缩放到选区',
-  'view:snapGrid': '吸附到网格',
-  'view:snapClipEdges': '吸附到片段边缘',
-  'view:snapPlayhead': '吸附到播放头',
-  'view:showTimeRuler': '显示时间标尺',
-  'view:showHeaderDetails': '显示轨道头详情',
-}
-
 function linearToDb(linear: number): number {
   if (linear <= 0) return -Infinity
   return 20 * Math.log10(linear)
@@ -46,24 +36,46 @@ function panLabel(pan: number): string {
   return `R${Math.round(pan * 100)}`
 }
 
-export function TrackHeader({ trackId }: { trackId: string }) {
-  const track = useProjectStore((s) => s.project.tracks.find((t) => t.id === trackId))
-  const toggleMute = useProjectStore((s) => s.toggleMute)
-  const toggleSolo = useProjectStore((s) => s.toggleSolo)
-  const setTrackGain = useProjectStore((s) => s.setTrackGain)
-  const setTrackPan = useProjectStore((s) => s.setTrackPan)
-  const setTrackArmed = useProjectStore((s) => s.setTrackArmed)
-  const setTrackInputDevice = useProjectStore((s) => s.setTrackInputDevice)
-  const isRecording = useProjectStore((s) => s.isRecording)
+export const TrackHeader = memo(function TrackHeader({ trackId }: { trackId: string }) {
+  // 合并 selector：24 条轨道头若各挂 16 个订阅，缩放等无关 store 更新仍会触发大量 getSnapshot 检查
+  const {
+    track,
+    toggleMute,
+    toggleSolo,
+    setTrackGain,
+    setTrackPan,
+    setTrackArmed,
+    setTrackInputDevice,
+    isRecording,
+    removeTrack,
+    renameTrack,
+    toggleClipLock,
+    currentClipId,
+    showHeaderDetails,
+    trackHeight,
+    currentTrackId,
+    selectTrack,
+  } = useProjectStore(
+    useShallow((s) => ({
+      track: s.project.tracks.find((t) => t.id === trackId),
+      toggleMute: s.toggleMute,
+      toggleSolo: s.toggleSolo,
+      setTrackGain: s.setTrackGain,
+      setTrackPan: s.setTrackPan,
+      setTrackArmed: s.setTrackArmed,
+      setTrackInputDevice: s.setTrackInputDevice,
+      isRecording: s.isRecording,
+      removeTrack: s.removeTrack,
+      renameTrack: s.renameTrack,
+      toggleClipLock: s.toggleClipLock,
+      currentClipId: s.currentClipId,
+      showHeaderDetails: s.ui.showHeaderDetails,
+      trackHeight: s.ui.trackHeight,
+      currentTrackId: s.currentTrackId,
+      selectTrack: s.selectTrack,
+    })),
+  )
   const inputDevices = useAudioInputDevices()
-  const removeTrack = useProjectStore((s) => s.removeTrack)
-  const renameTrack = useProjectStore((s) => s.renameTrack)
-  const toggleClipLock = useProjectStore((s) => s.toggleClipLock)
-  const currentClipId = useProjectStore((s) => s.currentClipId)
-  const showHeaderDetails = useProjectStore((s) => s.ui.showHeaderDetails)
-  const trackHeight = useProjectStore((s) => s.ui.trackHeight)
-  const currentTrackId = useProjectStore((s) => s.currentTrackId)
-  const selectTrack = useProjectStore((s) => s.selectTrack)
 
   const [editingName, setEditingName] = useState(false)
   const [nameDraft, setNameDraft] = useState('')
@@ -81,8 +93,15 @@ export function TrackHeader({ trackId }: { trackId: string }) {
   const currentClip = useProjectStore.getState().project.clips.find((c) => c.id === currentClipId)
   const showArm = track.kind === 'audio'
   const selectedInputId = track.inputDeviceId ?? ''
+  const disabledInputIds = useAudioHardwareStore((s) => s.disabledInputIds)
+  const selectedInputDisabled =
+    !!selectedInputId && disabledInputIds.includes(selectedInputId)
   const selectedInputAvailable =
-    !selectedInputId || inputDevices.some((device) => device.deviceId === selectedInputId)
+    !selectedInputId ||
+    (!selectedInputDisabled && inputDevices.some((device) => device.deviceId === selectedInputId))
+  const enabledInputs = inputDevices.filter(
+    (device) => !disabledInputIds.includes(device.deviceId),
+  )
 
   return (
     <div
@@ -138,7 +157,13 @@ export function TrackHeader({ trackId }: { trackId: string }) {
         {showArm && (
           <button
             className={`mini-btn r ${armed ? 'active' : ''}`}
-            title={isRecording ? '录音中不可更改预备状态' : '录音预备（R）'}
+            title={
+              isRecording
+                ? '录音中不可更改预备状态'
+                : armed
+                  ? '取消录音预备（R）· 可同时预备多条音频轨'
+                  : '录音预备（R）· 可同时预备多条音频轨'
+            }
             disabled={isRecording}
             onClick={() => setTrackArmed(trackId, !armed)}
           >
@@ -162,6 +187,8 @@ export function TrackHeader({ trackId }: { trackId: string }) {
             value={selectedInputId}
             disabled={isRecording}
             title={`录音输入设备：${audioInputDeviceLabel(track.inputDeviceId, inputDevices)}${
+              selectedInputDisabled ? '（已禁用）' : ''
+            }${
               track.inputDeviceId ? ` · deviceId: ${track.inputDeviceId}` : ' · deviceId: 系统默认'
             }`}
             onClick={(e) => e.stopPropagation()}
@@ -171,12 +198,17 @@ export function TrackHeader({ trackId }: { trackId: string }) {
             }}
           >
             <option value="">默认输入设备</option>
-            {inputDevices.map((device) => (
+            {enabledInputs.map((device) => (
               <option key={device.deviceId} value={device.deviceId} data-device-id={device.deviceId}>
                 {device.label}
               </option>
             ))}
-            {!selectedInputAvailable && (
+            {selectedInputDisabled && (
+              <option value={selectedInputId} data-device-id={selectedInputId} data-disabled-device>
+                已禁用设备：{audioInputDeviceLabel(track.inputDeviceId, inputDevices)}
+              </option>
+            )}
+            {!selectedInputDisabled && !selectedInputAvailable && (
               <option value={selectedInputId} data-device-id={selectedInputId}>
                 已断开/不可用设备（{selectedInputId.slice(0, 8)}…）
               </option>
@@ -276,7 +308,7 @@ export function TrackHeader({ trackId }: { trackId: string }) {
       {showHeaderDetails && <LevelMeter trackId={trackId} />}
     </div>
   )
-}
+})
 
 export function TrackColorSwatches({ value, onPick }: { value?: string; onPick: (c: string) => void }) {
   return (
@@ -311,23 +343,50 @@ type CtxDetail = {
   y?: number
 }
 
-function CtxItem({
-  label,
-  shortcut,
-  onClick,
+/** R0-F/K：右键菜单命令项从 CapabilityRegistry 读取展示名/快捷键/可用性与禁用原因 tooltip。 */
+function CommandCtxItem({
+  id,
+  onRun,
   disabled,
+  shortcutOverride,
 }: {
-  label: string
-  shortcut?: string
-  onClick: () => void
+  id: string
+  onRun: () => void
   disabled?: boolean
+  shortcutOverride?: string
 }) {
+  const summary = commandBus.describe(id)
+  const isDisabled = disabled ?? (summary ? !summary.enabled : true)
+  const tooltip = summary
+    ? [
+        summary.description,
+        summary.disabledReason ? `不可用：${summary.disabledReason}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n')
+    : undefined
+  const shortcut = shortcutOverride ?? summary?.shortcut
   return (
-    <button className="ctx-item" disabled={disabled} onClick={onClick}>
-      <span>{label}</span>
+    <button
+      className="ctx-item"
+      data-ctx-command={id}
+      disabled={isDisabled}
+      title={tooltip}
+      onClick={onRun}
+    >
+      <span>{summary?.displayLabel ?? id}</span>
       {shortcut && <span className="ctx-shortcut">{shortcut}</span>}
     </button>
   )
+}
+
+function commandLabel(id: string): string {
+  return commandBus.describe(id)?.displayLabel ?? id
+}
+
+function commandDisabled(id: string): boolean {
+  const summary = commandBus.describe(id)
+  return summary ? !summary.enabled : true
 }
 
 export function TrackContextMenu() {
@@ -340,6 +399,14 @@ export function TrackContextMenu() {
   useEffect(() => {
     const onOpen = (e: Event) => {
       const detail = (e as CustomEvent<CtxDetail>).detail
+      // 右键目标同步为当前选择，保证依赖 currentClipId/currentTrackId 的命令作用于正确对象。
+      if (detail.clipId) {
+        const s = useProjectStore.getState()
+        if (s.currentClipId !== detail.clipId) s.selectClip(detail.clipId)
+      } else if (detail.trackId) {
+        const s = useProjectStore.getState()
+        if (s.currentTrackId !== detail.trackId) s.selectTrack(detail.trackId)
+      }
       setTrackId(detail.trackId ?? null)
       setClipId(detail.clipId ?? null)
       setPos({ x: detail.x ?? 0, y: detail.y ?? 0 })
@@ -372,6 +439,10 @@ export function TrackContextMenu() {
     void commandBus.dispatch(id, { source: 'contextMenu' })
     close()
   }
+  const runPayload = (id: string, payload: unknown) => {
+    void commandBus.dispatch(id, { source: 'contextMenu', payload })
+    close()
+  }
 
   const left = Math.max(8, Math.min(pos.x, window.innerWidth - 300))
 
@@ -385,8 +456,8 @@ export function TrackContextMenu() {
         style={{ position: 'fixed', top, left, maxHeight: 'calc(100vh - 16px)', overflowY: 'auto' }}
       >
         <div className="ctx-header">多轨</div>
-        <CtxItem label="新增音频轨" onClick={() => run(CMD.MULTITRACK_ADD_AUDIO)} />
-        <CtxItem label="新增 MIDI 轨" onClick={() => run(CMD.MULTITRACK_ADD_MIDI)} />
+        <CommandCtxItem id={CMD.MULTITRACK_ADD_AUDIO} onRun={() => run(CMD.MULTITRACK_ADD_AUDIO)} />
+        <CommandCtxItem id={CMD.MULTITRACK_ADD_MIDI} onRun={() => run(CMD.MULTITRACK_ADD_MIDI)} />
       </div>
     )
   }
@@ -403,39 +474,29 @@ export function TrackContextMenu() {
         style={{ position: 'fixed', top, left, maxHeight: 'calc(100vh - 16px)', overflowY: 'auto' }}
       >
         <div className="ctx-header">{track.name}</div>
-        <CtxItem label="新增音频轨" onClick={() => run(CMD.MULTITRACK_ADD_AUDIO)} />
-        <CtxItem label="新增 MIDI 轨" onClick={() => run(CMD.MULTITRACK_ADD_MIDI)} />
+        <CommandCtxItem id={CMD.MULTITRACK_ADD_AUDIO} onRun={() => run(CMD.MULTITRACK_ADD_AUDIO)} />
+        <CommandCtxItem id={CMD.MULTITRACK_ADD_MIDI} onRun={() => run(CMD.MULTITRACK_ADD_MIDI)} />
         <div className="ctx-sep" />
-        <CtxItem
-          label="重命名轨道…"
-          onClick={() => {
-            window.dispatchEvent(new CustomEvent('mondo:openRenameTrack'))
-            close()
-          }}
+        <CommandCtxItem
+          id={CMD.MULTITRACK_RENAME}
+          onRun={() => run(CMD.MULTITRACK_RENAME)}
         />
-        <CtxItem
-          label="复制轨道"
-          onClick={() => {
-            useProjectStore.getState().duplicateTrack(trackId)
-            close()
-          }}
+        <CommandCtxItem
+          id={CMD.MULTITRACK_DUPLICATE}
+          onRun={() => runPayload(CMD.MULTITRACK_DUPLICATE, { trackId })}
         />
-        <CtxItem
-          label="删除轨道"
-          onClick={() => {
-            useProjectStore.getState().removeTrack(trackId)
-            close()
-          }}
+        <CommandCtxItem
+          id={CMD.MULTITRACK_DELETE}
+          onRun={() => runPayload(CMD.MULTITRACK_DELETE, { trackId })}
         />
         <div className="ctx-sep" />
         <div className="ctx-submenu">
-          <span className="ctx-submenu-label">轨道颜色</span>
+          <span className="ctx-submenu-label">{commandLabel(CMD.MULTITRACK_COLOR)}</span>
           <div style={{ padding: '0 12px 8px' }}>
             <TrackColorSwatches
               value={track.color}
               onPick={(color) => {
-                useProjectStore.getState().setTrackColor(trackId, color)
-                close()
+                runPayload(CMD.MULTITRACK_COLOR, { trackId, color })
               }}
             />
           </div>
@@ -444,17 +505,21 @@ export function TrackContextMenu() {
         <div className="ctx-submenu">
           <span className="ctx-submenu-label">添加到收藏</span>
           <div className="ctx-submenu-items">
-            {FAVORITE_CANDIDATES.filter((id) => !state.favorites.includes(id)).map((id) => (
-              <button
-                key={id}
-                onClick={() => {
-                  useProjectStore.getState().addFavorite(id)
-                  close()
-                }}
-              >
-                {FAVORITE_LABELS[id]}
-              </button>
-            ))}
+            {FAVORITE_CANDIDATES.filter((id) => !state.favorites.includes(id)).map((id) => {
+              const summary = commandBus.describe(id)
+              return (
+                <button
+                  key={id}
+                  title={summary?.description}
+                  onClick={() => {
+                    useProjectStore.getState().addFavorite(id)
+                    close()
+                  }}
+                >
+                  {summary?.displayLabel ?? id}
+                </button>
+              )
+            })}
           </div>
         </div>
       </div>
@@ -472,61 +537,73 @@ export function TrackContextMenu() {
       style={{ position: 'fixed', top, left, maxHeight: 'calc(100vh - 16px)', overflowY: 'auto' }}
     >
       <div className="ctx-header">{clip.name}</div>
-      <CtxItem
-        label="编辑源文件"
-        shortcut="双击"
-        onClick={() => {
-          const s = useProjectStore.getState()
-          s.selectClip(clip.id)
-          if (isAudioClip(clip)) s.setSelection(clip.id, 0, clip.duration)
-          s.setView('detail')
-          close()
-        }}
+      <CommandCtxItem
+        id={CMD.CLIP_EDIT_SOURCE}
+        disabled={false}
+        shortcutOverride="双击"
+        onRun={() => runPayload(CMD.CLIP_EDIT_SOURCE, { clipId: clip.id })}
       />
       <div className="ctx-sep" />
-      <CtxItem label="剪切" shortcut="Ctrl+X" onClick={() => run(CMD.EDIT_CUT)} />
-      <CtxItem label="复制" shortcut="Ctrl+C" onClick={() => run(CMD.EDIT_COPY)} />
-      <CtxItem label="粘贴" shortcut="Ctrl+V" onClick={() => run(CMD.EDIT_PASTE)} />
-      <CtxItem label="删除" shortcut="Delete" onClick={() => run(CMD.EDIT_DELETE)} />
+      <CommandCtxItem id={CMD.EDIT_CUT} onRun={() => run(CMD.EDIT_CUT)} />
+      <CommandCtxItem id={CMD.EDIT_COPY} onRun={() => run(CMD.EDIT_COPY)} />
+      <CommandCtxItem id={CMD.EDIT_PASTE} onRun={() => run(CMD.EDIT_PASTE)} />
+      <CommandCtxItem id={CMD.EDIT_DELETE} onRun={() => run(CMD.EDIT_DELETE)} />
       <div className="ctx-sep" />
-      <CtxItem
-        label="拆分（播放头）"
-        shortcut="Ctrl+K"
-        onClick={() => run(CMD.CLIP_SPLIT_AT_PLAYHEAD)}
+      <CommandCtxItem
+        id={CMD.CLIP_SPLIT_AT_PLAYHEAD}
+        onRun={() => run(CMD.CLIP_SPLIT_AT_PLAYHEAD)}
       />
-      <CtxItem
-        label="拆分播放头下所有片段"
-        shortcut="Ctrl+Alt+Shift+K"
-        onClick={() => run(CMD.CLIP_SPLIT_ALL_AT_PLAYHEAD)}
+      <CommandCtxItem
+        id={CMD.CLIP_SPLIT_ALL_AT_PLAYHEAD}
+        onRun={() => run(CMD.CLIP_SPLIT_ALL_AT_PLAYHEAD)}
       />
       {clip.kind === 'midi' && (
-        <CtxItem
-          label="转为音频片段（Bounce）"
-          onClick={() => {
-            void useProjectStore
-              .getState()
-              .renderMidiClipToAudio(clip.id)
-              .catch((e: Error) => window.alert('渲染 MIDI 失败：' + e.message))
-            close()
-          }}
+        <CommandCtxItem
+          id={CMD.CLIP_RENDER_MIDI_TO_AUDIO}
+          disabled={false}
+          onRun={() => runPayload(CMD.CLIP_RENDER_MIDI_TO_AUDIO, { clipId: clip.id })}
         />
       )}
       <div className="ctx-sep" />
-      <CtxItem label="重命名片段…" onClick={() => run(CMD.CLIP_RENAME)} />
+      <CommandCtxItem id={CMD.CLIP_RENAME} onRun={() => run(CMD.CLIP_RENAME)} />
       {isAudioClip(clip) && (
-        <CtxItem label="片段增益…" onClick={() => run(CMD.CLIP_GAIN)} />
+        <>
+          <CommandCtxItem id={CMD.CLIP_GAIN} onRun={() => run(CMD.CLIP_GAIN)} />
+          <CommandCtxItem
+            id={CMD.CLIP_TIME_STRETCH}
+            onRun={() => run(CMD.CLIP_TIME_STRETCH)}
+          />
+          <CommandCtxItem
+            id={CMD.CLIP_PROCESS_AUDIO}
+            onRun={() => run(CMD.CLIP_PROCESS_AUDIO)}
+          />
+        </>
       )}
-      <CtxItem label="片段颜色…" onClick={() => run(CMD.CLIP_COLOR)} />
-      <CtxItem
-        label={isLocked ? '解锁时间' : '锁定时间'}
-        onClick={() => {
-          useProjectStore.getState().toggleClipLock(clip.id)
-          close()
-        }}
-      />
+      <CommandCtxItem id={CMD.CLIP_COLOR} onRun={() => run(CMD.CLIP_COLOR)} />
+      {isLocked ? (
+        <CommandCtxItem
+          id={CMD.CLIP_UNLOCK}
+          disabled={false}
+          onRun={() => runPayload(CMD.CLIP_UNLOCK, { clipId: clip.id })}
+        />
+      ) : (
+        <CommandCtxItem
+          id={CMD.CLIP_LOCK}
+          disabled={false}
+          onRun={() => runPayload(CMD.CLIP_LOCK, { clipId: clip.id })}
+        />
+      )}
       <div className="ctx-sep" />
-      <CtxItem label="分组" disabled={!hasMultiple} onClick={() => run(CMD.CLIP_GROUP)} />
-      <CtxItem label="取消分组" disabled={!canUngroup} onClick={() => run(CMD.CLIP_UNGROUP)} />
+      <CommandCtxItem
+        id={CMD.CLIP_GROUP}
+        disabled={!hasMultiple}
+        onRun={() => run(CMD.CLIP_GROUP)}
+      />
+      <CommandCtxItem
+        id={CMD.CLIP_UNGROUP}
+        disabled={!canUngroup}
+        onRun={() => run(CMD.CLIP_UNGROUP)}
+      />
       <div className="ctx-sep" />
       <div className="ctx-submenu">
         <span className="ctx-submenu-label">轨道</span>
@@ -537,30 +614,34 @@ export function TrackContextMenu() {
               close()
             }}
           >
-            重命名轨道…
+            {commandLabel(CMD.MULTITRACK_RENAME)}
           </button>
           <button
-            onClick={() => {
-              useProjectStore.getState().duplicateTrack(clip.trackId)
-              close()
-            }}
+            onClick={() => runPayload(CMD.MULTITRACK_DUPLICATE, { trackId: clip.trackId })}
           >
-            复制轨道
+            {commandLabel(CMD.MULTITRACK_DUPLICATE)}
           </button>
           <button
-            onClick={() => {
-              useProjectStore.getState().removeTrack(clip.trackId)
-              close()
-            }}
+            disabled={commandDisabled(CMD.MULTITRACK_DELETE)}
+            title={
+              commandDisabled(CMD.MULTITRACK_DELETE)
+                ? '至少保留一条轨道'
+                : undefined
+            }
+            onClick={() => runPayload(CMD.MULTITRACK_DELETE, { trackId: clip.trackId })}
           >
-            删除轨道
+            {commandLabel(CMD.MULTITRACK_DELETE)}
           </button>
-          <button onClick={() => run(CMD.MULTITRACK_ADD_AUDIO)}>新增音频轨</button>
-          <button onClick={() => run(CMD.MULTITRACK_ADD_MIDI)}>新增 MIDI 轨</button>
+          <button onClick={() => run(CMD.MULTITRACK_ADD_AUDIO)}>
+            {commandLabel(CMD.MULTITRACK_ADD_AUDIO)}
+          </button>
+          <button onClick={() => run(CMD.MULTITRACK_ADD_MIDI)}>
+            {commandLabel(CMD.MULTITRACK_ADD_MIDI)}
+          </button>
         </div>
       </div>
       <div className="ctx-sep" />
-      <CtxItem label="片段属性…" onClick={() => run(CMD.CLIP_PROPERTIES)} />
+      <CommandCtxItem id={CMD.CLIP_PROPERTIES} onRun={() => run(CMD.CLIP_PROPERTIES)} />
     </div>
   )
 }

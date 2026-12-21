@@ -1,866 +1,154 @@
-# 功能验收清单
+# Mondo 功能验收清单（2026-12-21 重建）
 
-> 全 **0 打钩**。本文件用于人工验收，所有未经精细测试的功能项都未勾选。
-> 每次新功能上线时，**追加**新章节并保持新章节全 0；勾掉则代表「人工走过、确认通过」。
-
----
-
-## M1 — 手工可用（2026-11，当前）
-
-> 规划：[20261128-AI原生重构规划](../discuss/20261128-AI原生重构规划.md)
-> 执行记录：[20261128-M1执行记录](../discuss/20261128-M1执行记录.md)
-
-- [ ] M1.1 导入 WAV / MP3，自动建轨，位置正确
-- [ ] M1.2 Arm audio 轨，从第 2 小节录音，有 1 小节预备拍，起点对齐
-- [ ] M1.3 MIDI 轨画贝斯 / 和弦，量化 1/8，改力度，播放中改音符能听到
-- [ ] M1.4 贝斯加 EQ + 压缩，人声加 reverb send，调 Master，声音正确
-- [ ] M1.5 循环 4 小节，边界无爆音，无累积漂移
-- [ ] M1.6 Solo / Mute 在播放中正确生效
-- [ ] M1.7 保存 → 关闭 → 重开，clip / 音符 / 效果 / 音量 / 淡入淡出都在
-- [ ] M1.8 Bounce 到 WAV，与播放听感一致
-- [ ] M1.9 撤销 20 步再重做 20 步，不崩
-- [ ] M1.10 缺失媒体有可见提示
+> 说明：旧版清单（L1–L8 历史、0 勾选、内容陈旧）已归档到 [archive/20261220-acceptance-checklist-legacy.md](archive/20261220-acceptance-checklist-legacy.md)。
+> 本清单从当前产品状态重新建立，配合 [功能总账](../audit/feature-matrix.md)、[缺陷库](../audit/defects.md) 与 [规划包](261220-product-master-plan/README.md) 使用。
+> 规则：
+> - 自动回归项必须可由 `pnpm verify` / `pnpm test` / `pnpm test:e2e` 重复执行；在“证据”列写测试名或结果路径。
+> - 人工体验项必须真人操作确认；不要用单测/脚本日志代替。硬件项需记录设备与环境。
+> - 未经当前版本验证不要勾选；发现缺陷登记到 `docs/audit/defects.md` 并补充回归测试。
+> - 自动项 `[x]` 表示当前自动化已通过；人工项默认 `[ ]`。
 
 ---
 
-## L1 — 基础架子（FastAPI + Vite）
-
-> spec: [260621-project-bootstrap](260621-project-bootstrap/)
-
-- [ ] 1.1 `pnpm install`（旧 web 时代）/ 后端 `uv sync` 无错误
-- [ ] 1.2 后端 `GET /api/v1/hello` 返回 `message` 字段
-- [ ] 1.3 后端 `GET /api/v1/health` 返回 `status: ok`
-- [ ] 1.4 后端 routes 用 router 拆分（`backend/api/routes/`）
-- [ ] 1.5 Pydantic schema 显式声明请求 / 响应
-- [ ] 1.6 前端 `tsc -b` 无错误
-- [ ] 1.7 前端 `pnpm build` 产出 `web/dist/`
-- [ ] 1.8 入口能渲染「Hello from mondo」
-- [ ] 1.9 目录布局与 ontology `web/` / `backend/api/` 一致
-- [ ] 1.10 `start-backend.{sh,ps1}` 可拉起服务
-
-> **备注：** L1 已被 L2 重构废弃。验收仅作为「曾经跑通过」的存档。
-
----
-
-## L2 — Electron + Arrange / Detail
-
-> spec: [260622-electron-arrange-detail](260622-electron-arrange-detail/)
-
-### L2.A Electron 主体 + IPC
-
-- [ ] L2.A.1 `pnpm dev` 启动 Electron 窗口 + Vite dev server
-- [ ] L2.A.2 `dialog:openWav` IPC 工作正常
-- [ ] L2.A.3 `fs:readFile` IPC 工作正常
-- [ ] L2.A.4 preload 只白名单暴露 API，不暴露 ipcRenderer
-- [ ] L2.A.5 `contextIsolation: true` + `nodeIntegration: false`
-
-### L2.B Arrange View
-
-- [ ] L2.B.1 Track header 显示轨道名
-- [ ] L2.B.2 Track header 显示音量推子、Mute、Solo、删除按钮
-- [ ] L2.B.3 Clip block 显示文件名 + 波形缩略图
-- [ ] L2.B.4 时间标尺按 px/second 标秒数
-- [ ] L2.B.5 滚轮 / 滑块改变 zoom，标尺同步更新
-- [ ] L2.B.6 播放头红色竖线，rAF 同步
-- [ ] L2.B.7 双击 clip → 在该时间切分为两段
-
-### L2.C Detail View（wavesurfer.js 时代）
-
-- [ ] L2.C.1 双击 Arrange 的 clip → Detail View 显示
-- [ ] L2.C.2 Detail View 渲染高分辨率波形
-- [ ] L2.C.3 Detail 视图与 Arrange 视图播放头同步
-- [ ] L2.C.4 点击波形 → 跳到该 timecode
-
-### L2.D Audio 播放引擎
-
-- [ ] L2.D.1 AudioContext 在第一次用户交互时创建
-- [ ] L2.D.2 每个 clip 用 `AudioBufferSourceNode` 精确调度
-- [ ] L2.D.3 LevelMeter 实时显示主电平
-- [ ] L2.D.4 Pause / Resume 暂停 / 续播
-- [ ] L2.D.5 Jump to End 跳到最后一个 clip 的结尾
-
-### L2.E MediaBrowser
-
-- [ ] L2.E.1 TransportBar 的 Open WAV 弹原生对话框
-- [ ] L2.E.2 选 wav → 读 ArrayBuffer → decodeAudioData 解码
-- [ ] L2.E.3 解码后的 AudioBuffer 自动建 track + clip
-- [ ] L2.E.4 MediaBrowser 列出已加载 wav
-- [ ] L2.E.5 双击 wav → 新建 track + clip
-- [ ] L2.E.6 拖到 lane 复制 clip
-
-### L2.F TransportBar
-
-- [ ] L2.F.1 Play 按钮
-- [ ] L2.F.2 Pause 按钮
-- [ ] L2.F.3 Stop 按钮
-- [ ] L2.F.4 Rewind 按钮
-- [ ] L2.F.5 Jump to End 按钮
-- [ ] L2.F.6 Split 按钮（在播放头处切 clip）
-
----
-
-## L3 — 持久化 + Undo + 媒体浏览器
-
-> spec: [260623-persistence-undo-media](260623-persistence-undo-media/)
-
-### L3.A 目录型工程格式
-
-- [ ] L3.A.1 Save 弹目录选择对话框
-- [ ] L3.A.2 写入 `.mondo-project/project.json`
-- [ ] L3.A.3 所有 AudioBuffer 落 `.mondo-project/media/<id>.wav`
-- [ ] L3.A.4 Load 选目录后反序列化回内存
-- [ ] L3.A.5 `project.json` 是 UTF-8 JSON + 缩进 2
-- [ ] L3.A.6 写入用「`.tmp` → rename」原子替换
-- [ ] L3.A.7 字段缺失 / 类型不对报错（不静默）
-
-### L3.B Undo / Redo
-
-- [ ] L3.B.1 Cmd+Z 撤销
-- [ ] L3.B.2 Cmd+Shift+Z 重做
-- [ ] L3.B.3 历史栈 ≤ 100 条
-- [ ] L3.B.4 同类操作 800ms 内合并
-- [ ] L3.B.5 Undo 后 AudioEngine 实时同步
-- [ ] L3.B.6 新操作清空 future 栈
-
-### L3.C 实时 Gain / Pan / Mute / Solo
-
-- [ ] L3.C.1 拖动推子时声音立刻变化
-- [ ] L3.C.2 Pan 拖动时声音立刻变化
-- [ ] L3.C.3 Mute 立即生效
-- [ ] L3.C.4 Solo 把非 solo 的 track 静音
-
-### L3.D 自动保存 + 脏状态
-
-- [ ] L3.D.1 每 30s 静默保存（若脏）
-- [ ] L3.D.2 窗口标题加 `*` 表示脏
-- [ ] L3.D.3 `beforeunload` 有脏数据弹原生确认框
-
-### L3.E TitleBar + Recent
-
-- [ ] L3.E.1 TitleBar 显示工程名
-- [ ] L3.E.2 New / Open / Save / Save As 按钮
-- [ ] L3.E.3 Recent Projects 列表
-- [ ] L3.E.4 Recent 持久化在 localStorage
-- [ ] L3.E.5 Recent ≤ 10 条
-- [ ] L3.E.6 Undo / Redo 按钮
-- [ ] L3.E.7 应用菜单与 TitleBar 双向触发
-
-### L3.F 媒体浏览器：浏览文件夹
-
-- [ ] L3.F.1 Browse Folder 按钮
-- [ ] L3.F.2 列出 `.wav` 文件 + size + duration
-- [ ] L3.F.3 双击 wav → 新建 track + clip
-- [ ] L3.F.4 拖到 track lane → 新建 track + clip
-
----
-
-## L4 — 单文件波形编辑器
-
-> spec: [260624-single-file-editor](260624-single-file-editor/)
-
-### L4.A 依赖清理 + 编码抽取
-
-- [ ] L4.A.1 `package.json` 移除 wavesurfer.js
-- [ ] L4.A.2 `src/audio/wavEncoder.ts` 已删除
-- [ ] L4.A.3 WAV 编码抽到独立工具供 L5 复用
-
-### L4.B 高分辨率 Canvas 波形
-
-- [ ] L4.B.1 左右声道分占半屏，中间 1px 分隔线
-- [ ] L4.B.2 0 dBFS 在上、-inf 在中分界线
-- [ ] L4.B.3 横向 dB 网格 -6 / -12 / -24 / -48
-- [ ] L4.B.4 缩放后能看清波形细节
-
-### L4.C MiniMap
-
-- [ ] L4.C.1 MiniMap 高度 60~80px + 全长波形
-- [ ] L4.C.2 当前 viewport 半透明矩形高亮
-- [ ] L4.C.3 拖中段 → 主视图滚动跟随
-- [ ] L4.C.4 拖两边 → 改变 viewport 起止时间
-- [ ] L4.C.5 选区在 MiniMap 上画细线 / 阴影
-
-### L4.D 工具栏 + 工具切换
-
-- [ ] L4.D.1 Select：拖 → 画时间选区
-- [ ] L4.D.2 Razor：点 → 在该位置切分 clip
-- [ ] L4.D.3 Zoom：拖 → 选区后 zoom in；空白处点 → zoom out
-- [ ] L4.D.4 快捷键 `S / R / Z` 切换工具
-- [ ] L4.D.5 快捷键 `Esc` 清空选区
-
-### L4.E 时间选区 + 编辑动作
-
-- [ ] L4.E.1 Delete：删除选区，前后衔接
-- [ ] L4.E.2 Trim：保留选区，删除选区外
-- [ ] L4.E.3 Copy：选区拷贝到内存剪贴板
-- [ ] L4.E.4 Paste：播放头处插入剪贴板内容
-- [ ] L4.E.5 Split：选区边界切两刀
-- [ ] L4.E.6 Zoom To Selection：viewport 收缩到选区
-- [ ] L4.E.7 所有动作走 L3 undo 栈
-
-### L4.F 播放选区预览
-
-- [ ] L4.F.1 有选区时 Play 只播 `[sel.start, sel.end]`
-- [ ] L4.F.2 无选区时行为不变（从播放头开始）
-- [ ] L4.F.3 播完自动暂停
-
-### L4.G InfoPanel
-
-- [ ] L4.G.1 显示 clip.name / duration / sampleRate / numChannels
-- [ ] L4.G.2 选区时显示 sel.start / sel.end / sel.duration
-- [ ] L4.G.3 时长换算采样数
-- [ ] L4.G.4 BPM > 0 时换算 bar:beat:tick（480 ticks/beat）
-
-### L4.H 选区可视化同步到 Arrange
-
-- [ ] L4.H.1 TrackLane ClipBlock 画两条竖线 + 半透明色块
-- [ ] L4.H.2 非 active clip 不画
-
-### L4.I 撤销集成
-
-- [ ] L4.I.1 每个动作最终调 `commit(label)`
-- [ ] L4.I.2 Undo 后 AudioEngine 重调度活源
-- [ ] L4.I.3 同 label 800ms 内合并
-
----
-
-## L5 — MIDI + MusicXML + 录音 + 导出
-
-> spec: [260625-midi-mxml-record-export](260625-midi-mxml-record-export/)
-> **状态：已实现**。所有条目初始为 0 勾选，等人工验收。
-
-### L5.A 数据模型 + Schema
-
-- [ ] L5.A.1 `AudioTrack.kind: 'audio' | 'midi'` 字段
-- [ ] L5.A.2 `MidiClip` / `MidiNote` 类型存在
-- [ ] L5.A.3 `AnyClip` 联合 + `isAudioClip` / `isMidiClip` guard
-- [ ] L5.A.4 `Project.clips: AnyClip[]`
-- [ ] L5.A.5 `PersistedTrack` 持久化 `kind`
-- [ ] L5.A.6 `PersistedProject.midiClips` 独立段
-- [ ] L5.A.7 `PROJECT_SCHEMA_VERSION = 2`
-- [ ] L5.A.8 v1 → v2 自动迁移（缺 kind → audio、midiClips 空）
-- [ ] L5.A.9 保存 v2 工程 + 重新加载 → 字段不丢
-
-### L5.B SMF / MusicXML
-
-- [ ] L5.B.1 `parseMidi` / `dumpMidi` 字节级往返
-- [ ] L5.B.2 `toMidiNotes` 提取 note on/off 配对
-- [ ] L5.B.3 `fromMidiNotes` 写出可被第三方 DAW 识别的 SMF
-- [ ] L5.B.4 `parseMusicXml` 读 partwise 提取 notes / tempo / time sig
-- [ ] L5.B.5 `buildMusicXml` 输出可被 MuseScore / Finale 重新打开
-- [ ] L5.B.6 `importMidiClip(trackId, name, notes, duration)` 落工程
-
-### L5.C SynthEngine
-
-- [ ] L5.C.1 `midiNoteToFreq` A4=440Hz 准确
-- [ ] L5.C.2 `triggerNote` 调度单个 note，ADSR 包络生效
-- [ ] L5.C.3 `triggerDrumHit` 鼓点白噪声 + 短包络
-- [ ] L5.C.4 4 voice 抢声（steal oldest）
-- [ ] L5.C.5 `panic()` 立即停所有 voice
-- [ ] L5.C.6 SynthEngine 可被 OfflineAudioContext 复用
-
-### L5.D AudioEngine dispatch
-
-- [ ] L5.D.1 `AudioEngine.play` 按 `clip.kind` 分流
-- [ ] L5.D.2 audio clip 走老 `createBufferSource` 路径不破坏
-- [ ] L5.D.3 midi clip 走 `SynthEngine.triggerNote` 听得见
-- [ ] L5.D.4 mute / solo 对 midi clip 同样生效
-- [ ] L5.D.5 live / offline 调度走同一套路径
-
-### L5.E 录音
-
-- [ ] L5.E.1 TransportBar `● Rec` 按钮触发录音
-- [ ] L5.E.2 首次需授权麦克风（getUserMedia）
-- [ ] L5.E.3 录音期间 `■ Rec Xs` 实时显示 elapsed
-- [ ] L5.E.4 Stop 后 `AudioBuffer` 落到第一个 audio track 末尾
-- [ ] L5.E.5 没有 audio track 时自动新建
-- [ ] L5.E.6 录音自动 commit 到 undo 栈
-
-### L5.F Bounce / 导出
-
-- [ ] L5.F.1 TitleBar `Bounce` 按钮
-- [ ] L5.F.2 弹 `saveWavDialog` 选目标
-- [ ] L5.F.3 渲染过程中 `Bouncing…` 状态显示
-- [ ] L5.F.4 输出 .wav 落盘，文件可播放
-- [ ] L5.F.5 Bounce 范围默认 `[0, lastClipEnd]`
-- [ ] L5.F.6 支持选 sample rate / channels（默认 48000 / 2）
-
-### L5.G UI：Arrange 头 / Clip 块
-
-- [ ] L5.G.1 `TrackHeader` 按 kind 显示 A / M 徽章
-- [ ] L5.G.2 `MidiClipBlock` 在 TrackLane 上画 piano roll
-- [ ] L5.G.3 midi clip 可拖动（move）
-- [ ] L5.G.4 midi clip 双击 → 选中（DetailView 占位）
-- [ ] L5.G.5 midi clip 选中后 Arrange 显示激活色
-
-### L5.H IPC
-
-- [ ] L5.H.1 `saveWavDialog` 主进程注册
-- [ ] L5.H.2 `openMusicXmlDialog` 主进程注册
-- [ ] L5.H.3 `saveMusicXmlDialog` 主进程注册
-- [ ] L5.H.4 `writeFile` / `readFileBytes` 主进程注册
-- [ ] L5.H.5 preload 暴露 + `MondoApi` 类型补齐
-- [ ] L5.H.6 .mxl 文件弹错并提示
-
-### L5.I 验证
-
-- [ ] L5.I.1 `pnpm typecheck` 通过
-- [ ] L5.I.2 `pnpm build` 通过
-- [ ] L5.I.3 `pnpm lint` 通过
-- [ ] L5.I.4 dev 启动主窗口不白屏
-- [ ] L5.I.5 创建 MIDI track + bounce 包含该 midi 听得到声音
-- [ ] L5.I.6 录音一次 + 保存工程 + 重新加载 + 播放 audio clip 正常
+## A. 自动回归基线（每次提交/里程碑必须通过）
+
+- [x] A1 `pnpm typecheck`：主进程 + 渲染进程类型检查通过。
+- [x] A2 `pnpm test`：Vitest 全量通过（当前 107 文件 / 472 项；含 schema v1–v10 历史 fixture 迁移矩阵、TransactionService 5 项、transactionExport 2 项、transactionLogPersistence 2 项、toolPreview 2 项、assistantToolPreview 3 项、AssistantToolPreviewCard 1 项、toolCatalog 3 项、runtimeRegistry 4 项、effectRegistry 6 项、HelpDialogs 4 项、guideCatalog 2 项、arrangeScrollStore 2 项、clip 4 项、deviceManager 4 项、effects 15 项、effectPresets 3 项、effectPresetStore 4 项、effectBatch 3 项、sampler 3 项、liveInstrumentRuntime 15 项、soundFontLoader 9 项、soundFontModulators 3 项、sf2Envelope 2 项、timeTransform 4 项、batchProcess 3 项、recorder 3 项、recordingPreview 4 项、errorLog 2 项、userStore 10 项、qualityContract 3 项、modalEscapeContract 3 项、projectTransaction 5 项、toolsTransaction 2 项、repeatLast 3 项、TransactionHistoryDialog 2 项、notificationStore 4 项、NotificationHost 1 项、confirmStore 2 项、ConfirmDialog 2 项、ErrorBoundary 3 项、contextCommands 2 项；新增测试需同步更新此数字或改由 CI 读取）。
+- [x] A2b `pnpm test:coverage`：Vitest V8 覆盖率通过全局阈值 40/70/50/40（仅统计 `src` + `electron` 产品源码，排除测试与产物；当前 46.83% / 77.33% / 61.85% / 46.83%）。
+- [x] A3 `pnpm test:e2e`：生产构建真实 Electron E2E 24 项通过（9 项 smoke + 14 项 golden WAV + 1 项性能基线；`pnpm test:perf` 可单独运行性能基线）：
+  - E2E-1 启动：10 个顶层菜单、效果菜单包含“开关混响总线”入口、菜单点击后悬停自动切换/离开关闭、视图菜单切换项来自 CommandSummary 且禁用原因 tooltip 正确、首选项打开关闭（R0-AK/AL/AM/AN 音频硬件页：设备/引擎诊断块、440Hz 测试音后采样率 48000Hz、刷新、左右声道测试消息、运行自检列表含 media-devices/clock/engine 48000Hz/自检完成消息、默认输入回环选择后重开首选项仍持久化、不可用已保存输出回显“已保存设备（不可用）”、禁用回环输入→重开仍禁用→重新启用）、工程设置弹窗 Esc 关闭、帮助 > 快捷键来自 CapabilityRegistry（`edit:commandPalette` 行与 `Ctrl+Shift+P`、总数、搜索收敛到 1 行、Esc 关闭）、帮助 > 文档统一能力目录（`clip:renderMidiToAudio` 与 `ai:render_midi_to_audio` 行、AI 行“需预览”+手动路径、搜索 `renderMidiToAudio` 命中 2 行、Esc 关闭）；R0-BE 帮助指南 5 卡/`guide/quick-start` 锚点/`#guide/effects` 含“噪声门”→ 点击 effects 指南筛选 → 搜索框值 `效果` 且出现 effects 分组；R0-BK 硬件页 `data-hw-clock-source` 含 Web Audio、`data-hw-calibrate-latency` 生成含“合计/非声学往返测量”的 `data-hw-latency-calibration`、延迟模式 interactive→playback 后 `data-hw-latency-mode-current` 含“播放”、声道映射 auto→swap 保存，重开首选项两项偏好持久化。
+  - E2E-2 多轨交互：空白右键新增音频/MIDI 轨（CommandSummary 命令项）、轨道头自适应、音量/声像弹层、BPM 清空校验回退；右键音频轨道头菜单显示 `multitrack:duplicateTrack`/`multitrack:delete` 命令项与描述 tooltip，点击“复制轨道”真实新增第 2 条音频轨；R0-BC 首条音频轨 FX 添加增益 → “复制到全部轨道” → 点击第 2 条音频轨轨名（selected）显示“增益”卡 → Ctrl+Z 单次撤销卡片归 0 → Ctrl+Y 恢复 1；R0-BF 第二音频轨“全部旁路”→ 卡片 `.off` 且按钮变“全部启用”→ 再点恢复 → “清空效果”出现 ConfirmDialog 含“清空当前轨道效果”→ 确认后卡片归 0 → Ctrl+Z 单步恢复 1 → 关闭效果器架。
+  - E2E-3 命令面板：`Ctrl+Shift+P` 打开/自动聚焦、搜索 `Redo` 显示禁用原因且 Enter 不执行、`repeatLast` 初始禁用原因与动态标签“重复 新增音频轨”并真实新增第二轨、搜索 `addAudio` 执行新增音频轨、Esc 关闭、首选项弹窗 Esc 关闭。
+  - E2E-4 工程设置事务：修改名称与速度确定生效、`Ctrl+Z` 一次同时恢复两者；操作记录审计视图显示 `manual/accepted` 条目与描述，点击“导出 JSON…”经真实保存对话框写出 `transaction-history.json`（schema/version/ISO 时间/来源/状态/diff 断言）并可 Esc 关闭；空工程导出触发非阻塞 warning toast（“当前工程为空”，原生 dialog 数为 0）并可关闭。
+  - E2E-5 工程往返：主进程对话框保存/新建/打开、schema v10、`project.json` `sampleRate=48000`（R0-AJ）、轨道输入设备与速度往返。
+  - E2E-6 Windows 录音：WASAPI 回环录音实时反馈（红轨/增长片段/计时；R0-BI 改为每 250ms 录音块提交 `data-recording-blocks`：约 650ms 内 1–4 块、之后 1.75s 增加 4–10 块，波形宽度与计时均增长）+ 停止生成片段 + 保存 WAV 非静音。
+  - E2E-7 golden WAV（音频）：命令面板导入 440Hz 源 WAV → `Ctrl+Shift+M` 离线 Bounce → 输出 48k/16bit/立体声/3.5s/440Hz±4/peak/rms 指标对照 golden，源 WAV 字节未改写。
+  - E2E-8 golden WAV（MIDI）：命令面板导入 A4 440Hz MIDI → `Ctrl+Z` 单次撤销同时移除 MIDI 轨与片段、`Ctrl+Y` 重做恢复 → `Ctrl+Shift+M` 离线 Bounce 内置合成器 → 输出 48k/16bit/立体声/3.0s/440Hz±4/peak/rms 指标对照 golden，源 `.mid` 字节未改写。
+  - E2E-9 golden WAV（自动化）：导入 440Hz WAV → 真实 AUTO 编辑器音量曲线取前低后高两点、声像曲线取前左后右两点 → 接受为单次提交（`.auto-btn.active`，`Ctrl+Z` 撤销/`Ctrl+Y` 重做恢复）→ 离线 Bounce → 48k/16bit/立体声/3.5s/440Hz±4 基础指标 + `late` 段 RMS > `early` 段 ×1.5 + 前段左声道 RMS > 右声道 ×1.5、后段右声道 > 左声道 ×1.5。
+  - E2E-10 确认弹窗与焦点：脏工程 `Ctrl+N` 弹出应用内 `alertdialog`（原生 dialog 数为 0、危险样式）、初始焦点在取消按钮、Tab/Shift+Tab 在弹窗内循环、Esc 取消保留工程并把焦点归还到打开前工具栏按钮、再次 `Ctrl+N` 点击确认后新建空工程。
+  - E2E-11 golden WAV（效果链）：导入 440Hz WAV → 离线 Bounce 基线 WAV 通过 `TONE_440_GOLDEN` → 命令面板执行 `addInvertPhase` → 再次离线 Bounce → 反相 WAV 通过基础 golden，`compareWavCorrelation` 在 0.05–1.4s 断言相关系数 < -0.98 且 RMS 差 < 0.002。
+  - E2E-12 golden WAV（MIDI 渲染音频）：命令面板导入 A4 440Hz MIDI → 点击 MIDI 片段选中 → 执行 `renderMidiToAudio` → `Ctrl+Z` 单步撤销同时移除新音频轨与片段并保留 MIDI 片段、`Ctrl+Y` 重做恢复 → `Ctrl+S` 保存工程 → `project.json` schema v10、新音频轨/片段存在、源 MIDI 轨 muted、`media/<mediaId>.wav` 16bit/双声道/440Hz±4/约 2.5s/peak>0.03/rms>0.01。
+  - E2E-13 golden WAV（选区导出）：命令面板导入 440Hz/1.5s WAV → 真实双击片段打开 `.detail-view .waveform` → 波形拖拽选择 10%–90% 区间（编辑器显示“选区”）→ 命令面板 `file:exportSelectionWav` 可用并执行 → 输出 WAV 16bit/单声道/时长 1.12–1.28s/440Hz±4/peak>0.05/rms>0.03，源 WAV 字节未改写。
+  - E2E-14 Provenance 持久化：应用 A 修改工程设置产生 manual/accepted 事务后关闭，使用同一隔离用户数据目录启动应用 B，打开操作记录恢复该条目（文本包含 `projectSettings` 与“修改工程设置”）并可 Esc 关闭，前后两次会话 console/pageerror 均为空。
+  - E2E-15 golden WAV（轨道头音量/声像）：导入 440Hz/1.5s WAV → 离线 Bounce 基线通过 `TONE_440_GOLDEN` → 真实轨道头音量旋钮弹层滑杆设 0.25（读数 `-12.0 dB`）、声像旋钮弹层滑杆设 -1（读数 `L100`）→ 再次离线 Bounce → `adjusted.rms / baseline.rms` 位于 0.21–0.29、`adjusted.peak / baseline.peak` 位于 0.30–0.41、`mid.channelRms[0] > mid.channelRms[1] * 10`、左声道波形相关系数 > 0.98，源文件未改写。
+  - E2E-16 golden WAV（效果器架增益/EQ/压缩/延迟/滤波/混响/失真/合唱/镶边/移相/限制器/颤音/多段动态/自动声像 + 预设 + 自定义预设收藏持久化）：导入 1kHz/1.5s/幅度 0.6 WAV → 离线 Bounce 基线 → 点击轨道头 FX 打开效果器架，真实添加/移除增益（滑杆 0.5，读数 `-6.0 dB`，Bounce 中段 RMS 比 0.44–0.56）、10 段 EQ（1kHz 列设 -12，读数 `-12.0`，RMS 比 0.21–0.29）、压缩器（阈值 -60 dB / 20:1 / 0 ms / 100 ms，断言读数，RMS 比 0.25–0.5 且主频仍 1kHz±5）、延迟（R0-AO：Delay 面板 0.25/0.5/0.5 读数 `250 ms`/`50%`/`50%`，Bounce tail 1.6–2.6s RMS>0.03 且 > 基线 tail×10）、滤波（R0-AP：高通模式 4000Hz/Q1.0 读数 `4.00 kHz`/`1.0`，Bounce 中段 RMS 比基线 0.03–0.12 且主频 1kHz±10）、混响（R0-AQ：Reverb 面板 1.2s/50% 读数 `1.2 s`/`50%`，Bounce tail 1.6–2.6s RMS>0.01 且 > 基线 tail×5）、失真（R0-AR：Distortion 面板驱动 20/混合 100%/输出 50% 读数 `x20.0`/`100%`/`50%`，Bounce 波峰因数 0.9–1.0（基线正弦 0.65–0.76）且 RMS 比基线 1.05–1.3）、合唱（R0-AS：Chorus 面板速率 1Hz/深度 6ms/基础延迟 12ms/混合 50% 读数 `1.00 Hz`/`6 ms`/`12 ms`/`50%`，Bounce RMS 比基线 0.45–1.25 且与基线波形相关度 -0.2~0.85）、镶边（R0-AT：Flanger 面板速率 0.5Hz/深度 2ms/基础延迟 3ms/反馈 60%/混合 50% 读数 `0.50 Hz`/`2 ms`/`3 ms`/`60%`/`50%`，Bounce RMS 比基线 0.35–1.4 且与基线波形相关度 -0.3~0.85）、移相（R0-AU：Phaser 面板速率 0.5Hz/中心 1000Hz/深度 800Hz/混合 50% 读数 `0.50 Hz`/`1.00 kHz`/`800 Hz`/`50%`，Bounce RMS 比基线 0.4–1.4 且与基线波形相关度 -0.6~0.85）、限制器（R0-AV：Limiter 面板天花板 -12dB/混合 100% 读数 `-12.0 dB`/`100%`，Bounce 中段峰值 ≤ 声道天花板×1.01 且 >×0.85（实测 0.1746 vs 0.1776）、峰值比基线 0.34–0.48、RMS 比基线 0.42–0.56）、颤音（R0-AW：Tremolo 面板速率 2Hz/深度 100% 读数 `2.00 Hz`/`100%`，Bounce RMS 比基线 0.52–0.68（理论 0.612）、峰值比 0.85–1.05、波峰窗口 0.105–0.145s RMS>基线 mid×0.8 且波谷窗口 0.355–0.395s RMS<基线 mid×0.2 且 loud>quiet×5）、预设（R0-AX：添加 Delay 预设下拉初始 `custom`/选项 `custom,slapback,echo,dub` → 选 `echo` 读数 `450 ms`/`50%`/`50%` → Ctrl+Z 整组回 `custom` 与 `250 ms`/`30%`/`30%` → Ctrl+Y 恢复 `echo` → Bounce tail 1.6–2.6s RMS>0.03 且 > 基线 tail×10）、多段动态（R0-AY：Multiband 面板低 0dB / 中 -60dB / 高 0dB / 压缩比 20:1 读数 `0.0 dB`/`-60.0 dB`/`0.0 dB`/`20.0:1`，Bounce 主频 1kHz±10、中段 RMS 比基线 0.01–0.08（实测约 0.023）、中段峰值比基线 <0.2（实测约 0.102））、自动声像（R0-AZ：Auto-Pan 面板速率 1Hz/深度 100% 读数 `1.00 Hz`/`100%`，Bounce 右窗 0.15–0.35s 右声道>左×3、左窗 0.65–0.85s 左声道>右×3、整体 RMS 比基线 0.6–1.25）、自定义预设收藏（R0-BA：Auto-Pan 点击 ＋ 保存 `我的自动声像` → 下拉值 `/^u_/`、选中项 `我的自动声像` → ☆ 收藏变 ★ 且选项 `★ 我的自动声像` → 深度改 0.5 回 `custom` → 选回用户预设恢复 `1.00 Hz`/`100%` → localStorage `mondo.effectPresets.v1` version 1/1 条 autopan 预设/收藏 `autopan:<id>`）、预设库导出/删除/导入（R0-BB：真实保存对话框导出 `mondo-effect-presets.json`（parse-ready 等待）→ 断言 version 1/kind/1 条预设/favorites → 点击删出现 ConfirmDialog 含“删除自定义预设”→ 确认后下拉 `custom`/收藏按钮 disabled/localStorage 清空 → 真实打开对话框 + `.rack-import-merge` → ConfirmDialog 预览“含 1 个预设、1 个收藏/保留现有 0 个预设”→ 确认导入恢复用户 id/收藏 ★/读数 `1.00 Hz`/`100%`/localStorage；R0-BG 替换路径：保存第二个“临时预设”(2 预设) → `.rack-import-replace` → ConfirmDialog 预览“含 1 个预设、1 个收藏/清空当前 2 个预设与 1 个收藏”→ 确认后 localStorage 仅 1 个 `我的自动声像` 与 1 个收藏）、噪声门（R0-BD：Noise Gate 面板阈值 -3dB / 启动 5ms / 释放 150ms / 衰减 -60dB 读数 `-3.0 dB`/`5 ms`/`150 ms`/`-60.0 dB`，关门 Bounce 中段峰值比基线 <0.01（minPeak 0.00005/minRms 0.00003）→ 阈值 -12dB 开门 Bounce 主频 1kHz±10、RMS 比基线 0.9–1.05、峰值比 0.9–1.05）；源文件未改写。
+  - E2E-17 性能基线（R0-T）：真实 `Ctrl+O` 打开落盘 schema v10 大工程（24 轨/192 片段/512 音符）→ 校验标题、轨头、片段数；冷启动 < 15s、大工程打开 < 15s、命令面板 < 1.5s、轨道静音 < 1s、18s 大工程 Bounce < 20s、总工作集 < 2048MB、渲染 JS 堆 < 512MB、Bounce WAV 18s±0.15s/48k/16bit/双声道/peak 0.02–0.98/rms>0.005；输出 `MONDO_PERF` 实测（本次冷启动 966ms/打开 213ms/命令面板 39ms/静音 120ms/Bounce 1889ms/保存 234ms/内存 689→725MB/交互帧 59.1fps avg 16.92ms p95 26.4ms max 29.3ms longFrames 0/CPU peak 9%/异常日志 `logs/errors.log` 探针）。
+  - E2E-18 golden WAV（采样器，R0-U）：真实 `Ctrl+O` 打开 schema v10 采样器工程（440Hz/880Hz 源 WAV + 静音音频源轨 + 采样器轨 C5 音符）→ 初始 Bounce 880Hz±5 → 真实 `.sampler-editor` 换源 `tone_a→tone_b`（副标题 Tone B 880）→ Bounce 1760Hz±8 → Root note 改 72（显示 C5）→ Bounce 880Hz±5 → `Ctrl+S` 断言 `project.json` v10 的 `sampleFile/sampleMediaId='tone_b'`、`rootNote=72`、`sampleName='Tone B 880'` 与两份媒体 WAV 存在 → 等标题去 `*` 后 `Ctrl+N` 再重开工程 Bounce 仍 880Hz±5。
+  - E2E-19 golden WAV（真实 SF2，R0-W/R0-AE/R0-AF/R0-AG/R0-BH/R0-BL/R0-BM/R0-BQ）：打开落盘 v10 SF2 工程（MIDI 轨 A4/69 音符，初始音色 “未载入 SF2”）→ 真实 `.instrument-picker` 点击“载入 .sf2…”（真实 `.sf2` 夹具：Golden A 440 program 0 / Golden B 880 program 2 / Golden Split program 4 双 zone / Golden Stereo program 6 左右 440Hz+880Hz / Golden Panned program 8 衰减 60cB+pan +500 / Golden Modulated program 10 pmod velocity→pan + imod velocity→attenuation / Golden Filtered program 12 initialFilterFc 7000c + Q 0 / Golden ModEnv program 14 ModEnv→filterFc -6000c、attack 0.25s）→ 自动选中首 preset、轨头显示 `golden.sf2 - Golden A 440` → Bounce 440Hz±5 → 重开选择器断言 8 项 `[0] Golden A 440`/`[2] Golden B 880`/`[4] Golden Split`/`[6] Golden Stereo`/`[8] Golden Panned`/`[10] Golden Modulated`/`[12] Golden Filtered`/`[14] Golden ModEnv` → 选 Golden B 880 → Bounce 880Hz±8 → 选 Golden Split → A4(69) 命中低键区 440Hz（旧单 zone 取首 zone 会得到约 554Hz）Bounce 440Hz±5 → 选 Golden Stereo → 真实 Bounce 断言 `channels=2`、`channelFrequenciesHz[0]=440±5`、`[1]=880±8` → R0-BH 选 Golden Panned → 真实 Bounce 断言右声道 RMS>左声道×10、左声道<0.01、右声道 440Hz±5、整体 RMS 比 program 0 基线 0.35–0.75 → R0-BL 选 Golden Modulated → 真实 Bounce 断言右声道 RMS>左声道×3、右声道 440Hz±8、整体 RMS 比 program 0 基线约 `10^(-(100×100/127)/200)` ±25% → R0-BM 选 Golden Filtered → 真实 Bounce 断言整体 RMS 比基线 0.15–0.85（低通衰减）、左声道 440Hz±8 → R0-BQ 选 Golden ModEnv → 真实 Bounce 断言 early 段 RMS > late 段 RMS×3 且 late 段 RMS>0（ModEnv 关闭低通）→ 切回 Golden B 880 → 命令面板 `file:save` 等标题去脏后断言 `project.json` v10 的 `instrument.source='file:golden.sf2'`、`program=2`、`name` 含 `Golden B 880`、`media/instruments/golden.sf2` 存在 → 关闭重启重开工程无需重选 SF2 直接 Bounce 880Hz±8 且选择器恢复 8 个 preset → 删除工程内 SF2 文件重启重开出现“SF2 音色文件缺失”非阻塞 warning。
+  - E2E-20 采样器缺失源/键区越界（R0-X）：打开 `采样器限制` 工程（sampler 引用 `missing_tone`）→ 点击采样器音色按钮 → `[data-sampler-error]` 显示“采样源缺失或尚未载入：Missing Tone” → 下拉选 `tone_a` 错误消失且试听无错误 → 最低/最高键设 `80/90` 点试听显示“超出键区 80–90” → 应用并 Bounce：48k/16bit/双声道/7.5s、peak<0.001、rms<0.0005（越界音符不发声）。
+  - E2E-21 多轨录音与输入监听（R0-BJ）：新增 2 条音频轨均选 WASAPI 回环 → 监听按钮 `data-input-monitor` off→on 出现 warning“输入监听已开启”（含“耳机”）→ off → 两轨 `.mini-btn.r` 同时 active=2 → 开始录音后两轨 `[data-recording-preview]`、红轨头/红轨 2/2、REC 状态含 `2 轨` → 约 650ms 两轨各 1–4 块、播放 440Hz 1.5s 后再 1.75s 各增加 4–10 块 → 停止生成两个“录音”片段且预览清除 → Ctrl+Z 单步同时移除两片段、Ctrl+Y 恢复 → 保存 `project.json` 两条音频轨各含“录音”片段且两份媒体 WAV 时长>1.2s/peak>0.02/rms>0.005。
+  - E2E-22 片段离线变速变调（R0-BN）：导入 440Hz/1.5s 音频 → 选中片段 → 命令面板 `timeStretch` 打开对话框（预览 1.50s）→ +12 半音保持时长 → 应用后离线 Bounce 3.5s/约 880Hz±10/peak>0.08/rms>0.02 → Ctrl+Z 撤销后 Bounce 恢复 440Hz±6/3.5s → 再设 2× 拉伸（预览 3.00s）→ 应用后 Bounce 5.0s±0.12 且仍 440Hz±6 → 保存工程片段时长约 3.0s 且 media WAV 约 3.0s/440Hz±6。
+  - E2E-23 批量音频文件处理（R0-BO）：命令面板 `batchProcess` 打开面板 → 多选 `batch-a.wav`(440Hz/0.5s)/`batch-b.wav`(880Hz/0.5s)/`batch-bad.wav`(损坏文本) → 3 项列表 → 选择输出目录 → +12 半音 + 峰值标准化到 -1dBFS → 开始处理 → 汇总“完成 2/失败 1”，状态 `[done,done,error]` 且损坏项显示可读错误、出现重试按钮 → 输出 `batch-a_processed.wav`≈880Hz、`batch-b_processed.wav`≈1760Hz，均单声道（保持源声道）/48k/16bit/0.5s/峰值 0.8–0.95/有效 RMS → 关闭面板且无 console/pageerror。
+  - E2E-24 golden WAV（EffectRegistry 离线 Process，R0-BR）：导入 440Hz/1.0s/幅度 0.25 WAV → 基线 Bounce → 命令面板 `processAudio` 打开处理片段对话框（`data-process-id=process:gain`、默认 noop 禁用应用、3 个算法选项来自 `effectRegistry`）→ 设增益 -6 dB（读数 `-6.0 dB`）→ 试听预览显示 `时长 1.00s`/`峰值 -18.0 dBFS` 并可停止 → 应用后 Bounce 峰值比 ≈ `10^(-6/20)`、时长 3.0s/440Hz → Ctrl+Z 撤销恢复基线峰值 → 切 `process:peakNormalize`（默认目标 -1 dBFS）应用 → Bounce 峰值比 ≈ `10^(-1/20)/0.25`、440Hz/3.0s → 切 `process:timeStretch` 设倍率 2（预计 `2.00s`）/变调 +12（`+12.0 半音`）→ Esc 取消不写工程 → 无 console/pageerror。
+- [x] A4 `pnpm build`：生产构建通过（允许既有 Bounce 动态导入警告）。
+- [x] A5 `pnpm audit:capabilities`：生成 `docs/audit/command-inventory.md` 与 `tests` 中 CMD 注册审计一致（172 命令 / 14 分类 / 29 AI 工具 / 0 未注册常量 / 运行期统一能力 `capabilityRuntime` 201 项 = 172 命令 + 29 AI 工具；AI 工具表含暴露/需预览/文档锚点/手动路径）。
+- [x] A6 `qualityContract`（随 `pnpm test`）：`src`+`electron` 产品源码无空 catch / 空块注释 catch；无 `.catch(() => undefined/null/false/true/0/''/{})` 静默拒绝；扫描 >100 个按钮中图标按钮均有 `title`/`aria-label`/`aria-labelledby` 或 `data-command-id`。
+
+## B. 启动、菜单、窗口与可发现性（人工为主）
+
+| ID | 验收项 | 操作/预期 | 类型 | 状态/证据 |
+|---|---|---|---|---|
+| B1 | 启动主窗口不白屏、标题正确 | 启动生产/开发应用；窗口出现、标题含 Mondo、点击菜单无报错；E2E-1 自动覆盖基础 | 自动+人工 | [x] E2E-1；视觉待人工 |
+| B2 | 10 个顶层菜单项可展开，长菜单不截断 | 逐个点击文件/编辑/多轨/片段/效果/收藏/视图/助手/窗口/帮助；面板在视口内可滚动；禁用项有原因/不假入口 | 人工 | [ ] 自动 E2E-1 验证主菜单/视图菜单来自 CapabilityRegistry（含视图切换项）与禁用原因 tooltip；E2E-2 验证右键菜单操作项来自 CommandSummary；主菜单/视图/右键/工具栏提示已统一，效果菜单 reverbBus 入口与整菜单人工走查待补 |
+| B3 | 菜单展开后悬停其他一级自动切换 | 点“效果”→悬停“视图/帮助”自动切换内容；移出菜单栏+面板关闭；未展开时悬停不打开 | 自动+人工 | [x] E2E-1 自动；人工待体验 |
+| B4 | 弹窗/浮层焦点、Esc、外部点击、z-index 一致 | 首选项/关于/快捷键/右键菜单/旋钮弹层：Esc/外部点击关闭、不被轨道/面板裁剪、位置在视口内 | 人工（部分自动） | [ ] E2E-2 覆盖旋钮弹层；E2E-10 验证应用内确认弹窗初始焦点/Tab 焦点陷阱/Esc 取消与焦点归还；全部 20 个 `modal-backdrop` 弹窗接入 `useModalFocus`（合同测试兜底）；`modalEscapeContract` 扫描所有 modal-backdrop 具备 Esc 并禁止阻塞 alert/confirm；人工视觉走查待补 |
+| B5 | 命令面板/搜索长尾命令 | 无鼠标全键盘可搜索中文/英文/分类并执行；禁用项显示原因；Ctrl+Shift+P 打开、Esc 关闭 | 自动+人工 | [ ] 自动 E2E-3 已覆盖核心（搜索/禁用原因/执行/Esc/重复上次动态标签）；人工体验/长列表视觉待走查 |
+| B6 | 重复上次命令 | 执行可重复编辑/效果/视图命令后 `edit:repeatLast`（`Ctrl+R`）显示“重复 <中文标签>”并再次执行；无目标/目标禁用显示原因且不执行；非可重复命令不覆盖目标 | 自动+人工 | [x] 自动 repeatLast 单元 3 项 + E2E-3（`新增音频轨` 重复新增第二轨）；人工快捷键体验待走查 |
+| B7 | 操作记录 / Provenance 审计视图、导出与恢复 | 命令面板/编辑菜单打开只读操作记录；显示来源（手动/处理/Agent/系统）、状态（已接受/已拒绝/已过期）、时间、diff 摘要与参数；可导出 JSON；跨重启恢复最近记录；Esc/背景/关闭按钮关闭；不修改工程 | 自动+人工 | [x] 自动 TransactionHistoryDialog SSR 2 项 + transactionExport 2 项 + transactionLogPersistence 2 项 + E2E-4（`manual/accepted` 工程设置条目、导出 `transaction-history.json` 内容断言、Esc）+ E2E-14（应用级 localStorage 跨重启恢复最近 100 条、损坏存储容错）；不写入工程 schema |
+| B8 | 统一通知 / 错误反馈 | 警告/错误/成功以非阻塞 toast 显示，含消息/detail/关闭按钮，自动消失或可手动关闭；不再使用阻塞式 `window.alert`；命令派发异常有可见错误通知 | 自动+人工 | [x] 自动 notificationStore 4 项 + NotificationHost 1 项 + E2E-4（空工程导出 warning toast、原生 dialog 数为 0、关闭消失）；`src` 内 `window.alert` 0 处；人工视觉体验待后续 |
+| B9 | 统一确认弹窗与焦点归还 | 未保存新建/关闭/恢复与删除文件等确认改为应用内 `alertdialog`；取消/确认/Esc/背景行为正确；打开时聚焦取消、Tab 焦点陷阱、关闭后焦点归还原元素；不触发 Electron 原生 dialog | 自动+人工 | [x] 自动 confirmStore 2 项 + ConfirmDialog 2 项 + E2E-10（脏工程 Ctrl+N 取消保留/焦点归还/确认新建、原生 dialog=0）；`src` 内 `window.confirm` 0 处；全部 20 个 `modal-backdrop` 弹窗接入 `useModalFocus`，`modalEscapeContract` 强制焦点与 Esc 合同 |
+| B10 | ErrorBoundary 兜底 | React 未捕获错误不白屏；显示可读错误信息、堆栈与 Reload / Copy error 恢复按钮；记录 console 崩溃日志；无错误时正常渲染 | 自动+人工 | [x] 自动 ErrorBoundary 3 项（派生错误状态、`[mondo] renderer crash:` 日志、兜底界面与按钮、正常渲染 children）；真实触发白屏恢复人工体验待后续 |
+
+## C. 工程、媒体、保存与导出（R1 重点）
+
+| ID | 验收项 | 操作/预期 | 类型 | 状态/证据 |
+|---|---|---|---|---|
+| C1 | 新增空音频轨/MIDI 轨（工具栏/菜单/右键） | 空白多轨区域或左侧空白右键可新增音频/MIDI 轨；空工程右键可用；不导入占位素材；轨道右键可复制/删除目标轨道 | 自动+人工 | [x] E2E-2（空白右键新增 + 轨道右键复制命令真实执行）+ contextCommands 2 项单测；工具栏路径复用命令但待补点击验收 |
+| C2 | 保存→新建→打开往返 | 有音轨/输入设备/速度的工程保存后 `project.json` schema 正确，重新打开轨道/设置还原 | 自动+人工 | [x] E2E-3 核心往返 |
+| C3 | 自动保存/崩溃恢复/脏状态确认 | 开启恢复启动工程；修改未保存关闭有确认；异常退出后恢复提示可用 | 人工 | [ ] 待 R1.3 实现/验证 |
+| C4 | 缺失媒体可见并可重新链接 | 删除/移动工程 media 后打开工程：列出缺失媒体、可定位/重链/保留占位，不静默丢片段 | 自动+人工 | [ ] 待 R1.1 实现 |
+| C5 | 导入音频/MIDI/MusicXML/SF2 全格式冒烟 | WAV/MP3、MIDI、MusicXML、SF2 导入后媒体/轨道/MIDI/乐谱/音源正确，错误文件有可读提示 | 人工 | [ ] E2E-7/8 自动覆盖 WAV/MIDI 导入（均走事务）；MusicXML/SF2/MP3/错误文件与真实流程待 R1/R6 验收 |
+| C6 | 导出混音/分轨/选区 WAV/MP3/MIDI/MusicXML | 导出文件可被独立播放器/解析器读取，与实时播放电平/时长一致；取消/进度/覆盖提示正确 | 自动+人工 | [ ] E2E-7/8/11 已自动断言整曲 WAV 导出（音频 clip、MIDI 内置合成器、效果链反相双 Bounce 波形反相关）48k/16bit/立体声/时长/440Hz±4/peak/rms；E2E-12 断言 MIDI 片段渲染音频轨落盘媒体 WAV（440Hz/双声道/约 2.5s/peak/rms）；E2E-13 断言编辑器波形选区导出 WAV（16bit/单声道/约 1.2s/440Hz）；分轨/MP3/MIDI/MusicXML 与实时播放一致性待补 |
+| C7 | 采样率口径 | 工程采样率/引擎/录音/Bounce/导出/项目设置显示一致 | 自动+人工 | [x] R0-AJ 已修：`DEFAULT_SAMPLE_RATE=48000` 贯穿 createProject/AudioEngine/Bounce/Recorder/导出回退与设置弹窗初始值；trim 过零点窗口按实际采样率换算；`clip.test.ts` 4 项 + E2E smoke 保存断言 `project.json` `sampleRate=48000`；旧 44.1k fixture 仍兼容；硬件原生采样率/延迟显示待 BUG-001 人工 |
+| C8 | 工程设置单事务 | 修改名称/速度/拍号/调性后确定生效；一次 Ctrl+Z 同时回退；`project.json` 保存正确 | 自动+人工 | [x] 自动 E2E-4 + transactionService 单元测试；保存路径由 E2E-5 覆盖 |
+| C8b | AI/导入/渲染单事务 | AI 多动作工具、导入音频/MIDI/MusicXML 与 MIDI 渲染音频轨折叠为单个撤销步骤；`{ok:false}`/异常回滚不残留；来源日志记录 agent/manual | 自动+人工 | [x] 自动 projectTransaction 5 + toolsTransaction 2 + E2E-8 导入单步撤销重做 + E2E-12 MIDI 渲染单步撤销重做；AI 真实面板对话流程待 R7 人工验收 |
+
+## D. 首选项与音频硬件（R2 重点）
+
+| ID | 验收项 | 操作/预期 | 类型 | 状态/证据 |
+|---|---|---|---|---|
+| D1 | 首选项完整分类 | 常规/外观/音频硬件/声道映射/播放录制/自动保存/设备/多轨编辑/效果/媒体缓存/标记元数据/时间显示/AI/快捷键等页签可打开、可重置、保存后重启保留 | 人工 | [ ] 待 R2.1（当前支持启动/音频硬件/配置与元信息/MIDI 输入/AI 助手，R0-AK 新增音频硬件页；其余分页与重置持久化待补） |
+| D2 | 设备检测/启用禁用/默认配置 | 音频硬件页列出输入输出设备（名称+稳定 id+通道/采样率能力）；启用/禁用/默认输入输出/时钟/采样率/延迟/声道映射；热插拔刷新；测试音/电平/回环诊断有结果；不伪造 MME/ASIO | 人工 | [ ] R0-AK 已实现输入/输出设备清单/引擎诊断（状态/采样率/基础与输出延迟/输出声道）/440Hz 测试音/刷新/输出 setSinkId 切换（E2E-1 自动覆盖 48000Hz 诊断与刷新）；R0-AL 默认输入/输出偏好持久化 `~/.mondo/state.json`、启动应用输出偏好、录音未指定轨道输入时使用全局默认输入、热插拔刷新与不可用已保存输出回显；R0-AM 设备启用/禁用复选框与 `disabledAudioInputIds/disabledAudioOutputIds` 持久化、禁用当前默认清空偏好、TrackHeader 过滤禁用输入并显示“已禁用设备”、TransportBar 拒绝已禁用轨道输入（E2E-1 禁用回环重开仍禁用/重新启用）；R0-AN 诊断自检（设备枚举/输入输出设备/引擎采样率/延迟/输出路由/已保存偏好/禁用设备/时钟源逐项 ok/warn/error）+ 左右声道 StereoPanner 测试音（E2E-1 运行自检断言 48000Hz/clock/media-devices 与左右声道消息）；R0-BK 延迟模式（interactive/playback，写入 `state.json` 并经 latencyHint 应用，`setLatencyMode` 播放/录音中拒绝、非播放时重建 AudioContext）与引擎报告延迟标定（基础/输出/合计 ms + 估算输出缓冲帧数，非声学往返测量）、输入声道映射 auto/swap/left-both/right-both（Recorder 停录组装 AudioBuffer，单声道设备处理）、时钟源明确固定 Web Audio 主时钟；E2E-1 自动验证标定/延迟模式/声道映射偏好与重开持久化；剩余声学往返标定、真实多声道/USB 麦人工验收待 R2.2（BUG-001/BUG-008） |
+| D3 | 轨道输入引用已配置设备 | 首选项禁用某设备后随轨迹选择器不再可选；默认/断开状态明确；已保存设备断开保留值并提示 | 自动+人工 | [ ] 当前轨道头枚举真实设备；R0-AL 全局默认输入在轨道未指定输入源时生效；R0-AM 首选项禁用设备后轨道选择器过滤并保留“已禁用设备：<label>”（录音入口拦截并报错）；设备断开保留值/热插拔状态提示与设备配置持久化完整联动待 R2.3 人工验收 |
+| D4 | 真实麦克风录音 | 选择 Realtek 内置麦 → R 预备 → 录音（预备拍/计数）→ 停止生成片段、保存重载播放有声音 | 硬件人工 | [ ] 待真实麦克风人工验收（BUG-008） |
+| D5 | Stereo Mix / USB 麦克风 | Windows 启用立体声混音并确认出现在设备列表；USB 麦接入后出现并可录；分别保存重载 | 硬件人工 | [ ] 待设备可用时人工验收（BUG-008） |
+| D6 | 回环虚拟输入 | 选择“系统声音回环 (Windows WASAPI)”可录入系统输出；录音时红轨/每 250ms 录音块刷新增长波形与推进屏幕滚动（R0-BI）/计时，停止成“录音”片段，WAV 非静音；R0-BJ 两条音频轨可同时 R 预备、回环同时采集、一次撤销/保存两 WAV，输入监听开关含防啸叫提示 | 自动+人工 | [x] E2E-6 单轨（含分块预览 1–4 块/1.75s 增加 4–10 块断言）与 E2E-21 双轨同时录音/监听提示/单事务撤销/双 WAV 自动通过；多物理输入与监听听感待人工确认（BUG-008） |
+
+## E. 波形编辑、工具、选区、标记、对齐（R3/R4）
+
+| ID | 验收项 | 操作/预期 | 类型 | 状态/证据 |
+|---|---|---|---|---|
+| E1 | 波形详情选区/播放选区/播完停止 | 选择范围、播放仅选区、播完自动停；点击定位、通道显示切换/颜色 | 人工 | [ ] 待 R3.4 完善 |
+| E2 | 工具切换与编辑 | 工具条切换移动/剃刀/滑动/时间选区/框选；光标与叠加层同步；状态机测试 | 自动+人工 | [ ] 待 R3.2 实现 |
+| E3 | 剪贴板/编辑动作 | 复制/粘贴/粘贴到新文件/混合粘贴/交叉淡化粘贴/删除/波纹删除；多剪贴板槽 1–5（如实现） | 自动+人工 | [ ] 待 R3.3 |
+| E4 | 标记与对齐/过零 | 添加/移动/重命名/颜色/删除标记、上下一标记跳转；对齐标尺/标记/剪辑/循环；过零调整/吸附 | 自动+人工 | [ ] 待 R3.5/R3.6 |
+| E5 | 时间显示与状态栏 | 切换十进制/SMPTE/采样/小节拍/自定义；状态栏字段显隐并持久化 | 人工 | [ ] 待 R3.7 |
+
+## F. 多轨编排、剪辑、混音、工作区（R4 重点）
+
+| ID | 验收项 | 操作/预期 | 类型 | 状态/证据 |
+|---|---|---|---|---|
+| F1 | 触摸板手势 | 多轨区双指滑动=平移（不缩放）；Ctrl+捏合/Ctrl+滚轮=以指针为锚缩放；左面板上下滑=调整轨高 | 自动+人工 | [x] `arrangeNavigation.test` + E2E-2 轨高；真机触摸板待人工 |
+| F2 | 轨道头自适应与弹层 | S/M/L 各高度无重叠/横向溢出；音量弹层不被裁剪；声像弹层横向 L100—C—R100 拖值生效 | 自动+人工 | [x] E2E-2；其他状态（超窄窗口等）后续回归 |
+| F3 | 剪辑分段/移动/循环/分组/锁定/唯一拷贝等 | 复选框拆分/合并/分组挂起/取消组/锁定/循环/编辑源文件/链接媒体/置顶置底；保存重载一致、撤销正确 | 人工 | [ ] 待 R4.3 逐项验收（部分命令已存在，状态待审） |
+| F4 | 淡入淡出/交叉淡变/关键帧包络/自动化 | 预设/手柄编辑、自动交叉淡化、剪辑增益/声像/效果关键帧、轨道自动化曲线；实时与 Bounce 一致 | 自动+人工 | [ ] E2E-9 已自动验证轨道音量/声像自动化真实编辑器取点、单事务接受/撤销重做与离线 Bounce 包络一致；淡入淡出/交叉淡变/关键帧/实时回放一致性待补 |
+| F5 | 混音器/总线/路由/电平表 | 每轨通道条、发送、总线/主输出；电平表范围/峰值保持/重设；输入输出路由与轨道头同步；无爆音/断链 | 人工 | [ ] 待 R4.1/R4.5（现有效果链基础需验收） |
+| F6 | 工作区/视图/窗口 | 工作区预设保存/重置；面板显隐/布局恢复；缩放/时间显示/波形通道/状态栏/测量表；切换视图不丢状态 | 自动+人工 | [ ] 待 R4.6（当前部分存在） |
+| F7 | 节拍器 | 启用/静音/音量/模式编辑/多种声音/预备拍与录音同步/输出路由 | 人工 | [ ] 待 R4.8 验收（部分存在） |
+
+## G. 效果、收藏、批处理与分析（R5 重点）
+
+| ID | 验收项 | 操作/预期 | 类型 | 状态/证据 |
+|---|---|---|---|---|
+| G1 | 现有基础效果链与混音分析 | 添加 EQ/压缩/增益/声像/反相，实时听感与 Bounce 一致；旁路/移除/参数更新不打断播放；保存重载保留 | 自动+人工 | [ ] 既有能力待当前版本人工验收（部分单测） |
+| G2 | EffectRegistry 与离线处理事务 | 实时效果与 Process 分离；处理可预览/应用/取消/撤销；作用域 clip/track/bus/master；参数曲线/预设 | 自动+人工 | [ ] R0-BR 首切片已补：`EffectRegistry` 注册 17 实时效果 + 3 离线 Process（增益/峰值标准化/变速变调），统一元数据/参数范围/默认值/格式/作用域/预设（`effectRegistry.test.ts` 6 项）；`AudioProcessDialog` 片段处理（`data-process-select/param/preview/stop/apply/cancel`）：试听预览不写工程、应用单事务可 Ctrl+Z、取消/Esc 不写工程；`batchProcess` 共用 registry 内核；`clip:processAudio` 命令+右键菜单；E2E-24 真实 Bounce 增益/撤销/峰值标准化/取消已验证；真实听感/更多作用域（track/bus/master/session）/参数曲线与更多算法待 R5.1 后续 |
+| G3 | 分类效果逐波验收 | 生成/振幅动态/延迟回声/滤波均衡/调制/降噪恢复/混响/立体声/时间变调各效果有 fixture 指标、参数说明与听感验收 | 自动+人工 | [ ] 待 R5.2–R5.8 分波次 |
+| G4 | 收藏夹宏 | 内置宏（标准化/电话语音/限幅/升降调/降噪/淡入淡出等）+ 用户录制/编辑/排序/删除/导入导出/应用范围 | 自动+人工 | [ ] 待 R5.9 |
+| G5 | 批处理 | 队列、处理链、输出格式/命名、进度/取消/失败报告、结果可打开 | 自动+人工 | [ ] 待 R5.10 |
+| G6 | VST/插件边界 | 菜单/帮助不存在可点击假插件；明确内置效果替代说明 | 人工 | [ ] 待 R5.11 文档/帮助同步 |
+
+## H. MIDI、演奏台、乐谱桥、采样器/SF2（R6 重点）
+
+| ID | 验收项 | 操作/预期 | 类型 | 状态/证据 |
+|---|---|---|---|---|
+| H1 | 采样器全链路 | 从片段/文件创建→编辑器打开→改 root/键区/ADSR/cutoff/gain→试听不同键→钢琴卷帘/演奏台播放→实时与 Bounce 非静音且音高关系正确→保存重载源媒体恢复→换源/缺失源/撤销错误路径 | 自动+人工 | [ ] 自动化 R0-U/R0-X 已收口：换源 440→880Hz、Root note 60→72、Bounce 880→1760→880Hz、保存重载、键区门控（`triggerSampleNote`+LiveInstrumentRuntime）、缺源/越界 alert 反馈、换源释放旧 voice 用新 buffer、越界 Bounce 静音（sampler 3 + liveInstrumentRuntime 11 + golden E2E-18/20）；真实 MIDI 键盘/硬件监听与人工演奏台/钢琴卷帘听感待 BUG-008 人工矩阵 |
+| H2 | SF2 与内置合成器/GM 鼓组 | 加载用户 SF2/Program/Bank/卸载/缺失提示；内置合成预设与鼓组在轨道/演奏台/Bounce 一致；真实 USB MIDI 人工验收 | 硬件人工 | [ ] R0-W/AE/AF/AG/AH/BH/BL/BM/BQ 已补：真实 SF2 RIFF/pdta 解析、多 zone keyRange/velRange/overridingRootKey、stereo linked sample、实时多层 zone 叠加、igen 48 initialAttenuation 与 igen 17 pan 静态增益/声像、显式 pmod/imod 调制器（Velocity/Key 源、concave/convex 曲线 → attenuation/pan/coarse/fine tune/filterFc/filterQ；含 instrument 全局 zone 与实时 pitchOffset）、igen 8/9 initialFilterFc/Q 低通 Biquad 滤波与 Note-On 默认调制器（velocity→attenuation 960cB concave、velocity→filterFc -2400c linear；默认 cutoff≥13400 且 Q=0 bypass）、R0-BQ ModEnv/ModLFO/VibLFO 包络/LFO（igen 5/6/7/10/11/21–30 timecents/absolute cents 解析、ModEnv delay/attack/hold/decay/sustain/release 曲线与实时 ADSR、ModLFO/VibLFO→detune/filter detune、释放/停止/清理）与默认调制器 CC1/通道压力→vibLfoToPitch 50c、CC7/CC11→attenuation 960cB、CC10→pan 500（实时 `setController`/`setChannelPressure` 经 InputRouter/MidiInput 注入；弯音沿用实时 ±2 半音路径；离线 MidiNote 无 CC）、工程内 `media/instruments` 持久化/重开重新绑定/缺失 warning、真实音色选择器载入 golden.sf2 → Golden A 440 / Golden B 880 / Golden Split 低键区 440 / Golden Stereo 左右 440+880 逐声道 / Golden Panned 右声道 440Hz 且 -6dB 衰减 / Golden Modulated 右偏+额外衰减 / Golden Filtered 低通衰减 / Golden ModEnv early RMS>late×3 包络关闭低通 → Bounce 保存/重启重开 Bounce 880Hz 与 8 preset 恢复 → 删 SF2 后缺失 warning；剩余链接调制器、CC91/CC93 发送、其他目标 generator、preset 级 generator 叠加/交叉淡变、Biquad Q 精确映射与真实 USB MIDI 硬件待 R6.3/R6.5 |
+| H3 | 演奏台 Take/叠录/Punch/Step/多 Take/自动化 | 录制/预览/接受/拒绝/撤销、循环边界、按层静音恢复、Step 和弦、外接 MIDI/Clock/MPE/控制器真实设备验收 | 自动+人工 | [ ] 单测较多；真实 UI/硬件待 R6.5 人工验收（BUG-008） |
+| H4 | 钢琴卷帘编辑 | 绘制/选择/移动/缩放/力度/量化/移调/音阶高亮/吸附/复制粘贴/撤销与保存重载 | 人工 | [ ] 待 R6.4 验收 |
+| H5 | 乐谱桥 | MusicXML 多 part 往返、五线谱/简谱、抓谱草稿/修正、速度拍号和弦分析、练习建议、音频跟随；真实音频样本限制说明 | 自动+人工 | [ ] 自动合成样本有过记录；真实样本/边界待 R6.6 |
+| H6 | 单声部音频转 MIDI | 选区/整段转写、置信度展示、预览/接受/拒绝、生成 MIDI clip、撤销；真实人声样本验证 | 人工 | [ ] 待 R6.6 验收 |
+
+## I. AI 助手与 Agent 原生（R7 重点）
+
+| ID | 验收项 | 操作/预期 | 类型 | 状态/证据 |
+|---|---|---|---|---|
+| I1 | 手工控件 vs AI 双入口一致 | 同一能力手工操作与 Agent 调用结果一致；Agent 不绕过事务/预览；无隐藏写入 | 自动+人工 | [ ] R0-Q 已实现写工具试运行预览卡 + 接受/拒绝/停止自动拒绝 + 接受单事务/agent Provenance 单测；仍未统一到 CapabilityRegistry，需真实模型/Eval 与人工流程验收（BUG-006） |
+| I2 | 分析/提案/预览/接受/拒绝/撤销 | Agent 分析后输出带证据（时间码/置信度）的提案；可试听/对比/接受/拒绝；拒绝不改变工程；接受可撤销可追溯 | 自动+人工 | [ ] 自动 toolPreview 2 + assistantToolPreview 3 + AssistantToolPreviewCard 1 验证写工具 diff 预览、接受后单次撤销+Provenance、拒绝/停止不改工程；试听/对比/置信度证据与真实模型流程待 R7.2–R7.4 |
+| I3 | 技能/工作流与隐私 | 录音整理/修复/混音/扒谱/批处理技能可查看编辑；每个技能有手工路径；API Key 安全；不自动上传音频/工程 | 人工 | [ ] 待 R7.5–R7.7 |
+
+## J. 帮助、文档与发布（R8 重点）
+
+| ID | 验收项 | 操作/预期 | 类型 | 状态/证据 |
+|---|---|---|---|---|
+| J1 | 帮助菜单与快捷键/关于/日志 | 快捷键表可查看；关于显示版本/Electron/Node/构建；日志目录可打开；反馈信息可复制 | 人工 | [ ] 占位弹窗存在；反馈/日志流程待 R8.3 |
+| J2 | 帮助文档站点与应用内帮助 | F1/搜索/上下文帮助/命令锚点/示例工程教程/离线可用；命令↔帮助页覆盖测试 | 自动+人工 | [ ] 待 R8.1/R8.2 |
+| J3 | 验收与发布质量门 | `pnpm verify`（typecheck+unit+E2E+build）全绿；人工验收清单逐项记录证据；已知问题/版本说明发布 | 自动+人工 | [ ] R0-A 已建立 `pnpm verify` 与 E2E smoke；后续里程碑持续补 |
 
 ---
 
 ## 维护约定
 
-1. 每次新 milestone 落地后，**追加**新章节
-2. 章节内条目初始全部未勾选
-3. 人工测试通过 → 改成 `[x]`
-4. 失效 / 删功能 → 删除对应条目（不要留着误导）
-5. 大改 / 重写 → 整章节重建（保留版本号在标题里，比如「L4（旧 wavesurfer）」）
-
----
-
-## L6 — 菜单与轨道头重做
-
-> spec: [260624-menu-and-track-header-redo](260624-menu-and-track-header-redo/README.md)
-> **状态：阶段 1 + 阶段 2 已实现**。所有条目初始为 0 勾选，等人工验收。
-
-### L6.0 全局
-
-- [ ] L6.0.1 commandBus 单例可注册 / dispatch / 订阅 enable 变化
-- [ ] L6.0.2 命令 id / label / shortcut / enabled / submenu / run 接口齐
-- [ ] L6.0.3 顶栏 9 个按钮（File / Edit / Multitrack / Clip / Effects / Favorites / View / Window / Help）位于 TitleBar 下方独立一行
-- [ ] L6.0.4 outside-click / Esc 关闭菜单
-- [ ] L6.0.5 菜单项 enable 状态随 store 状态变化自动刷新
-- [ ] L6.0.6 快捷键统一 Win Ctrl 风格，不区分 Cmd
-- [ ] L6.0.7 焦点在 input / textarea 时快捷键不抢
-- [ ] L6.0.8 ESC 单一按键 → Deselect
-
-### L6.1 File 菜单
-
-> spec: [phase-1-menu-skeleton-and-file](260624-menu-and-track-header-redo/phase-1-menu-skeleton-and-file/README.md)
-
-- [ ] L6.1.1 New（Ctrl+N）清空工程，dirty 时弹确认
-- [ ] L6.1.2 Open...（Ctrl+O）弹目录选择
-- [ ] L6.1.3 Open Recent 子菜单列出 recentProjects，点击加载
-- [ ] L6.1.4 Open Recent 底部"清空最近"可用
-- [ ] L6.1.5 Close 等同 New 但走 close 语义
-- [ ] L6.1.6 Save（Ctrl+S）走 saveProject
-- [ ] L6.1.7 Save As...（Ctrl+Shift+S）强制弹目录
-- [ ] L6.1.8 Revert：没有 projectPath 时 disabled；dirty 提示后 loadProject(path)
-- [ ] L6.1.9 Import Audio File... 走 openWav 流程
-- [ ] L6.1.10 Import MIDI... 弹 .mid 选择 → parseMidi → importMidiClip
-- [ ] L6.1.11 Import MusicXML... 走 openMusicXmlDialog → parseMusicXml → importMidiClip
-- [ ] L6.1.12 Import 缺 MIDI track 时自动 addMidiTrack
-- [ ] L6.1.13 Export Selection as WAV... 没有 DetailView 选区时 disabled
-- [ ] L6.1.14 Bounce to WAV...（Ctrl+Shift+M）弹 saveWavDialog → 写 WAV
-- [ ] L6.1.15 Export MIDI as SMF... 没有 midi clip 时 disabled
-- [ ] L6.1.16 Export as MusicXML... 没有 midi clip 时 disabled
-- [ ] L6.1.17 Project Settings... 弹窗可改 name / sampleRate / tempo / loop
-- [ ] L6.1.18 Exit 调 window.close
-
-### L6.2 Edit 菜单
-
-> spec: [phase-2-edit-and-multitrack](260624-menu-and-track-header-redo/phase-2-edit-and-multitrack/README.md)
-
-- [ ] L6.2.1 Undo（Ctrl+Z）走 store.undo
-- [ ] L6.2.2 Undo label 动态显示最后一次提交标签
-- [ ] L6.2.3 Redo（Ctrl+Shift+Z）走 store.redo
-- [ ] L6.2.4 Cut（Ctrl+X）= Copy + Delete
-- [ ] L6.2.5 Copy（Ctrl+C）走 copySelection
-- [ ] L6.2.6 Paste（Ctrl+V）走 pasteAtPlayhead
-- [ ] L6.2.7 Delete（Delete 键）走 deleteSelection
-- [ ] L6.2.8 Duplicate（Ctrl+D）走 duplicateSelection（创建 buffer 副本）
-- [ ] L6.2.9 Select All（Ctrl+A）选中第一个 clip（多选未实装）
-- [ ] L6.2.10 Deselect（Esc）清 selection + currentClipId
-- [ ] L6.2.11 Preferences... 占位弹窗
-- [ ] L6.2.12 全部命令 enabled 状态实时跟随 store
-
-### L6.3 Multitrack 菜单
-
-- [ ] L6.3.1 Add Audio Track 创建空 audio track（无 clip）
-- [ ] L6.3.2 Add MIDI Track 走 addMidiTrack
-- [ ] L6.3.3 Delete Track 至少保留 1 条时 disabled
-- [ ] L6.3.4 Rename Track... 弹输入框 → 改名
-- [ ] L6.3.5 Track Color... 调 setTrackColor
-- [ ] L6.3.6 Mute All Tracks / Unmute All
-- [ ] L6.3.7 Unsolo All
-- [ ] L6.3.8 Solo All disabled（互斥机制下不支持）
-- [ ] L6.3.9 Arm for Recording 切换 armed 标志
-- [ ] L6.3.10 Track Mixer... 占位
-
-### L6.4 Solo 互斥
-
-- [ ] L6.4.1 任意 track solo → 其他 track 自动 unsolo
-- [ ] L6.4.2 取消 solo 后所有 track 都非 solo
-- [ ] L6.4.3 Solo 期间播放只走 solo 那条（已有 AudioEngine 逻辑不破坏）
-
-### L6.99 验证
-
-- [ ] L6.99.1 `pnpm typecheck` 通过
-- [ ] L6.99.2 `pnpm build` 通过
-- [ ] L6.99.3 dev 启动主窗口不白屏
-- [ ] L6.99.4 File / Edit / Multitrack / Clip / Effects 菜单全部下拉可见
-- [ ] L6.99.5 File 各命令在 UI 与快捷键均能 dispatch
-
----
-
-### L6.5 Clip 菜单 + Track Header 重做
-
-> spec: [phase-3-clip-and-track-header](260624-menu-and-track-header-redo/phase-3-clip-and-track-header/README.md)
-
-#### Clip 菜单
-
-- [ ] L6.5.1 Rename Clip... 弹输入框 → 改名
-- [ ] L6.5.2 Clip Color... 弹 8 色 + hex 选择器
-- [ ] L6.5.3 Clip Gain... 弹 dB 输入 → 转线性 gain
-- [ ] L6.5.4 Clip Properties... 综合 Rename/Color/Gain 入口
-- [ ] L6.5.5 Split at Playhead 单选时切一刀
-- [ ] L6.5.6 Split at Selection Edges 走 splitSelection（DetailView 选区）
-- [ ] L6.5.7 Group Clips ≥2 个选中时可建组
-- [ ] L6.5.8 Ungroup Clips 选中组内 clip 可拆组
-- [ ] L6.5.9 Lock Clip 锁定后拖动 / resize 失效
-- [ ] L6.5.10 Unlock Clip 解锁
-- [ ] L6.5.11 Snap to Zero Crossings 边界就近对齐过零点
-- [ ] L6.5.12 Clip 全部命令 enabled 实时跟随 selection / currentClipId
-
-#### 多选
-
-- [ ] L6.5.13 单击 clip = 单选
-- [ ] L6.5.14 Ctrl+Click = toggle 该 clip
-- [ ] L6.5.15 Shift+Click = 范围选
-- [ ] L6.5.16 空白点击 = 清选
-- [ ] L6.5.17 Esc = 清选 + 清 currentClipId
-
-#### Track Header v2
-
-- [ ] L6.5.18 头部竖条颜色显示
-- [ ] L6.5.19 Kind 徽章 A / M
-- [ ] L6.5.20 M / S / R 三按钮（M/S 全 track 可见，R 仅 audio）
-- [ ] L6.5.21 R 高亮（armed=true）显示紫色激活
-- [ ] L6.5.22 Gain 显示 dB 文字，双击弹出 dB 输入
-- [ ] L6.5.23 Pan 显示 C / L100 / R100 文字
-- [ ] L6.5.24 右键 track 区域弹 context menu（含 Rename / Delete Track）
-- [ ] L6.5.25 Lock icon 在选中 clip 锁定时显示
-
-#### 数据模型 / Group
-
-- [ ] L6.5.26 AnyClip 新增 color / locked 字段
-- [ ] L6.5.27 Project.groups: ClipGroup[]
-- [ ] L6.5.28 schema v3 + v2→v3 migration
-- [ ] L6.5.29 Group 内 clip 同色边框显示
-- [ ] L6.5.30 Group 内任一 clip 移动 → 整组平移
-
----
-
-### L6.6 Effects 占位架构
-
-> spec: [phase-4-effects-placeholder](260624-menu-and-track-header-redo/phase-4-effects-placeholder/README.md)
-
-#### 数据模型
-
-- [ ] L6.6.1 AudioTrack.effects?: EffectInstance[]
-- [ ] L6.6.2 EffectInstance 字段 id / type / enabled / params
-- [ ] L6.6.3 三种 type: gain / pan / invertPhase
-- [ ] L6.6.4 schema 兼容（旧工程 effects: [] 默认）
-
-#### 节点工厂
-
-- [ ] L6.6.5 `buildEffectChain(ctx, instances)` 串接成 { input, output }
-- [ ] L6.6.6 bypass 时跳过该节点
-- [ ] L6.6.7 Effect dispose 释放节点
-
-#### AudioEngine 串接
-
-- [ ] L6.6.8 调度 audio clip → effectInput → effect chain → track.gain
-- [ ] L6.6.9 调度 midi notes → effectInput → effect chain → track.gain
-- [ ] L6.6.10 `applyLiveTrackChanges` 同步 param 变化
-- [ ] L6.6.11 `rebuildAllEffects` 重建 chain（增删 / enabled 时）
-- [ ] L6.6.12 Bounce 走同一套 path（Bounce.ts 串接）
-
-#### 命令
-
-- [ ] L6.6.13 EFFECTS_ADD_GAIN / PAN / INVERT_PHASE 可用
-- [ ] L6.6.14 EFFECTS_BYPASS_ALL 一键全 bypass
-- [ ] L6.6.15 EFFECTS_REMOVE_ALL 一键全删
-- [ ] L6.6.16 EFFECTS_TOGGLE_RACK 开关面板
-
-#### Effect Rack UI
-
-- [ ] L6.6.17 右侧抽屉面板 toggle 显示
-- [ ] L6.6.18 列出当前 track effects，每行 enabled + Remove
-- [ ] L6.6.19 Gain 类型行显示 0..2 滑块
-- [ ] L6.6.20 Pan 类型行显示 -1..1 滑块
-- [ ] L6.6.21 Invert Phase 类型行只显示 "-1 (反相)"
-- [ ] L6.6.22 底部 + Add Effect 下拉
-- [ ] L6.6.23 顶部 close 按钮关抽屉
-
-#### 验证
-
-- [ ] L6.6.24 Add Gain Effect → 播放听得到音量变化
-- [ ] L6.6.25 调节 Gain param 实时生效（不打断播放）
-- [ ] L6.6.26 Bypass All → 立即恢复原音
-- [ ] L6.6.27 Remove → 节点消失，音量复原
-- [ ] L6.6.28 保存工程 + 重载 → effect 列表不丢
-
-### L6.7 Favorites + View（阶段 5）
-
-> spec: [phase-5-favorites-and-view](260624-menu-and-track-header-redo/phase-5-favorites-and-view/README.md)
-
-#### 数据模型 / 命令
-
-- [ ] L6.7.1 `useProjectStore.ui` 含 5 个 show* 开关 + trackHeight
-- [ ] L6.7.2 `useProjectStore.snapping` 含 grid / clipEdges / playhead
-- [ ] L6.7.3 `useProjectStore.favorites: string[]`
-- [ ] L6.7.4 toggleUi / setTrackHeight / toggleSnapping / addFavorite / removeFavorite 5 个 action
-- [ ] L6.7.5 `src/commands/ids.ts` 加 15 个 View 命令 id
-- [ ] L6.7.6 `registerViewCommands` 注册全部 Zoom / Snapping / Show-Hide / TrackHeight
-
-#### View — Zoom
-
-- [ ] L6.7.7 Zoom In（Ctrl+=）/ Out（Ctrl+-） 横向缩放
-- [ ] L6.7.8 Zoom to Fit（Ctrl+0）按工程长度自适应
-- [ ] L6.7.9 Zoom to Selection（Ctrl+Shift+0）按选区缩放；无选 disabled
-
-#### View — Snapping
-
-- [ ] L6.7.10 Snap to Grid（Shift+G）拖拽吸附到 1/4 拍
-- [ ] L6.7.11 Snap to Clip Edges（Shift+E）吸附到其它 clip 端点
-- [ ] L6.7.12 Snap to Playhead（Shift+P）吸附到播放头
-- [ ] L6.7.13 全部关闭 → 拖拽位置完全自由
-
-#### View — Show / Hide
-
-- [ ] L6.7.14 Time Ruler toggle 隐藏/恢复顶部 ruler
-- [ ] L6.7.15 Mini-map toggle 隐藏/恢复 DetailView 顶部缩略
-- [ ] L6.7.16 Track Header Details toggle 折叠第二行
-- [ ] L6.7.17 Media Browser toggle 隐藏/恢复左栏
-- [ ] L6.7.18 Level Meters toggle 隐藏/恢复底部电平
-
-#### View — Track Height
-
-- [ ] L6.7.19 Small（40px）/ Medium（72px）/ Large（120px）三选一
-- [ ] L6.7.20 行高切换立即可见
-- [ ] L6.7.21 trackHeight 持久化（schema v5）
-
-#### Favorites
-
-- [ ] L6.7.22 空 favorites 显示 "(Empty) Add via right-click"
-- [ ] L6.7.23 添加 view:* 命令 → Favorites 菜单出现该命令
-- [ ] L6.7.24 子菜单 "Remove from Favorites" 移除
-- [ ] L6.7.25 TrackLane / TrackHeader 右键有 "Add to Favorites" 子菜单
-- [ ] L6.7.26 favorites 持久化（schema v5 → 重启工程仍在）
-
-#### 主进程菜单
-
-- [ ] L6.7.27 View 菜单 native：Zoom ×4 / Snapping 子菜单 / Show-Hide 子菜单 / TrackHeight 子菜单
-- [ ] L6.7.28 Snapping / Show-Hide / TrackHeight native 显示 ✓ 标记
-- [ ] L6.7.29 Favorites 菜单 native：动态列出 favorites + Run / Remove 子项
-- [ ] L6.7.30 enable 快照覆盖 View id + favorites 同步
-
-#### 验证
-
-- [ ] L6.7.31 pnpm typecheck 通过
-- [ ] L6.7.32 pnpm build 通过
-- [ ] L6.7.33 dev 启动 → 顶栏 9 个菜单全部显示
-- [ ] L6.7.34 Zoom In / Out 视觉可见；快捷键可用
-- [ ] L6.7.35 关 Snap to Grid → 拖拽 clip 不再吸附到 grid
-- [ ] L6.7.36 关 Show Time Ruler → 顶部 ruler 立即消失
-- [ ] L6.7.37 切 Track Height S/M/L 行高明显变化；刷新后保留
-- [ ] L6.7.38 右键 → Add to Favorites → Favorites 菜单出现新项
-- [ ] L6.7.39 Save + Close + Open → favorites 仍存在
-
-### L6.8 Window + Help + 端到端贯通（阶段 6）
-
-> spec: [phase-6-window-help-and-e2e](260624-menu-and-track-header-redo/phase-6-window-help-and-e2e/README.md)
-> 端到端流文档: [e2e-flows.md](260624-menu-and-track-header-redo/phase-6-window-help-and-e2e/e2e-flows.md)
-
-#### Window 菜单
-
-- [ ] L6.8.1 `Window → New Project Window` 打开新窗口（独立进程内多窗口）
-- [ ] L6.8.2 `Ctrl+Shift+N` 快捷键触发新窗口
-- [ ] L6.8.3 多窗口时 `Window → Close Window` 项 enabled；只有一个窗口时 disabled
-- [ ] L6.8.4 `Ctrl+W` 关闭当前窗口
-- [ ] L6.8.5 `Window → Toggle Full Screen` 切换 F11
-- [ ] L6.8.6 dev 模式显示 `Window → Toggle DevTools` 切换 DevTools
-- [ ] L6.8.7 dev 模式 `Ctrl+Shift+I` 快捷键有效
-- [ ] L6.8.8 关闭最后一个窗口不退出 app（macOS 标准行为在 Windows 上退出）
-
-#### Help 菜单
-
-- [ ] L6.8.9 `Help → Documentation` 弹出 Documentation 弹窗
-- [ ] L6.8.10 Documentation 含 Quick Start / Key Concepts / Project Storage / Get Help 4 节
-- [ ] L6.8.11 `Help → Shortcuts` 弹出 Shortcuts 弹窗
-- [ ] L6.8.12 Shortcuts 弹窗至少分 6 组：Transport / File / Edit / Multitrack / View / Window
-- [ ] L6.8.13 `Help → About Mondo` 弹出 About 弹窗
-- [ ] L6.8.14 About 弹窗通过 `getVersions` 显示 App / Electron / Node.js / Build 4 行
-- [ ] L6.8.15 `Help → Open Logs Folder` 弹出 userData/logs 文件夹
-- [ ] L6.8.16 任意 Help 弹窗按 `Esc` 关闭
-- [ ] L6.8.17 任意 Help 弹窗点击 backdrop 关闭
-- [ ] L6.8.18 Help 弹窗不阻塞主窗口（仍可操作菜单/快捷键）
-
-#### 端到端流 1 — 新建→录音→Bounce→关闭→重开→还原
-
-- [ ] L6.8.19 File → New 清空工程
-- [ ] L6.8.20 TransportBar ● Rec 录 5 秒
-- [ ] L6.8.21 File → Bounce to WAV 成功导出可播放文件
-- [ ] L6.8.22 File → Save Project 写盘
-- [ ] L6.8.23 File → Close Project 回到空
-- [ ] L6.8.24 File → Open Project 还原所有 Track / Clip / fader 值
-- [ ] L6.8.25 Save + Open 流程下 trackHeight / snapping / favorites 全部还原
-
-#### 端到端流 2 — 导入 SMF→MIDI Track→播放→Bounce
-
-- [ ] L6.8.26 Multitrack → Add MIDI Track
-- [ ] L6.8.27 File → Import → MIDI File 选 .mid 成功导入
-- [ ] L6.8.28 选中 MIDI clip → Space 听到合成器
-- [ ] L6.8.29 File → Bounce to WAV 包含 MIDI 渲染
-
-#### 端到端流 3 — 导入 MusicXML→编辑→导出回环
-
-- [ ] L6.8.30 File → Import → MusicXML 选 .musicxml
-- [ ] L6.8.31 DetailView 打开 piano-roll
-- [ ] L6.8.32 改一个音符 pitch → store 变更
-- [ ] L6.8.33 File → Export → Export as MusicXML 导出
-- [ ] L6.8.34 导出与原文件文本 diff（除改动的 pitch）一致
-
-#### 端到端流 4 — 多选 clip→批量 Mute/Split→Undo/Redo
-
-- [ ] L6.8.35 ArrangeView Ctrl+Click 多选 3 个 clip 高亮
-- [ ] L6.8.36 Clip → Split at Playhead 切成 6 段
-- [ ] L6.8.37 Undo 一次恢复为 3 段
-- [ ] L6.8.38 Redo 一次恢复为 6 段
-- [ ] L6.8.39 多选 2 个 clip → Clip → Properties → gain=0 静音
-
-#### 端到端流 5 — 快捷键 ↔ 菜单 ↔ 按钮状态同步
-
-- [ ] L6.8.40 `Ctrl+S` 触发 Save + File → Save 项 enabled 同步
-- [ ] L6.8.41 `Ctrl+Z` / `Ctrl+Shift+Z` Undo / Redo
-- [ ] L6.8.42 `Ctrl+A` 在 ArrangeView 选中所有 clip
-- [ ] L6.8.43 `Esc` 取消选择
-- [ ] L6.8.44 View → Snap to Grid 菜单 ✓ 状态可切换
-- [ ] L6.8.45 TrackHeader 折叠 → View → Track Header Details 同步 ✓
-- [ ] L6.8.46 F9 切换 Effect Rack → Multitrack → Toggle Effect Rack 同步
-- [ ] L6.8.47 File → New Project Window 开启后 Window → Close Window enabled
-- [ ] L6.8.48 native menu checkbox 实时反映 View 状态
-
-#### 自动化与质量门
-
-- [ ] L6.8.49 `pnpm typecheck` 通过
-- [ ] L6.8.50 `pnpm build` 通过
-- [ ] L6.8.51 dev 启动 → 9 个顶栏菜单（File / Edit / Multitrack / Clip / Effects / Favorites / View / Window / Help）全部可点
-- [ ] L6.8.52 5 条端到端流全部跑通 + 截图存档
-- [ ] L6.8.53 README 总览章节 12 全部 [x]
-
-## L7 — Mixer 调音台 + 配器库 + Loop 库
-
-> 父总览：[260627-mixer-and-instruments](260627-mixer-and-instruments/README.md)
-> 阶段 1 — SoundFont 加载器 + 音色绑定（spec：[260627-mixer-and-instruments](260627-mixer-and-instruments/README.md)）
-
-### L7.1 SoundFont 加载器 + 音色绑定（阶段 1）
-
-#### 数据模型
-
-- [ ] L7.1.1 `AudioTrack.instrument` 是可选字段，旧工程无此字段时不报错
-- [ ] L7.1.2 `PROJECT_SCHEMA_VERSION = 6`
-- [ ] L7.1.3 `migrateV5ToV6` 不破坏旧字段（默认 instrument = undefined）
-- [ ] L7.1.4 `fromPersisted` 把 `instrument` 还原到 track
-
-#### SoundFont 加载器
-
-- [ ] L7.1.5 `loadSf2(ctx, bytes)` 接受 ArrayBuffer 返回 SoundFont
-- [ ] L7.1.6 `SoundFont.findByProgram(0)` 返回第一个 preset
-- [ ] L7.1.7 `SoundFontPlayer.triggerNote` 调度一个 AudioBufferSourceNode
-- [ ] L7.1.8 `builtInInstruments` 包含 4 个 SynthEngine 波形作为 v1 占位
-- [ ] L7.1.9 `resolveBuiltInSynthParams('built-in:sine')` 返回 sine SynthParams
-
-#### AudioEngine 集成
-
-- [ ] L7.1.10 MIDI Track 有 instrument 时调度走对应路径
-- [ ] L7.1.11 MIDI Track 无 instrument 时走 SynthEngine fallback（不报错）
-- [ ] L7.1.12 `loadInstrumentFile(sourcePath)` 把 SF2 文件缓存到 `sfCache`
-- [ ] L7.1.13 `setInstrument(sourceKey, sf)` 手动注入已加载 SF
-
-#### IPC
-
-- [ ] L7.1.14 `instruments:openSf2` 在 main 注册
-- [ ] L7.1.15 `instruments:readSf2` 在 main 注册
-- [ ] L7.1.16 `window.mondo.openInstrumentFile()` 在 renderer 可调用
-- [ ] L7.1.17 `window.mondo.readInstrumentFile(absPath)` 返回 ArrayBuffer
-- [ ] L7.1.18 取消文件选择返回 `null`（不抛错）
-
-#### UI
-
-- [ ] L7.1.19 MIDI Track 显示"音色"按钮（带图标/文字）
-- [ ] L7.1.20 Audio Track 不显示"音色"按钮
-- [ ] L7.1.21 InstrumentPicker 列出内置 4 个 + "Load .sf2..."
-- [ ] L7.1.22 选中内置音色 → TrackHeader 显示音色名
-- [ ] L7.1.23 ESC / backdrop 关闭 InstrumentPicker
-- [ ] L7.1.24 加载用户 SF2 成功后，新音色出现在列表
-
-#### 持久化
-
-- [ ] L7.1.25 Save + Close + Open 后 MIDI Track 音色选择保留
-- [ ] L7.1.26 schema v5 工程 → v6 自动迁移，音色字段为 undefined 不报错
-
-#### 自动化 / 质量门
-
-- [ ] L7.1.27 `pnpm typecheck` 通过
-- [ ] L7.1.28 `pnpm build` 通过
-- [ ] L7.1.29 全部新增命令通过 `commandBus.register` 注册
-- [ ] L7.1.30 `InstrumentPickerHost` 在 App.tsx 挂载
-
-### L7.2 EQ + Compressor（阶段 2）
-
-#### EQ 工厂
-
-- [ ] L7.2.1 `eq` 工厂返回 `{ input: BiquadFilter, output: BiquadFilter }`（low 输入，high 输出）
-- [ ] L7.2.2 low/mid/high 三段已串接
-- [ ] L7.2.3 `update()` 同步 low/mid/high 全部 7 个参数（频率/增益/Q）
-
-#### Compressor 工厂
-
-- [ ] L7.2.4 `compressor` 工厂返回 DynamicsCompressorNode
-- [ ] L7.2.5 默认参数：threshold=-24 / knee=30 / ratio=4 / attack=0.003 / release=0.25
-- [ ] L7.2.6 `update()` 同步 5 个参数
-
-#### 命令注册
-
-- [ ] L7.2.7 `effects:addEq` 命令注册
-- [ ] L7.2.8 `effects:addCompressor` 命令注册
-- [ ] L7.2.9 选中 Track 后命令 enabled
-
-#### Knob 组件
-
-- [ ] L7.2.10 `<Knob>` 接受 value/min/max/step/onChange
-- [ ] L7.2.11 拖动改变 value（垂直拖动，up = 增加）
-- [ ] L7.2.12 双击重置 defaultValue
-- [ ] L7.2.13 显示当前数值（按 format 渲染）
-
-#### Effect Rack UI
-
-- [ ] L7.2.14 EQ 类型 Effect Rack 显示 7 个 Knob
-- [ ] L7.2.15 Compressor 类型 Effect Rack 显示 5 个 Knob
-- [ ] L7.2.16 Bypass checkbox 工作
-- [ ] L7.2.17 Remove 按钮工作
-- [ ] L7.2.18 数值改动后立即同步到 AudioEngine
-
-#### 持久化
-
-- [ ] L7.2.19 EQ / Compressor 写入 project.json
-- [ ] L7.2.20 Save + Close + Open 后 EQ / Comp 配置还原
-
-#### 自动化 / 质量门
-
-- [ ] L7.2.21 `pnpm typecheck` 通过
-- [ ] L7.2.22 `pnpm build` 通过
-
-### L7.3 Loop 库（阶段 3）
-
-#### 数据模型 + 内置库
-
-- [ ] L7.3.1 `Loop` 接口包含 id/source/kind/name/category/trackName/bars
-- [ ] L7.3.2 `BUILT_IN_LOOPS` 包含 16 条（drums / bass / chords / ambient 各 4）
-- [ ] L7.3.3 `getBuiltinNotes(loopId, tempoBpm)` runtime 生成对应 MIDI notes
-
-#### IPC
-
-- [ ] L7.3.4 `loops:importAudio` IPC 注册，复制文件到工程目录 `media/loops/`
-- [ ] L7.3.5 `loops:importMidi` IPC 注册
-- [ ] L7.3.6 `window.mondo.importLoopAudio()` 返回 `{ path, name, kind } | null`
-- [ ] L7.3.7 `window.mondo.importLoopMidi()` 返回 `{ path, name, kind } | null`
-
-#### Store
-
-- [ ] L7.3.8 `useProjectStore.userLoops: Loop[]` 字段
-- [ ] L7.3.9 `addUserLoop(loop)` action
-- [ ] L7.3.10 `addLoopToArrange(loopId, targetTrackId, startSec)` action
-
-#### 命令注册
-
-- [ ] L7.3.11 `loops:importAudio` 命令注册
-- [ ] L7.3.12 `loops:importMidi` 命令注册
-- [ ] L7.3.13 `loops:dropToArrange` 命令注册
-
-#### UI
-
-- [ ] L7.3.14 MediaBrowser 加 "Loops" 标签（与 Media 并列）
-- [ ] L7.3.15 Loops 标签列出 16 个内置（4 类按颜色区分）
-- [ ] L7.3.16 导入 Loop 后新 Loop 出现在列表
-- [ ] L7.3.17 Loop 项 draggable（`application/x-mondo-loop`）
-- [ ] L7.3.18 drop 到 Arrange 空区域 → 新建 Track + Clip
-- [ ] L7.3.19 drop 到 Track → 在该 Track 创建 Clip
-- [ ] L7.3.20 Lanes drop handler 接受 loop MIME
-
-#### 自动化 / 质量门
-
-- [ ] L7.3.21 `pnpm typecheck` 通过
-- [ ] L7.3.22 `pnpm build` 通过
-- [ ] L7.3.23 现有 Media 标签不受影响
-
-### L7.4 Mixer 调音台视图 + Reverb Bus（阶段 4）
-
-#### 数据模型
-
-- [ ] L7.4.1 `UiState.view` 是 'arrange' | 'detail' | 'mixer'
-- [ ] L7.4.2 `UiState.reverbBusEnabled / reverbBusLevel` 默认 true / 0.5
-- [ ] L7.4.3 `AudioTrack.sends?: { reverb?: number }` 字段
-- [ ] L7.4.4 `setView / setReverbBusEnabled / setReverbBusLevel / setTrackSend / setTrackMute / setTrackSolo` actions
-
-#### Reverb Bus 引擎
-
-- [ ] L7.4.5 `initReverbBus()` 创建 ConvolverNode + 合成 IR
-- [ ] L7.4.6 IR 用指数衰减（约 1 秒）
-- [ ] L7.4.7 每轨 Send GainNode 连接到 Reverb Bus
-- [ ] L7.4.8 `setTrackSend(trackId, 0)` 时 Send mute
-- [ ] L7.4.9 `setReverbBusEnabled(false)` 整体断开
-
-#### MixerView
-
-- [ ] L7.4.10 MixerView 横向滚动 + 每轨一列
-- [ ] L7.4.11 Master 列显示
-- [ ] L7.4.12 Vol 推子 → track.gain
-- [ ] L7.4.13 Pan 旋钮 → track.pan
-- [ ] L7.4.14 M / S / R 按钮工作
-- [ ] L7.4.15 Insert 链列出 effects
-- [ ] L7.4.16 Send Rev 旋钮工作
-
-#### 视图切换
-
-- [ ] L7.4.17 View → View Mode → Mixer 切换视图
-- [ ] L7.4.18 切换不丢 store 状态
-- [ ] L7.4.19 View 菜单 View Mode 子菜单存在
-- [ ] L7.4.20 TransportBar 视图切换按钮（Arrange / Detail / Mixer）
-
-#### 命令注册
-
-- [ ] L7.4.21 `view:switchArrange / Detail / Mixer` 命令
-- [ ] L7.4.22 `reverbBus:toggle` 命令
-- [ ] L7.4.23 `registerViewSwitchCommands()` 接入 `registerAllCommands()`
-
-#### 持久化
-
-- [ ] L7.4.24 view 字段写入 project.json
-- [ ] L7.4.25 reverbBusEnabled / reverbBusLevel 写入
-- [ ] L7.4.26 sends.perTrack 写入
-- [ ] L7.4.27 Save + Close + Open 后所有状态还原
-
-#### 自动化 / 质量门
-
-- [ ] L7.4.28 `pnpm typecheck` 通过
-- [ ] L7.4.29 `pnpm build` 通过
-- [ ] L7.4.30 切换视图不重建 TrackLane / DetailView
-
-### L7.6 端到端流（7 条）
-
-> 详细：[260627-mixer-and-instruments/e2e-flows.md](260627-mixer-and-instruments/e2e-flows.md)
-
-- [ ] L7.6.1 **E1** MIDI 选音色 → 播放（Add MIDI Track → InstrumentPicker 选 Saw Lead → piano-roll 录 4 音符 → Play 听到锯齿波）
-- [ ] L7.6.2 **E2** EQ 切频段（Audio Track + Effects → Add EQ → Low dB +12 → 高频 -12 → 听到低频增 / 高频减）
-- [ ] L7.6.3 **E3** Compressor 压动态（Add Compressor → Thresh -20 / Ratio 8 → 听到动态范围压平）
-- [ ] L7.6.4 **E4** Loop 拖入 Arrange（MediaBrowser → Loops → 拖 Kick-Snare-Hat → 自动建 Drums Track + MidiClip → 听到鼓点）
-- [ ] L7.6.5 **E5** Mixer 视图三选一（TransportBar → Mixer → 每轨一列 vol/pan/M/S/R/Insert/Send → 切回 Arrange 状态保留）
-- [ ] L7.6.6 **E6** Reverb Bus Send（Mixer → Vocal Track Send Rev = 50% → 听到 vocal 有混响空间感；其他轨 Send=0 → Toggle Reverb Bus 整体断开）
-- [ ] L7.6.7 **E7** Save + Open → 还原（Save → Close → Open → 音色/EQ/Comp/Loops/Mixer 视图/Reverb 全部还原）
+1. 新增/修改能力时：更新 `feature-matrix.md`、`command-inventory.md`（`pnpm audit:capabilities`）、帮助锚点、本清单条目与缺陷库。
+2. 每项自动验收必须能由仓库内命令重复运行；不把 `tmp/` 临时脚本/旧文件作为证据。
+3. 人工项由真人实际操作后改 `[x]` 并写日期/环境/证据；硬件项记录设备型号与系统配置。
+4. 旧版历史清单仅作存档，不再作为当前验收依据。

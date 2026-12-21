@@ -18,6 +18,9 @@ import {
   ClipPropertiesDialog,
   TrackRenameDialog,
 } from './components/ClipDialogs'
+import { TimeStretchDialog } from './components/TimeStretchDialog'
+import { AudioProcessDialog } from './components/AudioProcessDialog'
+import { BatchProcessDialog } from './components/BatchProcessDialog'
 import { EffectRack } from './components/EffectRack'
 import { TrackContextMenu } from './components/TrackHeader'
 import { HelpDialogs } from './components/HelpDialogs'
@@ -27,6 +30,10 @@ import { SamplerEditor } from './components/SamplerEditor'
 import { MixAnalysisDialog } from './components/MixAnalysisDialog'
 import { AssistantBall } from './components/AssistantBall'
 import { AssistantPanel } from './components/AssistantPanel'
+import { CommandPalette } from './components/CommandPalette'
+import { TransactionHistoryDialog } from './components/TransactionHistoryDialog'
+import { NotificationHost } from './components/NotificationHost'
+import { ConfirmDialog } from './components/ConfirmDialog'
 import { useProjectStore } from './state/projectStore'
 import { initAssistant } from './state/assistantStore'
 import { getAudioEngine } from './audio/AudioEngine'
@@ -179,6 +186,9 @@ export default function App() {
       <ClipColorDialog />
       <ClipGainDialog />
       <ClipPropertiesDialog />
+      <TimeStretchDialog />
+      <AudioProcessDialog />
+      <BatchProcessDialog />
       <TrackRenameDialog />
       <EffectRack />
       <TrackContextMenu />
@@ -189,6 +199,10 @@ export default function App() {
       <MixAnalysisDialog />
       <AssistantBall />
       <AssistantPanel />
+      <CommandPalette />
+      <TransactionHistoryDialog />
+      <ConfirmDialog />
+      <NotificationHost />
     </div>
   )
 }

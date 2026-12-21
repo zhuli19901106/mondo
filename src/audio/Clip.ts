@@ -74,7 +74,7 @@ export interface ClipGroup {
 // L6: Effect chain
 export interface EffectInstance {
   id: string
-  type: 'gain' | 'pan' | 'invertPhase' | 'eq' | 'compressor'
+  type: 'gain' | 'pan' | 'invertPhase' | 'eq' | 'compressor' | 'delay' | 'filter' | 'reverb' | 'distortion' | 'chorus' | 'flanger' | 'phaser' | 'limiter' | 'tremolo' | 'multiband' | 'autopan' | 'noisegate'
   enabled: boolean
   params: Record<string, number>
 }
@@ -228,10 +228,13 @@ export const TRACK_COLORS = [
   '#7a86d6',
 ]
 
+/** R0-AJ：工程/引擎/离线 Bounce/录音统一默认采样率 48000Hz。 */
+export const DEFAULT_SAMPLE_RATE = 48000
+
 export function createProject(): Project {
   return {
     name: '未命名',
-    sampleRate: 44100,
+    sampleRate: DEFAULT_SAMPLE_RATE,
     tempo: 120,
     masterGain: 1,
     timeSignature: '4/4',

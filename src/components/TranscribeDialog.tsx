@@ -14,6 +14,8 @@ import {
 import { getAudioEngine } from '../audio/AudioEngine'
 import { noteName } from '../audio/theory'
 import { NoteStrip } from './RiffDrawer'
+import { useEscapeKey } from './useEscapeKey'
+import { useModalFocus } from './useModalFocus'
 import { ScoreDraftDialog } from './score/ScoreDraftDialog'
 
 interface Props {
@@ -54,6 +56,9 @@ export function TranscribeDialog({ clipId, onClose, range }: Props) {
   const [analyzedBuffer, setAnalyzedBuffer] = useState<AudioBuffer | null>(null)
   const [draftOpen, setDraftOpen] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  // 抓谱草稿打开时由 ScoreDraftDialog 自己处理 Esc，避免一次按键连续关闭两层
+  useEscapeKey(!(draftOpen && result), onClose)
+  useModalFocus(Boolean(clip) && !(draftOpen && result))
 
   if (!clip) return null
 

@@ -12,6 +12,10 @@ import type {
   MondoWindowState,
   RecentProjectEntry,
 } from '../../src/api/mondoApi'
+import {
+  normalizeAudioInputChannelMap,
+  normalizeAudioLatencyMode,
+} from '../../src/audio/audioHardwareOptions'
 
 export const USER_STATE_VERSION = 1
 export const RECENT_MAX = 12
@@ -19,6 +23,12 @@ export const RECENT_MAX = 12
 const DEFAULT_SETTINGS: MondoSettings = {
   restoreLastProject: true,
   midiInputEnabled: true,
+  audioOutputDeviceId: null,
+  audioInputDeviceId: null,
+  disabledAudioInputIds: [],
+  disabledAudioOutputIds: [],
+  audioLatencyMode: 'interactive',
+  audioInputChannelMap: 'auto',
 }
 
 export function mondoHomeDir(): string {
@@ -82,6 +92,27 @@ function cleanWindow(value: unknown): MondoWindowState | null {
   return out
 }
 
+function cleanOptionalDeviceId(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  return trimmed.length > 0 ? trimmed.slice(0, 256) : null
+}
+
+function cleanDisabledDeviceIds(value: unknown): string[] {
+  if (!Array.isArray(value)) return []
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const item of value) {
+    if (typeof item !== 'string') continue
+    const trimmed = item.trim().slice(0, 256)
+    if (!trimmed || seen.has(trimmed)) continue
+    seen.add(trimmed)
+    out.push(trimmed)
+    if (out.length >= 64) break
+  }
+  return out
+}
+
 function cleanSettings(value: unknown): MondoSettings {
   const record = value && typeof value === 'object' ? (value as Record<string, unknown>) : {}
   return {
@@ -93,6 +124,12 @@ function cleanSettings(value: unknown): MondoSettings {
       typeof record['midiInputEnabled'] === 'boolean'
         ? record['midiInputEnabled']
         : DEFAULT_SETTINGS.midiInputEnabled,
+    audioOutputDeviceId: cleanOptionalDeviceId(record['audioOutputDeviceId']),
+    audioInputDeviceId: cleanOptionalDeviceId(record['audioInputDeviceId']),
+    disabledAudioInputIds: cleanDisabledDeviceIds(record['disabledAudioInputIds']),
+    disabledAudioOutputIds: cleanDisabledDeviceIds(record['disabledAudioOutputIds']),
+    audioLatencyMode: normalizeAudioLatencyMode(record['audioLatencyMode']),
+    audioInputChannelMap: normalizeAudioInputChannelMap(record['audioInputChannelMap']),
   }
 }
 
@@ -171,7 +208,10 @@ export function updateUserState(
     return cache
   }
   const result = updateChain.then(run, run)
-  updateChain = result.catch(() => undefined)
+  updateChain = result.catch((err) => {
+    console.warn('[mondo] 更新 ~/.mondo 状态写入队列失败:', err)
+    return undefined
+  })
   return result
 }
 

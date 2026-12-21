@@ -2,6 +2,7 @@ import { contextBridge, ipcRenderer } from 'electron'
 import type {
   MondoApi,
   MediaBufferPayload,
+  Sf2BufferPayload,
   LoadResult,
   MediaListEntry,
   MondoSettings,
@@ -24,6 +25,10 @@ import type {
 
 const api: MondoApi = {
   openWav: (): Promise<OpenFileResult | null> => ipcRenderer.invoke('dialog:openWav'),
+  openAudioFiles: (): Promise<OpenFileResult[]> =>
+    ipcRenderer.invoke('dialog:openAudioFiles'),
+  pickOutputDirectory: (): Promise<string | null> =>
+    ipcRenderer.invoke('dialog:pickOutputDirectory'),
   readFile: (filePath: string): Promise<ArrayBuffer> =>
     ipcRenderer.invoke('fs:readFile', filePath),
   pickProjectDirectory: (mode: 'save' | 'open'): Promise<string | null> =>
@@ -32,8 +37,9 @@ const api: MondoApi = {
     dirPath: string,
     projectJson: string,
     mediaBuffers: MediaBufferPayload[],
+    sf2Files?: Sf2BufferPayload[],
   ): Promise<{ ok: boolean; dirPath: string }> =>
-    ipcRenderer.invoke('project:save', dirPath, projectJson, mediaBuffers),
+    ipcRenderer.invoke('project:save', dirPath, projectJson, mediaBuffers, sf2Files ?? []),
   loadProject: (dirPath: string): Promise<LoadResult> =>
     ipcRenderer.invoke('project:load', dirPath),
   setProjectDir: (dirPath: string | null): Promise<boolean> =>
@@ -74,6 +80,10 @@ const api: MondoApi = {
     ipcRenderer.invoke('dialog:openMusicXml'),
   saveMusicXmlDialog: (defaultName: string): Promise<string | null> =>
     ipcRenderer.invoke('dialog:saveMusicXml', defaultName),
+  saveJsonDialog: (defaultName: string): Promise<string | null> =>
+    ipcRenderer.invoke('dialog:saveJson', defaultName),
+  openJsonDialog: (): Promise<{ filePath: string; fileName: string; content: string } | null> =>
+    ipcRenderer.invoke('dialog:openJson'),
   writeFile: (filePath: string, contents: string | ArrayBuffer): Promise<boolean> =>
     ipcRenderer.invoke('fs:writeFile', filePath, contents),
   readFileBytes: (filePath: string): Promise<ArrayBuffer> =>
@@ -138,6 +148,7 @@ const api: MondoApi = {
   newWindow: (): Promise<boolean> => ipcRenderer.invoke('window:newProject'),
   closeWindow: (): Promise<boolean> => ipcRenderer.invoke('window:close'),
   openLogsFolder: (): Promise<boolean> => ipcRenderer.invoke('shell:openLogs'),
+  getErrorLogPath: (): Promise<string> => ipcRenderer.invoke('app:getErrorLogPath'),
   toggleDevTools: (): Promise<boolean> => ipcRenderer.invoke('window:devtools'),
   getVersions: (): Promise<{ app: string; electron: string; node: string; builtAt: string }> =>
     ipcRenderer.invoke('app:getVersions'),

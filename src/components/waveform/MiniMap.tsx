@@ -146,7 +146,7 @@ export function MiniMap({ clip, viewport, selection, playheadLocal, onViewportCh
 
   const onPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     if (dragRef.current) {
-      try { (e.target as HTMLElement).releasePointerCapture(e.pointerId) } catch { /* */ }
+      try { (e.target as HTMLElement).releasePointerCapture(e.pointerId) } catch { /* 指针捕获可能已释放，清理时忽略 */ }
       dragRef.current = null
       dragStartRef.current = null
       pendingRectRef.current = null

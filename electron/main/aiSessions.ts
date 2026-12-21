@@ -104,7 +104,10 @@ export async function saveSessions(raw: AiSessionsPayload): Promise<boolean> {
     return true
   }
   const result = writeChain.then(run, run)
-  writeChain = result.catch(() => false)
+  writeChain = result.catch((err) => {
+    console.warn('[mondo] 保存 assistant-sessions.json 写入队列失败:', err)
+    return false
+  })
   return result
 }
 

@@ -12,6 +12,16 @@ export function samplerPlaybackRate(pitch: number, rootNote: number): number {
   return Math.pow(2, (pitch - rootNote) / 12)
 }
 
+/** 采样器键区映射：超出 keyLow..keyHigh（按大小自动纠正反向输入）不发音。 */
+export function samplerKeyInRange(
+  settings: Pick<SamplerSettings, 'keyLow' | 'keyHigh'>,
+  pitch: number,
+): boolean {
+  const low = Math.min(settings.keyLow, settings.keyHigh)
+  const high = Math.max(settings.keyLow, settings.keyHigh)
+  return pitch >= low && pitch <= high
+}
+
 export function samplerCutoffHz(cutoff: number): number {
   return Math.max(40, Math.min(20000, cutoff))
 }
@@ -31,6 +41,7 @@ export function triggerSampleNote(
   settings: SamplerSettings,
   opts: SampleTriggerOptions,
 ): void {
+  if (!samplerKeyInRange(settings, opts.pitch)) return
   const rate = samplerPlaybackRate(opts.pitch, settings.rootNote)
   const source = ctx.createBufferSource()
   source.buffer = buffer

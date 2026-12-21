@@ -286,6 +286,13 @@ export function ScoreWorkspace() {
     }
   }
 
+  /** 播放中调整循环/预览范围后重启乐谱播放；失败时把错误显示到面板，不静默吞掉。 */
+  const resumeScorePlayback = (time: number) => {
+    void playScoreClip(time).catch((err) => {
+      setError(err instanceof Error ? err.message : String(err))
+    })
+  }
+
   const handleSeekTick = (tick: number) => {
     if (!activeClip || !score) return
     const local = tickToSec(tick, score.ppq, score.tempoMap)
@@ -306,7 +313,7 @@ export function ScoreWorkspace() {
       state.setLoopEnd(end)
     }
     if (getAudioEngine().isPlaying) {
-      void playScoreClip(state.currentTime).catch(() => undefined)
+      resumeScorePlayback(state.currentTime)
     }
   }
 
@@ -322,7 +329,7 @@ export function ScoreWorkspace() {
       state.setLoopEnd(end)
     }
     if (getAudioEngine().isPlaying) {
-      void playScoreClip(state.currentTime).catch(() => undefined)
+      resumeScorePlayback(state.currentTime)
     }
   }
 
@@ -379,7 +386,7 @@ export function ScoreWorkspace() {
       state.clearLoop()
     }
     if (getAudioEngine().isPlaying) {
-      void playScoreClip(state.currentTime).catch(() => undefined)
+      resumeScorePlayback(state.currentTime)
     }
   }
 
@@ -392,7 +399,7 @@ export function ScoreWorkspace() {
     if (seekToStart) {
       seekScoreClip(range.start)
     } else if (getAudioEngine().isPlaying) {
-      void playScoreClip(state.currentTime).catch(() => undefined)
+      resumeScorePlayback(state.currentTime)
     }
   }
 
@@ -461,7 +468,7 @@ export function ScoreWorkspace() {
         const state = useProjectStore.getState()
         state.clearLoop()
         if (getAudioEngine().isPlaying) {
-          void playScoreClip(state.currentTime).catch(() => undefined)
+          resumeScorePlayback(state.currentTime)
         }
       }
     }

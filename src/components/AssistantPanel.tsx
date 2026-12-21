@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { useAssistantStore } from '../state/assistantStore'
 import type { AiConfigPatch, AiModelEntry, AiPublicConfig, SkillEntry } from '../api/mondoApi'
-import { MONDO_TOOLS } from '../ai/tools'
+import { capabilityRuntime } from '../capabilities/runtimeRegistry'
 import { Icon } from './Icon'
 import { AssistantMarkdown } from './AssistantMarkdown'
 import { AssistantToolCard } from './AssistantToolCard'
+import { AssistantToolPreviewCard } from './AssistantToolPreviewCard'
 
 const SUGGESTIONS = [
   '概括一下当前工程',
@@ -76,7 +77,7 @@ function contextBreakdown(
     toolCalls += (m.toolArgs ?? '') + JSON.stringify(m.toolCalls ?? [])
   }
   const system = estimateTokens('你是 Mondo 的内置音乐制作助手。'.repeat(30) + (config?.systemPrompt ?? ''))
-  const tools = estimateTokens(JSON.stringify(MONDO_TOOLS))
+  const tools = estimateTokens(JSON.stringify(capabilityRuntime.listAiToolDefinitions()))
   const skill = estimateTokens(skillContent)
   const result = {
     dialog: estimateTokens(dialog),
@@ -126,6 +127,9 @@ export function AssistantPanel() {
   const config = useAssistantStore((s) => s.config)
   const running = useAssistantStore((s) => s.running)
   const error = useAssistantStore((s) => s.error)
+  const pendingToolPreview = useAssistantStore((s) => s.pendingToolPreview)
+  const acceptPendingToolPreview = useAssistantStore((s) => s.acceptPendingToolPreview)
+  const rejectPendingToolPreview = useAssistantStore((s) => s.rejectPendingToolPreview)
   const setOpen = useAssistantStore((s) => s.setOpen)
   const setView = useAssistantStore((s) => s.setView)
   const setLayout = useAssistantStore((s) => s.setLayout)
@@ -656,10 +660,18 @@ export function AssistantPanel() {
               )
             })}
 
+            {pendingToolPreview && (
+              <AssistantToolPreviewCard
+                preview={pendingToolPreview}
+                onAccept={acceptPendingToolPreview}
+                onReject={rejectPendingToolPreview}
+              />
+            )}
+
             {running && (
               <div className="assistant-running">
                 <span className="assistant-pulse" />
-                正在处理…
+                {pendingToolPreview ? '等待确认工具操作…' : '正在处理…'}
               </div>
             )}
             {error && <div className="assistant-error">{error}</div>}
@@ -758,7 +770,7 @@ export function AssistantPanel() {
               <div className="assistant-popover assistant-context-popover">
                 <div className="assistant-popover-head">
                   <span>上下文用量</span>
-                  <button type="button" onClick={() => setContextOpen(false)}>×</button>
+                  <button type="button" title="关闭上下文用量" onClick={() => setContextOpen(false)}>×</button>
                 </div>
                 <div className="assistant-context-total">
                   约 <strong>{formatTokens(usage.total)}</strong> tokens
@@ -787,7 +799,7 @@ export function AssistantPanel() {
               <div className="assistant-popover assistant-skills-popover">
                 <div className="assistant-popover-head">
                   <span>技能</span>
-                  <button type="button" onClick={() => setSkillsOpen(false)}>×</button>
+                  <button type="button" title="关闭技能列表" onClick={() => setSkillsOpen(false)}>×</button>
                 </div>
                 {activeSkill ? (
                   <div className="assistant-active-skill">

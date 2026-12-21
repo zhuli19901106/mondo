@@ -12,6 +12,7 @@ export const CMD = {
   FILE_SAVE_AS: 'file:saveAs',
   FILE_REVERT: 'file:revert',
   FILE_IMPORT_AUDIO: 'file:importAudio',
+  FILE_BATCH_PROCESS: 'file:batchProcess',
   FILE_IMPORT_MIDI: 'file:importMidi',
   FILE_IMPORT_MUSICXML: 'file:importMusicXml',
   FILE_EXPORT_SELECTION_WAV: 'file:exportSelectionWav',
@@ -25,6 +26,9 @@ export const CMD = {
   // Edit
   EDIT_UNDO: 'edit:undo',
   EDIT_REDO: 'edit:redo',
+  EDIT_REPEAT_LAST: 'edit:repeatLast',
+  EDIT_TRANSACTION_HISTORY: 'edit:transactionHistory',
+  EDIT_EXPORT_TRANSACTION_HISTORY: 'edit:exportTransactionHistory',
   EDIT_CUT: 'edit:cut',
   EDIT_COPY: 'edit:copy',
   EDIT_PASTE: 'edit:paste',
@@ -33,11 +37,13 @@ export const CMD = {
   EDIT_SELECT_ALL: 'edit:selectAll',
   EDIT_DESELECT: 'edit:deselect',
   EDIT_PREFERENCES: 'edit:preferences',
+  EDIT_COMMAND_PALETTE: 'edit:commandPalette',
 
   // Multitrack
   MULTITRACK_ADD_AUDIO: 'multitrack:addAudio',
   MULTITRACK_ADD_MIDI: 'multitrack:addMidi',
   MULTITRACK_DELETE: 'multitrack:delete',
+  MULTITRACK_DUPLICATE: 'multitrack:duplicateTrack',
   MULTITRACK_RENAME: 'multitrack:rename',
   MULTITRACK_COLOR: 'multitrack:color',
   MULTITRACK_MUTE_ALL: 'multitrack:muteAll',
@@ -54,7 +60,10 @@ export const CMD = {
   CLIP_RENAME: 'clip:rename',
   CLIP_COLOR: 'clip:color',
   CLIP_GAIN: 'clip:gain',
+  CLIP_TIME_STRETCH: 'clip:timeStretch',
+  CLIP_PROCESS_AUDIO: 'clip:processAudio',
   CLIP_PROPERTIES: 'clip:properties',
+  CLIP_EDIT_SOURCE: 'clip:editSource',
   CLIP_SPLIT_AT_PLAYHEAD: 'clip:splitAtPlayhead',
   CLIP_SPLIT_AT_SELECTION: 'clip:splitAtSelection',
   CLIP_NUDGE_LEFT: 'clip:nudgeLeft',
@@ -115,13 +124,24 @@ export const CMD = {
   ASSISTANT_CLEAR: 'assistant:clear',
 
   // Instruments (L7.1)
-  INSTRUMENTS_PICK: 'instruments:pick',
-  INSTRUMENTS_LOAD_SF2: 'instruments:loadSf2',
   MULTITRACK_SET_INSTRUMENT: 'multitrack:setInstrument',
 
   // Effects (L7.2)
   EFFECTS_ADD_EQ: 'effects:addEq',
   EFFECTS_ADD_COMPRESSOR: 'effects:addCompressor',
+  EFFECTS_ADD_DELAY: 'effects:addDelay',
+  EFFECTS_ADD_FILTER: 'effects:addFilter',
+  EFFECTS_ADD_REVERB: 'effects:addReverb',
+  EFFECTS_ADD_DISTORTION: 'effects:addDistortion',
+  EFFECTS_ADD_CHORUS: 'effects:addChorus',
+  EFFECTS_ADD_FLANGER: 'effects:addFlanger',
+  EFFECTS_ADD_PHASER: 'effects:addPhaser',
+  EFFECTS_ADD_LIMITER: 'effects:addLimiter',
+  EFFECTS_ADD_TREMOLO: 'effects:addTremolo',
+  EFFECTS_ADD_MULTIBAND: 'effects:addMultiband',
+  EFFECTS_ADD_AUTOPAN: 'effects:addAutoPan',
+  EFFECTS_ADD_NOISEGATE: 'effects:addNoiseGate',
+  EFFECTS_COPY_CHAIN_TO_ALL: 'effects:copyChainToAllTracks',
 
   // Loops (L7.3)
   LOOPS_IMPORT_AUDIO: 'loops:importAudio',

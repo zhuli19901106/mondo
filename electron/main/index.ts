@@ -1,7 +1,7 @@
 import { app, BrowserWindow, desktopCapturer, ipcMain, dialog, shell, Menu, MenuItemConstructorOptions, screen, protocol, session } from 'electron'
 import { join } from 'node:path'
 import * as path from 'node:path'
-import { existsSync, promises as fs } from 'node:fs'
+import { existsSync, mkdirSync, promises as fs } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import {
   addRecentProject,
@@ -21,8 +21,42 @@ import { registerSkillsIpc } from './skills'
 import { getCurrentProjectDir, setCurrentProjectDir } from './projectDir'
 import { decideMidiPermission } from './midiPermission'
 import { selectLoopbackStreams } from './displayMedia'
+import { appendErrorRecord, errorLogDir, errorLogFilePath } from './errorLog'
 
 const isDev = !app.isPackaged
+
+// R0：自动化/E2E 隔离 userData（localStorage、窗口状态、日志等），不影响真实 ~/.mondo 用户数据。
+if (process.env['MONDO_USER_DATA_DIR']) {
+  const dir = process.env['MONDO_USER_DATA_DIR']
+  mkdirSync(dir, { recursive: true })
+  app.setPath('userData', dir)
+}
+
+// R0-Y / R0.8 异常退出与错误记录：主进程未捕获异常/Promise 拒绝及子进程崩溃写入
+// <userData>/logs/errors.log；日志组件自身失败不影响应用继续运行。
+function recordMainError(kind: string, detail: unknown, extra?: Record<string, unknown>): void {
+  appendErrorRecord(app.getPath('userData'), kind, detail, extra)
+}
+process.on('uncaughtException', (err) => {
+  recordMainError('uncaughtException', err)
+  console.error('[mondo] uncaughtException:', err)
+})
+process.on('unhandledRejection', (reason) => {
+  recordMainError('unhandledRejection', reason)
+  console.error('[mondo] unhandledRejection:', reason)
+})
+app.on('render-process-gone', (_event, contents, details) => {
+  recordMainError('render-process-gone', details.reason, {
+    exitCode: details.exitCode,
+    webContentsId: contents.id,
+  })
+})
+app.on('child-process-gone', (_event, details) => {
+  recordMainError('child-process-gone', details.reason, {
+    processType: details.type,
+    exitCode: details.exitCode,
+  })
+})
 
 // 本地预览音频通过自定义协议提供，避免 dev（http://localhost）页面直接读 file:// 被 Chromium 拦截。
 protocol.registerSchemesAsPrivileged([
@@ -734,6 +768,11 @@ interface MediaBufferPayload {
   buffer: ArrayBuffer
 }
 
+interface Sf2BufferPayload {
+  name: string
+  buffer: ArrayBuffer
+}
+
 async function rememberProject(dirPath: string, name?: string): Promise<void> {
   setCurrentProjectDir(dirPath)
   const state = await addRecentProject(dirPath, name)
@@ -750,18 +789,39 @@ function projectDisplayName(projectJson: unknown): string | undefined {
 
 ipcMain.handle(
   'project:save',
-  async (_event, dirPath: string, projectJson: string, mediaBuffers: MediaBufferPayload[]) => {
+  async (
+    _event,
+    dirPath: string,
+    projectJson: string,
+    mediaBuffers: MediaBufferPayload[],
+    sf2Files: Sf2BufferPayload[] = [],
+  ) => {
     const mediaDir = join(dirPath, 'media')
     await fs.mkdir(mediaDir, { recursive: true })
     const tmpJson = join(dirPath, 'project.json.tmp')
     const finalJson = join(dirPath, 'project.json')
-    await fs.writeFile(tmpJson, projectJson, 'utf8')
-    await fs.rename(tmpJson, finalJson)
+    // 先原子写完全部媒体文件（含 SF2 音色），再写 project.json 作为提交标记，
+    // 避免崩溃时出现“新工程指向缺失/半截媒体”。
     for (const m of mediaBuffers) {
       const target = join(mediaDir, `${m.mediaId}.wav`)
-      const buf = Buffer.from(m.buffer)
-      await fs.writeFile(target, buf)
+      const tmpMedia = `${target}.tmp`
+      await fs.writeFile(tmpMedia, Buffer.from(m.buffer))
+      await fs.rename(tmpMedia, target)
     }
+    if (sf2Files.length > 0) {
+      const sf2Dir = join(mediaDir, 'instruments')
+      await fs.mkdir(sf2Dir, { recursive: true })
+      for (const f of sf2Files) {
+        const safeName = path.basename(String(f.name || '')).trim()
+        if (!safeName || safeName === '.' || safeName === '..') continue
+        const target = join(sf2Dir, safeName)
+        const tmpSf2 = `${target}.tmp`
+        await fs.writeFile(tmpSf2, Buffer.from(f.buffer))
+        await fs.rename(tmpSf2, target)
+      }
+    }
+    await fs.writeFile(tmpJson, projectJson, 'utf8')
+    await fs.rename(tmpJson, finalJson)
     let displayName: string | undefined
     try {
       displayName = projectDisplayName(JSON.parse(projectJson))
@@ -971,8 +1031,31 @@ ipcMain.handle('project:load', async (_event, dirPath: string) => {
       buffer: buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength),
     })
   }
+  const sf2Files: { name: string; buffer: ArrayBuffer }[] = []
+  const instrumentsDir = join(mediaDir, 'instruments')
+  let instrumentEntries: string[] = []
+  try {
+    instrumentEntries = await fs.readdir(instrumentsDir)
+  } catch {
+    instrumentEntries = []
+  }
+  for (const entry of instrumentEntries) {
+    if (entry.startsWith('.') || entry.endsWith('.tmp')) continue
+    const full = join(instrumentsDir, entry)
+    try {
+      const stat = await fs.stat(full)
+      if (!stat.isFile()) continue
+      const buf = await fs.readFile(full)
+      sf2Files.push({
+        name: entry,
+        buffer: buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength),
+      })
+    } catch {
+      /* 忽略不可读条目：主进程加载工程继续，缺失音色由渲染层提示 */
+    }
+  }
   await rememberProject(dirPath, projectDisplayName(projectJson))
-  return { projectJson, mediaFiles }
+  return { projectJson, mediaFiles, sf2Files }
 })
 
 ipcMain.handle('fs:listMedia', async (_event, dirPath: string) => {
@@ -1072,6 +1155,76 @@ ipcMain.handle('dialog:saveMusicXml', async (_event, defaultName: string) => {
   return result.filePath
 })
 
+ipcMain.handle('dialog:saveJson', async (_event, defaultName: string) => {
+  const result = await dialog.showSaveDialog({
+    title: 'Save JSON',
+    defaultPath: defaultName.endsWith('.json') ? defaultName : `${defaultName}.json`,
+    filters: [
+      { name: 'JSON', extensions: ['json'] },
+      { name: 'All Files', extensions: ['*'] },
+    ],
+  })
+  if (result.canceled || !result.filePath) return null
+  return result.filePath
+})
+
+ipcMain.handle('dialog:openJson', async () => {
+  const result = await dialog.showOpenDialog({
+    title: 'Import preset library JSON',
+    properties: ['openFile'],
+    filters: [
+      { name: 'JSON', extensions: ['json'] },
+      { name: 'All Files', extensions: ['*'] },
+    ],
+  })
+  if (result.canceled || result.filePaths.length === 0) return null
+  const filePath = result.filePaths[0]
+  const fileName = filePath.split(/[\\/]/).pop() ?? filePath
+  const content = await fs.readFile(filePath, 'utf8')
+  return { filePath, fileName, content }
+})
+
+ipcMain.handle('dialog:openAudioFiles', async () => {
+  const result = await dialog.showOpenDialog({
+    title: '批量处理音频文件',
+    properties: ['openFile', 'multiSelections'],
+    filters: [
+      { name: '音频文件', extensions: ['wav', 'mp3', 'flac', 'ogg', 'm4a'] },
+      { name: '所有文件', extensions: ['*'] },
+    ],
+  })
+  if (result.canceled || result.filePaths.length === 0) return []
+  const files: Array<Record<string, unknown>> = []
+  for (const filePath of result.filePaths) {
+    try {
+      const stat = await fs.stat(filePath)
+      files.push({
+        filePath,
+        fileName: filePath.split(/[\\/]/).pop() ?? filePath,
+        size: stat.size,
+        fileUrl: pathToFileURL(filePath).toString(),
+      })
+    } catch {
+      files.push({
+        filePath,
+        fileName: filePath.split(/[\\/]/).pop() ?? filePath,
+        size: 0,
+        fileUrl: pathToFileURL(filePath).toString(),
+      })
+    }
+  }
+  return files
+})
+
+ipcMain.handle('dialog:pickOutputDirectory', async () => {
+  const result = await dialog.showOpenDialog({
+    title: '选择批量处理输出目录',
+    properties: ['openDirectory', 'createDirectory'],
+  })
+  if (result.canceled || result.filePaths.length === 0) return null
+  return result.filePaths[0]
+})
+
 ipcMain.handle('fs:writeFile', async (_event, filePath: string, contents: string | ArrayBuffer) => {
   if (typeof contents === 'string') {
     await fs.writeFile(filePath, contents, 'utf8')
@@ -1154,11 +1307,14 @@ ipcMain.handle('window:close', async (event) => {
 })
 
 ipcMain.handle('shell:openLogs', async () => {
-  const dir = join(app.getPath('userData'), 'logs')
+  const dir = errorLogDir(app.getPath('userData'))
   await fs.mkdir(dir, { recursive: true })
   await shell.openPath(dir)
   return true
 })
+
+// 供帮助/关于与自动化核对当前错误日志文件位置；不触发创建文件。
+ipcMain.handle('app:getErrorLogPath', async () => errorLogFilePath(app.getPath('userData')))
 
 ipcMain.handle('app:getVersions', async () => {
   return {

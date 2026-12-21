@@ -33,6 +33,8 @@ import {
 import { StaffView } from './StaffView'
 import { JianpuView } from './JianpuView'
 import { NoteStrip } from '../RiffDrawer'
+import { useEscapeKey } from '../useEscapeKey'
+import { useModalFocus } from '../useModalFocus'
 
 export interface ScoreDraftAcceptPayload {
   notes: MidiNote[]
@@ -130,6 +132,8 @@ export function ScoreDraftDialog({
   const [status, setStatus] = useState<string | null>(null)
   const [exporting, setExporting] = useState(false)
   const [rhythmEstimate, setRhythmEstimate] = useState<RhythmEstimate | null>(null)
+  useEscapeKey(true, onBack)
+  useModalFocus(true)
 
   const layout = useMemo(() => {
     const minDurationTicks = Math.max(

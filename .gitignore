@@ -3,6 +3,7 @@ tmp/**
 # Build output
 out/
 dist/
+coverage/
 *.tsbuildinfo
 
 # Dependencies

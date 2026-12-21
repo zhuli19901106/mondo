@@ -4,6 +4,7 @@
 import { commandBus } from './bus'
 import { CMD } from './ids'
 import { useProjectStore } from '../state/projectStore'
+import { transactionService } from '../state/transactionService'
 import { getAudioEngine } from '../audio/AudioEngine'
 import { detailClipContext, playDetailClip, seekDetailClip } from '../audio/detailTransport'
 import { playScoreClip, scoreClipContext, seekScoreClip } from '../audio/scoreTransport'
@@ -22,6 +23,14 @@ import type { MidiNote } from '../audio/Clip'
 import { createTrack } from '../audio/Clip'
 import { METRONOME_SOUNDS } from '../audio/Metronome'
 import { useAssistantStore } from '../state/assistantStore'
+import {
+  formatErrorMessage,
+  notifyError,
+  notifySuccess,
+  notifyWarning,
+} from '../state/notificationStore'
+import { requestConfirm } from '../state/confirmStore'
+import { exportTransactionHistoryToFile } from '../state/transactionExport'
 
 function parentDir(projectPath: string): string {
   const sep = projectPath.includes('\\') ? '\\' : '/'
@@ -40,7 +49,12 @@ export function registerFileCommands(): void {
     run: async () => {
       const state = useProjectStore.getState()
       if (state.isDirty) {
-        const ok = window.confirm('当前工程有未保存的改动，确定新建吗？')
+        const ok = await requestConfirm({
+          title: '新建工程',
+          message: '当前工程有未保存的改动，确定新建吗？',
+          confirmLabel: '新建',
+          danger: true,
+        })
         if (!ok) return
       }
       useProjectStore.getState().newProject()
@@ -83,6 +97,7 @@ export function registerFileCommands(): void {
   commandBus.register({
     id: CMD.FILE_OPEN_PATH,
     label: 'Open Path',
+    hiddenInPalette: true,
     run: async (ctx) => {
       const path = ctx.payload as string | undefined
       if (!path) return
@@ -109,7 +124,12 @@ export function registerFileCommands(): void {
     run: async () => {
       const state = useProjectStore.getState()
       if (state.isDirty) {
-        const ok = window.confirm('当前工程有未保存的改动，确定关闭吗？')
+        const ok = await requestConfirm({
+          title: '关闭工程',
+          message: '当前工程有未保存的改动，确定关闭吗？',
+          confirmLabel: '关闭',
+          danger: true,
+        })
         if (!ok) return
       }
       useProjectStore.getState().newProject()
@@ -121,7 +141,8 @@ export function registerFileCommands(): void {
     label: 'Save',
     shortcut: 'Ctrl+S',
     run: async () => {
-      await useProjectStore.getState().saveProject()
+      const result = await useProjectStore.getState().saveProject()
+      if (result.ok) notifySuccess('工程已保存', result.dirPath ?? undefined)
     },
   })
 
@@ -132,7 +153,8 @@ export function registerFileCommands(): void {
     run: async () => {
       const dir = await window.mondo.pickProjectDirectory('save')
       if (!dir) return
-      await useProjectStore.getState().saveProject(dir)
+      const result = await useProjectStore.getState().saveProject(dir)
+      if (result.ok) notifySuccess('工程已保存', result.dirPath ?? undefined)
     },
   })
 
@@ -143,7 +165,12 @@ export function registerFileCommands(): void {
     run: async () => {
       const path = useProjectStore.getState().projectPath
       if (!path) return
-      const ok = window.confirm('Revert 会丢失当前所有未保存改动，确定吗？')
+      const ok = await requestConfirm({
+        title: '恢复已保存版本',
+        message: 'Revert 会丢失当前所有未保存改动，确定吗？',
+        confirmLabel: '恢复',
+        danger: true,
+      })
       if (!ok) return
       await useProjectStore.getState().loadProject(path)
     },
@@ -158,11 +185,24 @@ export function registerFileCommands(): void {
       const buf = await window.mondo.readFile(meta.filePath)
       const engine = getAudioEngine()
       const audioBuf = await engine.loadWav(buf, meta.filePath, meta.fileName)
-      const track = useProjectStore.getState().addTrackWithClip(meta.fileName, meta.filePath, audioBuf.duration)
-      const clip = useProjectStore
-        .getState()
-        .project.clips.find((c) => c.trackId === track.id && c.name === meta.fileName)
-      if (clip) useProjectStore.getState().attachBufferToClip(clip.id, audioBuf)
+      await transactionService.runAtomic(
+        {
+          label: '导入音频',
+          source: 'manual',
+          description: '从文件导入音频到新轨道',
+          details: { fileName: meta.fileName, filePath: meta.filePath, duration: audioBuf.duration },
+        },
+        () => {
+          const track = useProjectStore
+            .getState()
+            .addTrackWithClip(meta.fileName, meta.filePath, audioBuf.duration)
+          const clip = useProjectStore
+            .getState()
+            .project.clips.find((c) => c.trackId === track.id && c.name === meta.fileName)
+          if (clip) useProjectStore.getState().attachBufferToClip(clip.id, audioBuf)
+        },
+      )
+      notifySuccess('已导入音频', meta.fileName)
     },
   })
 
@@ -175,7 +215,18 @@ export function registerFileCommands(): void {
       const bytes = new Uint8Array(meta.bytes)
       const midi = parseMidi(bytes)
       const { notes, duration } = extractMidiClipData(midi)
-      ensureMidiTrackAndImport(meta.fileName, notes, duration)
+      await transactionService.runAtomic(
+        {
+          label: '导入 MIDI',
+          source: 'manual',
+          description: '从 SMF 文件导入 MIDI 轨道与片段',
+          details: { fileName: meta.fileName, noteCount: notes.length, duration },
+        },
+        () => {
+          ensureMidiTrackAndImport(meta.fileName, notes, duration)
+        },
+      )
+      notifySuccess('已导入 MIDI', `${meta.fileName} · ${notes.length} 个音符`)
     },
   })
 
@@ -195,15 +246,30 @@ export function registerFileCommands(): void {
         const realization = scoreToPerformance(score, { expandRepeats: true })
         const groups = groupRealizedNotesByPart(score, realization.notes)
         if (groups.length === 0) {
-          window.alert('MusicXML 中没有可导入的音符')
+          notifyWarning('MusicXML 中没有可导入的音符', meta.fileName)
           return
         }
-        for (const part of groups) {
-          const duration = Math.max(1, computeDuration(part.notes))
-          ensureMidiTrackAndImport(meta.fileName, part.notes, duration, part.name)
-        }
+        await transactionService.runAtomic(
+          {
+            label: '导入 MusicXML',
+            source: 'manual',
+            description: '解析 MusicXML 并导入全部声部为 MIDI 轨与片段',
+            details: {
+              fileName: meta.fileName,
+              partCount: groups.length,
+              noteCount: groups.reduce((sum, part) => sum + part.notes.length, 0),
+            },
+          },
+          () => {
+            for (const part of groups) {
+              const duration = Math.max(1, computeDuration(part.notes))
+              ensureMidiTrackAndImport(meta.fileName, part.notes, duration, part.name)
+            }
+          },
+        )
+        notifySuccess('已导入 MusicXML', `${meta.fileName} · ${groups.length} 个声部`)
       } catch (e) {
-        window.alert('导入 MusicXML 失败：' + (e instanceof Error ? e.message : String(e)))
+        notifyError('导入 MusicXML 失败', formatErrorMessage(e))
       }
     },
   })
@@ -227,6 +293,7 @@ export function registerFileCommands(): void {
       const target = await window.mondo.saveWavDialog(clip.name + '_selection')
       if (!target) return
       await window.mondo.writeFile(target, wav)
+      notifySuccess('已导出选区 WAV', target)
     },
   })
 
@@ -243,7 +310,7 @@ export function registerFileCommands(): void {
         if (v > end) end = v
       }
       if (end === 0) {
-        window.alert('当前工程为空，无可导出的音频')
+        notifyWarning('当前工程为空，无可导出的音频')
         return
       }
       const target = await window.mondo.saveWavDialog(s.project.name || '未命名')
@@ -256,8 +323,9 @@ export function registerFileCommands(): void {
           channels: 2,
         })
         await window.mondo.writeFile(target, wav)
+        notifySuccess('已导出整曲 WAV', target)
       } catch (e) {
-        window.alert('导出失败：' + (e instanceof Error ? e.message : String(e)))
+        notifyError('导出失败', formatErrorMessage(e))
       }
     },
   })
@@ -274,7 +342,7 @@ export function registerFileCommands(): void {
         if (v > end) end = v
       }
       if (end === 0) {
-        window.alert('当前工程为空，无可导出的音频')
+        notifyWarning('当前工程为空，无可导出的音频')
         return
       }
       const target = await window.mondo.saveMp3Dialog(s.project.name || '未命名')
@@ -288,8 +356,9 @@ export function registerFileCommands(): void {
           bitrate: 192,
         })
         await window.mondo.writeFile(target, mp3)
+        notifySuccess('已导出整曲 MP3', target)
       } catch (e) {
-        window.alert('导出失败：' + (e instanceof Error ? e.message : String(e)))
+        notifyError('导出失败', formatErrorMessage(e))
       }
     },
   })
@@ -307,6 +376,7 @@ export function registerFileCommands(): void {
       const midi = fromMidiNotes(clip.notes, 480, 500000, clip.name)
       const bytes = dumpMidi(midi)
       await window.mondo.writeFile(target, bytes.buffer as ArrayBuffer)
+      notifySuccess('已导出 MIDI', target)
     },
   })
 
@@ -340,8 +410,9 @@ export function registerFileCommands(): void {
         } else {
           await window.mondo.writeFile(target, xml)
         }
+        notifySuccess('已导出 MusicXML', target)
       } catch (e) {
-        window.alert('导出 MusicXML 失败：' + (e instanceof Error ? e.message : String(e)))
+        notifyError('导出 MusicXML 失败', formatErrorMessage(e))
       }
     },
   })
@@ -388,6 +459,52 @@ export function registerEditCommands(): void {
     enabled: () => useProjectStore.getState().canRedo(),
     run: () => {
       useProjectStore.getState().redo()
+    },
+  })
+
+  commandBus.register({
+    id: CMD.EDIT_REPEAT_LAST,
+    label: 'Repeat Last Command',
+    shortcut: 'Ctrl+R',
+    dynamicLabel: () => {
+      const last = commandBus.getLastRepeatable()
+      return last ? `Repeat ${last.label}` : 'Repeat Last Command'
+    },
+    description: '重复执行上一次可重复的编辑/效果/缩放/新增轨道等命令',
+    keywords: ['repeat', 'last', 'again', '重复', '上次', '再来一次'],
+    enabled: () => {
+      const last = commandBus.getLastRepeatable()
+      return !!last && commandBus.isEnabled(last.id)
+    },
+    disabledReason: () => {
+      const last = commandBus.getLastRepeatable()
+      if (!last) return '还没有可重复的上次命令'
+      return '上次命令在当前上下文不可用'
+    },
+    run: () => {
+      void commandBus.repeatLast({ source: 'system' })
+    },
+  })
+
+  commandBus.register({
+    id: CMD.EDIT_TRANSACTION_HISTORY,
+    label: 'Transaction History...',
+    description: '查看最近事务与来源日志（跨会话保留最近 100 条；manual/process/agent，接受/拒绝/过期及 diff 摘要）',
+    keywords: ['transaction', 'history', 'provenance', 'audit', '事务', '操作记录', '来源', '审计'],
+    docsAnchor: 'help/transaction-history',
+    run: () => {
+      window.dispatchEvent(new CustomEvent('mondo:openTransactionHistory'))
+    },
+  })
+
+  commandBus.register({
+    id: CMD.EDIT_EXPORT_TRANSACTION_HISTORY,
+    label: 'Export Transaction History...',
+    description: '把最近事务与来源日志（manual/process/agent/system）导出为 JSON 文件',
+    keywords: ['export', 'transaction', 'history', 'provenance', 'audit', '导出', '操作记录', '审计'],
+    docsAnchor: 'help/transaction-history',
+    run: async () => {
+      await exportTransactionHistoryToFile()
     },
   })
 
@@ -484,8 +601,23 @@ export function registerEditCommands(): void {
   })
 
   commandBus.register({
+    id: CMD.EDIT_COMMAND_PALETTE,
+    label: 'Command Palette...',
+    shortcut: 'Ctrl+Shift+P',
+    description: '搜索并执行 Mondo 全部命令（支持中文/英文/快捷键/分类）',
+    keywords: ['command palette', '命令面板', '搜索命令', '快捷命令'],
+    docsAnchor: 'help/command-palette',
+    enabled: () => true,
+    run: () => {
+      window.dispatchEvent(new CustomEvent('mondo:openCommandPalette'))
+    },
+  })
+
+  commandBus.register({
     id: CMD.EDIT_PREFERENCES,
     label: 'Preferences...',
+    description: '打开首选项（启动/存储/音频设备/MIDI/AI 等）',
+    keywords: ['preferences', 'settings', '首选项', '设置'],
     run: () => {
       window.dispatchEvent(new CustomEvent('mondo:openPreferences'))
     },
@@ -511,6 +643,9 @@ export function registerMultitrackCommands(): void {
   commandBus.register({
     id: CMD.MULTITRACK_ADD_AUDIO,
     label: 'Add Audio Track',
+    description: '新增一条空音频轨（不导入占位素材）',
+    keywords: ['add', 'audio', 'track', '音频轨', '新建'],
+    repeatable: true,
     run: () => {
       const state = useProjectStore.getState()
       const idx = state.project.tracks.length
@@ -525,6 +660,9 @@ export function registerMultitrackCommands(): void {
   commandBus.register({
     id: CMD.MULTITRACK_ADD_MIDI,
     label: 'Add MIDI Track',
+    description: '新增一条空 MIDI 轨',
+    keywords: ['add', 'midi', 'track', 'MIDI 轨', '新建'],
+    repeatable: true,
     run: () => {
       useProjectStore.getState().addMidiTrack()
     },
@@ -533,13 +671,19 @@ export function registerMultitrackCommands(): void {
   commandBus.register({
     id: CMD.MULTITRACK_DELETE,
     label: 'Delete Track',
+    description: '删除指定轨道（右键 payload.trackId）或首条轨道；至少保留一条轨道',
+    keywords: ['delete', 'remove', 'track', '删除轨道'],
     enabled: () => useProjectStore.getState().project.tracks.length > 1,
-    run: () => {
+    disabledReason: () => '至少保留一条轨道',
+    run: (ctx) => {
       const s = useProjectStore.getState()
-      const track = s.project.tracks[0]
+      const payload = ctx.payload as { trackId?: string } | undefined
+      const track = payload?.trackId
+        ? s.project.tracks.find((item) => item.id === payload.trackId)
+        : s.project.tracks[0]
       if (!track) return
       if (s.project.tracks.length <= 1) {
-        window.alert('至少保留一条轨道')
+        notifyWarning('至少保留一条轨道')
         return
       }
       s.removeTrack(track.id)
@@ -547,8 +691,28 @@ export function registerMultitrackCommands(): void {
   })
 
   commandBus.register({
+    id: CMD.MULTITRACK_DUPLICATE,
+    label: 'Duplicate Track',
+    description: '复制指定轨道（右键 payload.trackId）或当前/首条轨道',
+    keywords: ['duplicate', 'copy', 'track', '复制轨道'],
+    enabled: () => useProjectStore.getState().project.tracks.length > 0,
+    run: (ctx) => {
+      const s = useProjectStore.getState()
+      const payload = ctx.payload as { trackId?: string } | undefined
+      const track =
+        (payload?.trackId ? s.project.tracks.find((item) => item.id === payload.trackId) : undefined) ??
+        (s.currentTrackId ? s.project.tracks.find((item) => item.id === s.currentTrackId) : undefined) ??
+        s.project.tracks[0]
+      if (!track) return
+      s.duplicateTrack(track.id)
+    },
+  })
+
+  commandBus.register({
     id: CMD.MULTITRACK_RENAME,
     label: 'Rename Track...',
+    description: '重命名当前轨道',
+    keywords: ['rename', 'track', '重命名轨道'],
     enabled: () => useProjectStore.getState().project.tracks.length > 0,
     run: () => {
       window.dispatchEvent(new CustomEvent('mondo:openRenameTrack'))
@@ -558,11 +722,20 @@ export function registerMultitrackCommands(): void {
   commandBus.register({
     id: CMD.MULTITRACK_COLOR,
     label: 'Track Color...',
+    description: '给指定轨道（payload {trackId,color} 或 color 字符串作用于首条轨道）设置颜色',
+    keywords: ['color', 'track', '轨道颜色'],
     enabled: () => useProjectStore.getState().project.tracks.length > 0,
     run: (ctx) => {
-      const color = ctx.payload as string | undefined
+      const payload = ctx.payload as
+        | string
+        | { trackId?: string; color?: string }
+        | undefined
+      const color = typeof payload === 'string' ? payload : payload?.color
+      const trackId = typeof payload === 'object' && payload ? payload.trackId : undefined
       const s = useProjectStore.getState()
-      const track = s.project.tracks[0]
+      const track =
+        (trackId ? s.project.tracks.find((item) => item.id === trackId) : undefined) ??
+        s.project.tracks[0]
       if (!track || !color) return
       s.setTrackColor(track.id, color)
     },
@@ -598,10 +771,14 @@ export function registerMultitrackCommands(): void {
   commandBus.register({
     id: CMD.MULTITRACK_ARM,
     label: 'Arm for Recording',
-    enabled: () => useProjectStore.getState().project.tracks.length > 0,
+    enabled: () =>
+      !useProjectStore.getState().isRecording &&
+      useProjectStore.getState().project.tracks.some((t) => t.kind === 'audio'),
     run: () => {
       const s = useProjectStore.getState()
-      const track = s.project.tracks[0]
+      const track =
+        s.project.tracks.find((t) => t.id === s.currentTrackId && t.kind === 'audio') ??
+        s.project.tracks.find((t) => t.kind === 'audio')
       if (!track) return
       s.setTrackArmed(track.id, !(track.armed ?? false))
     },
@@ -734,8 +911,29 @@ export function registerClipCommands(): void {
   commandBus.register({
     id: CMD.CLIP_RENAME,
     label: 'Rename Clip...',
+    description: '重命名当前选中片段',
+    keywords: ['rename', 'clip', '重命名片段'],
     enabled: () => hasCurrentClip(),
     run: () => { window.dispatchEvent(new CustomEvent('mondo:openClipRename')) },
+  })
+
+  commandBus.register({
+    id: CMD.CLIP_EDIT_SOURCE,
+    label: 'Edit Source Clip',
+    description: '在编辑器视图打开指定片段（右键 payload.clipId 或当前选中片段；音频片段同时选中整段）',
+    keywords: ['edit', 'source', 'detail', '编辑源文件', '片段编辑'],
+    enabled: () => hasCurrentClip(),
+    run: (ctx) => {
+      const payload = ctx.payload as { clipId?: string } | undefined
+      const s = useProjectStore.getState()
+      const clipId = payload?.clipId ?? s.currentClipId
+      if (!clipId) return
+      const clip = s.project.clips.find((item) => item.id === clipId)
+      if (!clip) return
+      s.selectClip(clip.id)
+      if (clip.kind === 'audio') s.setSelection(clip.id, 0, clip.duration)
+      s.setView('detail')
+    },
   })
 
   commandBus.register({
@@ -746,6 +944,17 @@ export function registerClipCommands(): void {
       const color = ctx.payload as string | undefined
       if (color) useProjectStore.getState().setClipColor(useProjectStore.getState().currentClipId!, color)
       else window.dispatchEvent(new CustomEvent('mondo:openClipColor'))
+    },
+  })
+
+  commandBus.register({
+    id: CMD.FILE_BATCH_PROCESS,
+    label: 'Batch Process Audio...',
+    description: '批量处理多个音频文件（离线变速变调/峰值标准化；输出目录、队列进度、失败报告、取消剩余）',
+    keywords: ['batch', 'process', 'audio', 'stretch', 'pitch', 'normalize', '批量', '处理', '变速', '变调'],
+    enabled: () => true,
+    run: () => {
+      window.dispatchEvent(new CustomEvent('mondo:openBatchProcess'))
     },
   })
 
@@ -762,6 +971,35 @@ export function registerClipCommands(): void {
   })
 
   commandBus.register({
+    id: CMD.CLIP_TIME_STRETCH,
+    label: 'Time Stretch / Pitch Shift...',
+    description: '离线变速变调当前音频片段（WSOLA 时间伸缩 + 重采样变调；单事务可撤销）',
+    keywords: ['time', 'stretch', 'pitch', 'speed', '变速', '变调', '片段'],
+    enabled: () => {
+      const s = useProjectStore.getState()
+      if (!s.currentClipId) return false
+      const c = s.project.clips.find((cl) => cl.id === s.currentClipId)
+      return !!c && c.kind === 'audio'
+    },
+    run: () => { window.dispatchEvent(new CustomEvent('mondo:openTimeStretch')) },
+  })
+
+  commandBus.register({
+    id: CMD.CLIP_PROCESS_AUDIO,
+    label: 'Process Clip...',
+    description:
+      '按 EffectRegistry 离线处理当前音频片段（增益/峰值标准化/变速变调；可预览试听、单事务可撤销）',
+    keywords: ['process', 'effect', 'registry', '处理', '片段', '离线', '标准化', '增益', '变速'],
+    enabled: () => {
+      const s = useProjectStore.getState()
+      if (!s.currentClipId) return false
+      const c = s.project.clips.find((cl) => cl.id === s.currentClipId)
+      return !!c && c.kind === 'audio'
+    },
+    run: () => { window.dispatchEvent(new CustomEvent('mondo:openAudioProcess')) },
+  })
+
+  commandBus.register({
     id: CMD.CLIP_PROPERTIES,
     label: 'Clip Properties...',
     enabled: () => hasCurrentClip(),
@@ -773,6 +1011,9 @@ export function registerClipCommands(): void {
     label: 'Split at Playhead',
     shortcut: 'Ctrl+K',
     shortcutAlt: 'Ctrl+B',
+    description: '在播放头位置拆分当前选中片段',
+    keywords: ['split', 'playhead', '拆分', '分割'],
+    repeatable: true,
     enabled: () => hasCurrentClip(),
     run: () => useProjectStore.getState().splitSelectedAtPlayhead(),
   })
@@ -788,20 +1029,36 @@ export function registerClipCommands(): void {
   commandBus.register({
     id: CMD.CLIP_RENDER_MIDI_TO_AUDIO,
     label: '把 MIDI 片段转为音频',
+    description: '把 MIDI 片段用当前音色/效果离线渲染为音频片段（右键 payload.clipId 或当前片段）',
+    keywords: ['render', 'midi', 'audio', 'bounce', '渲染 MIDI'],
     enabled: () => {
       const s = useProjectStore.getState()
       if (!s.currentClipId || s.isBouncing) return false
       const clip = s.project.clips.find((c) => c.id === s.currentClipId)
       return !!clip && clip.kind === 'midi'
     },
-    run: async () => {
+    disabledReason: () => '需要当前选中 MIDI 片段',
+    run: async (ctx) => {
+      const payload = ctx.payload as { clipId?: string } | undefined
       const s = useProjectStore.getState()
-      const id = s.currentClipId
+      const id = payload?.clipId ?? s.currentClipId
       if (!id) return
       try {
-        await s.renderMidiClipToAudio(id)
+        const outcome = await transactionService.runAtomic(
+          {
+            label: '渲染 MIDI 为音频',
+            source: 'manual',
+            description: '把 MIDI 片段离线渲染为音频片段并放到新建音频轨',
+            details: { clipId: id },
+          },
+          () => s.renderMidiClipToAudio(id),
+          (result) => result !== null,
+        )
+        if (outcome.result) {
+          notifySuccess('已渲染 MIDI 为音频', '已创建音频轨与音频片段（可单步撤销）')
+        }
       } catch (e) {
-        window.alert('渲染 MIDI 失败：' + (e instanceof Error ? e.message : String(e)))
+        notifyError('渲染 MIDI 失败', formatErrorMessage(e))
       }
     },
   })
@@ -834,6 +1091,9 @@ export function registerClipCommands(): void {
     id: CMD.CLIP_NUDGE_LEFT,
     label: '向左微移',
     shortcut: 'Alt+,',
+    description: '把选中片段向左微移一个像素对应的时间',
+    keywords: ['nudge', 'left', '微移'],
+    repeatable: true,
     enabled: () => hasSelectedClips(),
     run: () => {
       const s = useProjectStore.getState()
@@ -845,6 +1105,9 @@ export function registerClipCommands(): void {
     id: CMD.CLIP_NUDGE_RIGHT,
     label: '向右微移',
     shortcut: 'Alt+.',
+    description: '把选中片段向右微移一个像素对应的时间',
+    keywords: ['nudge', 'right', '微移'],
+    repeatable: true,
     enabled: () => hasSelectedClips(),
     run: () => {
       const s = useProjectStore.getState()
@@ -856,6 +1119,9 @@ export function registerClipCommands(): void {
     id: CMD.CLIP_NUDGE_UP,
     label: '向上微移',
     shortcut: 'Alt+ArrowUp',
+    description: '把选中片段向上微移到相邻轨道',
+    keywords: ['nudge', 'up', '微移'],
+    repeatable: true,
     enabled: () => hasSelectedClips(),
     run: () => {
       useProjectStore.getState().nudgeSelectedClips(0, -1)
@@ -866,6 +1132,9 @@ export function registerClipCommands(): void {
     id: CMD.CLIP_NUDGE_DOWN,
     label: '向下微移',
     shortcut: 'Alt+ArrowDown',
+    description: '把选中片段向下微移到相邻轨道',
+    keywords: ['nudge', 'down', '微移'],
+    repeatable: true,
     enabled: () => hasSelectedClips(),
     run: () => {
       useProjectStore.getState().nudgeSelectedClips(0, 1)
@@ -885,7 +1154,7 @@ export function registerClipCommands(): void {
     enabled: () => hasMultipleSelected(),
     run: () => {
       const id = useProjectStore.getState().groupSelectedClips()
-      if (!id) window.alert('至少需要 2 个 clip 才能分组')
+      if (!id) notifyWarning('至少需要 2 个 clip 才能分组')
     },
   })
 
@@ -903,15 +1172,31 @@ export function registerClipCommands(): void {
   commandBus.register({
     id: CMD.CLIP_LOCK,
     label: 'Lock Clip',
+    description: '锁定指定片段（右键 payload.clipId 或当前片段），拒绝拖动/裁剪',
+    keywords: ['lock', 'clip', '锁定片段'],
     enabled: () => hasCurrentClip() && !currentClipIsLocked(),
-    run: () => useProjectStore.getState().toggleClipLock(useProjectStore.getState().currentClipId!),
+    disabledReason: () => '需要未锁定的当前选中片段',
+    run: (ctx) => {
+      const payload = ctx.payload as { clipId?: string } | undefined
+      const s = useProjectStore.getState()
+      const id = payload?.clipId ?? s.currentClipId
+      if (id) s.toggleClipLock(id)
+    },
   })
 
   commandBus.register({
     id: CMD.CLIP_UNLOCK,
     label: 'Unlock Clip',
+    description: '解锁指定片段（右键 payload.clipId 或当前片段）',
+    keywords: ['unlock', 'clip', '解锁片段'],
     enabled: () => currentClipIsLocked(),
-    run: () => useProjectStore.getState().toggleClipLock(useProjectStore.getState().currentClipId!),
+    disabledReason: () => '需要已锁定的当前选中片段',
+    run: (ctx) => {
+      const payload = ctx.payload as { clipId?: string } | undefined
+      const s = useProjectStore.getState()
+      const id = payload?.clipId ?? s.currentClipId
+      if (id) s.toggleClipLock(id)
+    },
   })
 
   commandBus.register({
@@ -933,10 +1218,18 @@ function getFirstTrackId(): string | null {
   return useProjectStore.getState().project.tracks[0]?.id ?? null
 }
 
+function getCurrentEffectTrackId(): string | null {
+  const state = useProjectStore.getState()
+  return state.currentTrackId ?? state.project.tracks[0]?.id ?? null
+}
+
 export function registerEffectsCommands(): void {
   commandBus.register({
     id: CMD.EFFECTS_ADD_GAIN,
     label: 'Add Gain',
+    description: '给当前首条轨道添加增益效果',
+    keywords: ['effect', 'gain', '效果', '增益'],
+    repeatable: true,
     enabled: () => getFirstTrackId() !== null,
     run: () => {
       const id = getFirstTrackId()
@@ -947,6 +1240,9 @@ export function registerEffectsCommands(): void {
   commandBus.register({
     id: CMD.EFFECTS_ADD_PAN,
     label: 'Add Pan',
+    description: '给当前首条轨道添加声像效果',
+    keywords: ['effect', 'pan', '效果', '声像'],
+    repeatable: true,
     enabled: () => getFirstTrackId() !== null,
     run: () => {
       const id = getFirstTrackId()
@@ -957,6 +1253,9 @@ export function registerEffectsCommands(): void {
   commandBus.register({
     id: CMD.EFFECTS_ADD_INVERT_PHASE,
     label: 'Add Invert Phase',
+    description: '给当前首条轨道添加反相效果',
+    keywords: ['effect', 'phase', 'invert', '效果', '反相'],
+    repeatable: true,
     enabled: () => getFirstTrackId() !== null,
     run: () => {
       const id = getFirstTrackId()
@@ -968,6 +1267,9 @@ export function registerEffectsCommands(): void {
   commandBus.register({
     id: CMD.EFFECTS_ADD_EQ,
     label: 'Add EQ',
+    description: '给当前首条轨道添加均衡效果',
+    keywords: ['effect', 'eq', '效果', '均衡'],
+    repeatable: true,
     enabled: () => getFirstTrackId() !== null,
     run: () => {
       const id = getFirstTrackId()
@@ -978,6 +1280,9 @@ export function registerEffectsCommands(): void {
   commandBus.register({
     id: CMD.EFFECTS_ADD_COMPRESSOR,
     label: 'Add Compressor',
+    description: '给当前首条轨道添加压缩效果',
+    keywords: ['effect', 'compressor', '效果', '压缩'],
+    repeatable: true,
     enabled: () => getFirstTrackId() !== null,
     run: () => {
       const id = getFirstTrackId()
@@ -986,14 +1291,195 @@ export function registerEffectsCommands(): void {
   })
 
   commandBus.register({
-    id: CMD.EFFECTS_BYPASS_ALL,
-    label: 'Bypass All',
-    enabled: () => {
-      const t = useProjectStore.getState().project.tracks[0]
-      return !!t && (t.effects?.length ?? 0) > 0
-    },
+    id: CMD.EFFECTS_ADD_DELAY,
+    label: 'Add Delay',
+    description: '给当前首条轨道添加延迟效果（Delay / Echo）',
+    keywords: ['effect', 'delay', 'echo', '效果', '延迟'],
+    repeatable: true,
+    enabled: () => getFirstTrackId() !== null,
     run: () => {
       const id = getFirstTrackId()
+      if (id) useProjectStore.getState().addEffect(id, 'delay')
+    },
+  })
+
+  commandBus.register({
+    id: CMD.EFFECTS_ADD_FILTER,
+    label: 'Add Filter',
+    description: '给当前首条轨道添加低通/高通滤波效果',
+    keywords: ['effect', 'filter', 'lowpass', 'highpass', '效果', '滤波'],
+    repeatable: true,
+    enabled: () => getFirstTrackId() !== null,
+    run: () => {
+      const id = getFirstTrackId()
+      if (id) useProjectStore.getState().addEffect(id, 'filter')
+    },
+  })
+
+  commandBus.register({
+    id: CMD.EFFECTS_ADD_REVERB,
+    label: 'Add Reverb',
+    description: '给当前首条轨道添加混响效果（Reverb）',
+    keywords: ['effect', 'reverb', '混响', '效果'],
+    repeatable: true,
+    enabled: () => getFirstTrackId() !== null,
+    run: () => {
+      const id = getFirstTrackId()
+      if (id) useProjectStore.getState().addEffect(id, 'reverb')
+    },
+  })
+
+  commandBus.register({
+    id: CMD.EFFECTS_ADD_DISTORTION,
+    label: 'Add Distortion',
+    description: '给当前首条轨道添加失真效果（Distortion）',
+    keywords: ['effect', 'distortion', 'drive', '失真', '效果'],
+    repeatable: true,
+    enabled: () => getFirstTrackId() !== null,
+    run: () => {
+      const id = getFirstTrackId()
+      if (id) useProjectStore.getState().addEffect(id, 'distortion')
+    },
+  })
+
+  commandBus.register({
+    id: CMD.EFFECTS_ADD_CHORUS,
+    label: 'Add Chorus',
+    description: '给当前首条轨道添加合唱效果（Chorus）',
+    keywords: ['effect', 'chorus', 'modulation', '合唱', '效果'],
+    repeatable: true,
+    enabled: () => getFirstTrackId() !== null,
+    run: () => {
+      const id = getFirstTrackId()
+      if (id) useProjectStore.getState().addEffect(id, 'chorus')
+    },
+  })
+
+  commandBus.register({
+    id: CMD.EFFECTS_ADD_FLANGER,
+    label: 'Add Flanger',
+    description: '给当前首条轨道添加镶边效果（Flanger）',
+    keywords: ['effect', 'flanger', 'modulation', '镶边', '效果'],
+    repeatable: true,
+    enabled: () => getFirstTrackId() !== null,
+    run: () => {
+      const id = getFirstTrackId()
+      if (id) useProjectStore.getState().addEffect(id, 'flanger')
+    },
+  })
+
+  commandBus.register({
+    id: CMD.EFFECTS_ADD_PHASER,
+    label: 'Add Phaser',
+    description: '给当前首条轨道添加移相效果（Phaser）',
+    keywords: ['effect', 'phaser', 'modulation', '移相', '效果'],
+    repeatable: true,
+    enabled: () => getFirstTrackId() !== null,
+    run: () => {
+      const id = getFirstTrackId()
+      if (id) useProjectStore.getState().addEffect(id, 'phaser')
+    },
+  })
+
+  commandBus.register({
+    id: CMD.EFFECTS_ADD_LIMITER,
+    label: 'Add Limiter',
+    description: '给当前首条轨道添加限制器效果（Limiter）',
+    keywords: ['effect', 'limiter', 'ceiling', '限制器', '效果'],
+    repeatable: true,
+    enabled: () => getFirstTrackId() !== null,
+    run: () => {
+      const id = getFirstTrackId()
+      if (id) useProjectStore.getState().addEffect(id, 'limiter')
+    },
+  })
+
+  commandBus.register({
+    id: CMD.EFFECTS_ADD_TREMOLO,
+    label: 'Add Tremolo',
+    description: '给当前首条轨道添加颤音效果（Tremolo）',
+    keywords: ['effect', 'tremolo', 'modulation', '颤音', '效果'],
+    repeatable: true,
+    enabled: () => getFirstTrackId() !== null,
+    run: () => {
+      const id = getFirstTrackId()
+      if (id) useProjectStore.getState().addEffect(id, 'tremolo')
+    },
+  })
+
+  commandBus.register({
+    id: CMD.EFFECTS_ADD_MULTIBAND,
+    label: 'Add Multiband',
+    description: '给当前首条轨道添加多段动态效果（Multiband）',
+    keywords: ['effect', 'multiband', 'compressor', '多段', '动态', '效果'],
+    repeatable: true,
+    enabled: () => getFirstTrackId() !== null,
+    run: () => {
+      const id = getFirstTrackId()
+      if (id) useProjectStore.getState().addEffect(id, 'multiband')
+    },
+  })
+
+  commandBus.register({
+    id: CMD.EFFECTS_ADD_AUTOPAN,
+    label: 'Add Auto-Pan',
+    description: '给当前首条轨道添加自动声像效果（Auto-Pan）',
+    keywords: ['effect', 'autopan', 'pan', 'modulation', '自动', '声像', '效果'],
+    repeatable: true,
+    enabled: () => getFirstTrackId() !== null,
+    run: () => {
+      const id = getFirstTrackId()
+      if (id) useProjectStore.getState().addEffect(id, 'autopan')
+    },
+  })
+
+  commandBus.register({
+    id: CMD.EFFECTS_ADD_NOISEGATE,
+    label: 'Add Noise Gate',
+    description: '给当前首条轨道添加噪声门效果（Noise Gate）',
+    keywords: ['effect', 'noisegate', 'gate', 'noise', '噪声门', '降噪', '效果'],
+    repeatable: true,
+    enabled: () => getFirstTrackId() !== null,
+    run: () => {
+      const id = getFirstTrackId()
+      if (id) useProjectStore.getState().addEffect(id, 'noisegate')
+    },
+  })
+
+  commandBus.register({
+    id: CMD.EFFECTS_COPY_CHAIN_TO_ALL,
+    label: 'Copy Effects to All Tracks',
+    description: '将当前轨道效果链复制到其余全部轨道（单次事务可撤销）',
+    keywords: ['effect', 'batch', 'copy', 'all tracks', '效果', '批处理', '复制', '全部轨道'],
+    enabled: () => {
+      const state = useProjectStore.getState()
+      const id = getCurrentEffectTrackId()
+      const track = id ? state.project.tracks.find((t) => t.id === id) : null
+      return (
+        !!track && (track.effects?.length ?? 0) > 0 && state.project.tracks.length > 1
+      )
+    },
+    run: () => {
+      const id = getCurrentEffectTrackId()
+      if (!id) return
+      const count = useProjectStore.getState().copyEffectsToAllTracks(id)
+      if (count > 0) notifySuccess('已复制效果链', `已应用到其余 ${count} 条轨道`)
+    },
+  })
+
+  commandBus.register({
+    id: CMD.EFFECTS_BYPASS_ALL,
+    label: 'Bypass All',
+    description: '旁路当前轨道的全部效果（可撤销）',
+    keywords: ['effect', 'bypass', 'mute', '效果', '旁路'],
+    enabled: () => {
+      const state = useProjectStore.getState()
+      const id = getCurrentEffectTrackId()
+      const track = id ? state.project.tracks.find((t) => t.id === id) : null
+      return !!track && (track.effects?.some((e) => e.enabled) ?? false)
+    },
+    run: () => {
+      const id = getCurrentEffectTrackId()
       if (id) useProjectStore.getState().bypassAllEffects(id)
     },
   })
@@ -1001,12 +1487,16 @@ export function registerEffectsCommands(): void {
   commandBus.register({
     id: CMD.EFFECTS_REMOVE_ALL,
     label: 'Remove All',
+    description: '清空当前轨道的全部效果（可撤销）',
+    keywords: ['effect', 'remove', 'clear', '效果', '清空'],
     enabled: () => {
-      const t = useProjectStore.getState().project.tracks[0]
-      return !!t && (t.effects?.length ?? 0) > 0
+      const state = useProjectStore.getState()
+      const id = getCurrentEffectTrackId()
+      const track = id ? state.project.tracks.find((t) => t.id === id) : null
+      return !!track && (track.effects?.length ?? 0) > 0
     },
     run: () => {
-      const id = getFirstTrackId()
+      const id = getCurrentEffectTrackId()
       if (id) useProjectStore.getState().removeAllEffects(id)
     },
   })
@@ -1064,6 +1554,9 @@ export function registerViewCommands(): void {
     label: 'Zoom In',
     shortcut: '=',
     shortcutAlt: 'Ctrl+=',
+    description: '放大编排时间线',
+    keywords: ['zoom', 'in', '放大'],
+    repeatable: true,
     enabled: () => useProjectStore.getState().pxPerSecond < ZOOM_MAX,
     run: () => {
       const cur = useProjectStore.getState().pxPerSecond
@@ -1076,6 +1569,9 @@ export function registerViewCommands(): void {
     label: 'Zoom Out',
     shortcut: '-',
     shortcutAlt: 'Ctrl+-',
+    description: '缩小编排时间线',
+    keywords: ['zoom', 'out', '缩小'],
+    repeatable: true,
     enabled: () => useProjectStore.getState().pxPerSecond > ZOOM_MIN,
     run: () => {
       const cur = useProjectStore.getState().pxPerSecond
@@ -1087,6 +1583,9 @@ export function registerViewCommands(): void {
     id: CMD.VIEW_ZOOM_FIT,
     label: 'Zoom to Fit',
     shortcut: 'Ctrl+0',
+    description: '缩放时间线以显示整个工程',
+    keywords: ['zoom', 'fit', '全曲', '适应'],
+    repeatable: true,
     run: () => {
       const dur = computeProjectDuration()
       // 视区宽度按 px 计算需要 pxPerSecond：先取一个固定容器宽度近似
@@ -1100,6 +1599,9 @@ export function registerViewCommands(): void {
     id: CMD.VIEW_ZOOM_SELECTION,
     label: 'Zoom to Selection',
     shortcut: 'Ctrl+Shift+0',
+    description: '缩放时间线以显示当前选区',
+    keywords: ['zoom', 'selection', '选区', '放大'],
+    repeatable: true,
     enabled: () => selectionTimeRange() !== null,
     run: () => {
       const range = selectionTimeRange()
@@ -1375,6 +1877,9 @@ export function registerViewSwitchCommands(): void {
   commandBus.register({
     id: CMD.REVERB_BUS_TOGGLE,
     label: 'Toggle Reverb Bus',
+    description: '开关全局混响总线（实时播放与离线 Bounce 共用）',
+    keywords: ['reverb', 'bus', '混响', '总线'],
+    checked: () => useProjectStore.getState().ui.reverbBusEnabled,
     run: () => {
       const enabled = useProjectStore.getState().ui.reverbBusEnabled
       useProjectStore.getState().setReverbBusEnabled(!enabled)
@@ -1760,6 +2265,9 @@ export function registerPianoRollCommands(): void {
     id: CMD.PIANOROLL_DELETE,
     label: 'Delete Notes',
     shortcut: 'Delete',
+    shortcutPriority: 10,
+    description: '删除钢琴卷帘中选中的音符（优先于普通片段删除）',
+    keywords: ['delete notes', '删除音符'],
     enabled: () => {
       const s = useProjectStore.getState()
       return (s.pianoRollSelection?.noteIds.length ?? 0) > 0 && s.currentClipId !== null

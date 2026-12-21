@@ -15,6 +15,8 @@ import {
 import { chordVoicing, parseChordSymbol } from '../audio/theory'
 import { getAudioEngine } from '../audio/AudioEngine'
 import { useProjectStore } from '../state/projectStore'
+import { useEscapeKey } from './useEscapeKey'
+import { useModalFocus } from './useModalFocus'
 
 export interface ChordAnalysisDialogProps {
   clipId: string
@@ -84,6 +86,8 @@ export function ChordAnalysisDialog({
   const [error, setError] = useState<string | null>(null)
   const [result, setResult] = useState<ChordAnalysisResult | null>(null)
   const [segments, setSegments] = useState<EditableChordSegment[]>([])
+  useEscapeKey(true, onClose)
+  useModalFocus(Boolean(clip))
 
   if (!clip) return null
 
@@ -341,6 +345,11 @@ export function ChordAnalysisDialog({
                       className="mini-btn"
                       onClick={() => auditionSegment(segment)}
                       disabled={segment.ignored || !parsed}
+                      title={
+                        segment.ignored || !parsed
+                          ? '该和弦已忽略或符号无效，无法试听'
+                          : `试听 ${segment.symbol || '该和弦'} 片段`
+                      }
                       data-chord-audition-row
                     >
                       ▶

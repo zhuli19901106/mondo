@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { useProjectStore } from '../state/projectStore'
 import { bounceProject } from '../audio/Bounce'
 import { analyzeAudioBuffer, type AudioMetrics } from '../audio/analysis'
+import { useModalFocus } from './useModalFocus'
 
 export function MixAnalysisDialog() {
   const [open, setOpen] = useState(false)
@@ -24,6 +25,8 @@ export function MixAnalysisDialog() {
       window.removeEventListener('keydown', onKey)
     }
   }, [])
+
+  useModalFocus(open)
 
   if (!open) return null
 

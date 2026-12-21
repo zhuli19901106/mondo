@@ -90,7 +90,10 @@ function updateStored(mutator: (config: StoredAiConfig) => void): Promise<Stored
     return cache
   }
   const result = writeChain.then(run, run)
-  writeChain = result.catch(() => undefined)
+  writeChain = result.catch((err) => {
+    console.warn('[mondo] 更新 ai.json 写入队列失败:', err)
+    return undefined
+  })
   return result
 }
 

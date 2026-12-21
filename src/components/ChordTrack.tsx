@@ -3,6 +3,7 @@ import { useProjectStore } from '../state/projectStore'
 import { createTrack, genId, type ChordEvent, type MidiNote } from '../audio/Clip'
 import { chordVoicing, parseChordSymbol } from '../audio/theory'
 import { getAudioEngine } from '../audio/AudioEngine'
+import { useModalFocus } from './useModalFocus'
 
 export const CHORD_LANE_HEIGHT = 40
 const OPEN_EVENT = 'mondo:openChordEditor'
@@ -127,6 +128,8 @@ export function ChordEditorHost() {
     window.addEventListener(OPEN_EVENT, onOpen)
     return () => window.removeEventListener(OPEN_EVENT, onOpen)
   }, [])
+
+  useModalFocus(open)
 
   if (!open) return null
 

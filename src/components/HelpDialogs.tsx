@@ -3,6 +3,19 @@
 
 import { useEffect, useState } from 'react'
 import { useProjectStore } from '../state/projectStore'
+import { useModalFocus } from './useModalFocus'
+import {
+  buildShortcutCatalog,
+  formatShortcut,
+  searchShortcutCatalog,
+  shortcutRowCount,
+} from '../help/shortcutCatalog'
+import {
+  buildCapabilityCatalog,
+  capabilityEntryCount,
+  searchCapabilityCatalog,
+} from '../help/capabilityCatalog'
+import { HELP_GUIDES } from '../help/guideCatalog'
 
 type Which = 'documentation' | 'shortcuts' | 'about'
 
@@ -33,6 +46,8 @@ export function HelpDialogs() {
     return () => window.removeEventListener('keydown', onKey)
   }, [helpOpen, closeHelp])
 
+  useModalFocus(Boolean(helpOpen))
+
   if (!helpOpen) return null
 
   return (
@@ -50,112 +65,167 @@ export function HelpDialogs() {
   )
 }
 
-function DocumentationContent() {
+export function DocumentationContent() {
+  // R0-AI：能力目录读取 commandBus（CapabilityRegistry）与 AI 工具注册表元数据，支持搜索/分类。
+  const [catalog] = useState(() => buildCapabilityCatalog())
+  const [query, setQuery] = useState('')
+  const groups = searchCapabilityCatalog(catalog, query)
+  const total = capabilityEntryCount(catalog)
+  const shown = capabilityEntryCount(groups)
   return (
     <div className="help-doc">
       <p>
         <strong>Mondo</strong> 是一个基于 Electron + React 的个人音乐工作站（DAW）。
       </p>
-      <h4>快速开始</h4>
-      <ol>
-        <li><em>文件 &gt; 新建</em> 开始一个新工程。</li>
-        <li><em>文件 &gt; 导入音频…</em> 载入 WAV / MP3 / MIDI 文件。</li>
-        <li>把片段拖到编排区的轨道上。</li>
-        <li>按 <kbd>空格</kbd> 播放 / 暂停；<kbd>Home</kbd> 回到开头。</li>
-      </ol>
-      <h4>核心概念</h4>
-      <ul>
-        <li><strong>编排区</strong> — 多轨时间线，拖动片段、编辑分组。</li>
-        <li><strong>编辑器</strong> — 单片段波形 / 钢琴卷帘编辑。</li>
-        <li><strong>轨道头</strong> — 颜色、推子、声像、静音 / 独奏、录音预备。</li>
-        <li><strong>效果器架</strong> — 每轨的插入效果链。</li>
-        <li><strong>收藏</strong> — 把常用命令固定到菜单里。</li>
-      </ul>
-      <h4>工程存储</h4>
+      <section className="help-guides" data-help-guides>
+        <h4>使用指南</h4>
+        {HELP_GUIDES.map((guide) => (
+          <article
+            key={guide.id}
+            id={guide.anchor}
+            className="help-guide-card"
+            data-help-guide={guide.id}
+          >
+            <h5>{guide.title}</h5>
+            <p className="help-guide-summary">{guide.summary}</p>
+            <ul>
+              {guide.steps.map((step, index) => (
+                <li key={index}>{step}</li>
+              ))}
+            </ul>
+            <button
+              type="button"
+              className="help-guide-apply"
+              data-help-guide-apply={guide.id}
+              onClick={() => setQuery(guide.query)}
+            >
+              查找相关命令：{guide.query}
+            </button>
+          </article>
+        ))}
+      </section>
       <p>
-        工程保存为一个目录，包含 <code>project.json</code> 和 <code>media/</code>。
-        Schema 版本写在 JSON 里，旧工程会在加载时自动迁移。
+        工程保存为一个目录，包含 <code>project.json</code>、<code>media/</code> 与可选的
+        <code>media/instruments/</code>（SF2 音色）。旧 schema 工程加载时自动迁移。
       </p>
-      <h4>获取帮助</h4>
-      <p>
-        出问题时，用 <em>帮助 &gt; 打开日志目录</em> 查看日志。
-      </p>
+      <h4>能力目录（命令 + AI 工具）</h4>
+      <div className="help-capability" data-help-capabilities>
+        <div className="help-shortcuts-toolbar">
+          <input
+            type="search"
+            className="help-shortcuts-search"
+            data-help-capability-search
+            placeholder="搜索命令、AI 工具、手动路径、关键词…"
+            aria-label="搜索能力目录"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+          <span className="help-shortcuts-count">
+            {shown === total ? `共 ${total} 项能力` : `匹配 ${shown} / ${total}`}
+          </span>
+        </div>
+        <p className="help-shortcuts-note">
+          来自统一能力注册表（commandBus）与 AI 工具元数据（toolRegistry）；AI 写工具需先试运行预览，
+          手动入口见“手动路径”。
+        </p>
+        {groups.length === 0 && <div className="help-shortcuts-empty">没有匹配的能力</div>}
+        {groups.map((group) => (
+          <div
+            key={group.category}
+            className="capability-group"
+            data-help-capability-category={group.category}
+          >
+            <h4>
+              {group.categoryLabel}（{group.entries.length}）
+            </h4>
+            <table>
+              <tbody>
+                {group.entries.map((entry) => (
+                  <tr
+                    key={entry.id}
+                    data-help-capability-id={entry.id}
+                    data-capability-kind={entry.kind}
+                    className={entry.enabled ? undefined : 'disabled'}
+                  >
+                    <td className="capability-id">
+                      <code>{entry.id}</code>
+                    </td>
+                    <td className="capability-label">{entry.label}</td>
+                    <td className="capability-desc">
+                      {entry.description}
+                      {entry.kind === 'ai-tool' && (
+                        <>
+                          {' '}
+                          <span className="capability-badge">
+                            {entry.requiresPreview ? '需预览' : '即时'}
+                          </span>{' '}
+                          <span className="capability-manual">手动：{entry.manualPath}</span>
+                        </>
+                      )}
+                      {entry.kind === 'command' && !entry.enabled && entry.disabledReason && (
+                        <span className="capability-disabled">（{entry.disabledReason}）</span>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ))}
+      </div>
     </div>
   )
 }
 
-function ShortcutsContent() {
-  // 直接复用 commandBus.list() 拿全部命令，按前缀分组
-  // 简化：硬编码核心快捷键 + 动态遍历 commandBus 补全
-  const groups: { label: string; rows: { label: string; shortcut?: string }[] }[] = [
-    {
-      label: '传输',
-      rows: [
-        { label: '播放 / 暂停', shortcut: 'Space' },
-        { label: '停止', shortcut: '—' },
-        { label: '回到开头', shortcut: 'Home' },
-      ],
-    },
-    {
-      label: '文件',
-      rows: [
-        { label: '新建工程', shortcut: 'Ctrl+N' },
-        { label: '打开工程…', shortcut: 'Ctrl+O' },
-        { label: '保存工程', shortcut: 'Ctrl+S' },
-        { label: '另存为…', shortcut: 'Ctrl+Shift+S' },
-        { label: '导入音频…', shortcut: 'Ctrl+I' },
-        { label: '导出整曲…', shortcut: 'Ctrl+E' },
-      ],
-    },
-    {
-      label: '编辑',
-      rows: [
-        { label: '撤销', shortcut: 'Ctrl+Z' },
-        { label: '重做', shortcut: 'Ctrl+Shift+Z' },
-        { label: '删除', shortcut: 'Del' },
-        { label: '全选', shortcut: 'Ctrl+A' },
-        { label: '取消选择', shortcut: 'Esc' },
-      ],
-    },
-    {
-      label: '多轨',
-      rows: [
-        { label: '新增音频轨', shortcut: 'Ctrl+T' },
-        { label: '新增 MIDI 轨', shortcut: 'Ctrl+M' },
-        { label: '显示 / 隐藏效果器架', shortcut: 'F9' },
-      ],
-    },
-    {
-      label: '视图',
-      rows: [
-        { label: '放大', shortcut: 'Ctrl+=' },
-        { label: '缩小', shortcut: 'Ctrl+-' },
-        { label: '缩放到全曲', shortcut: 'Ctrl+0' },
-        { label: '缩放到选区', shortcut: 'Ctrl+Shift+0' },
-        { label: '吸附到网格', shortcut: 'Shift+G' },
-        { label: '吸附到片段边缘', shortcut: 'Shift+E' },
-        { label: '吸附到播放头', shortcut: 'Shift+P' },
-      ],
-    },
-    {
-      label: '窗口',
-      rows: [
-        { label: '新建工程窗口', shortcut: 'Ctrl+Shift+N' },
-        { label: '关闭窗口', shortcut: 'Ctrl+W' },
-      ],
-    },
-  ]
+export function ShortcutsContent() {
+  // R0-AA：统一从 CapabilityRegistry 生成快捷键表，支持按中英文/命令 id/关键词/快捷键搜索
+  const [catalog] = useState(() => buildShortcutCatalog())
+  const [query, setQuery] = useState('')
+  const groups = searchShortcutCatalog(catalog, query)
+  const total = shortcutRowCount(catalog)
+  const shown = shortcutRowCount(groups)
   return (
-    <div className="help-shortcuts">
-      {groups.map((g) => (
-        <div key={g.label} className="shortcut-group">
-          <h4>{g.label}</h4>
+    <div className="help-shortcuts" data-help-shortcuts>
+      <div className="help-shortcuts-toolbar">
+        <input
+          type="search"
+          className="help-shortcuts-search"
+          data-help-shortcut-search
+          placeholder="搜索命令、快捷键、关键词…"
+          aria-label="搜索快捷键"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+        />
+        <span className="help-shortcuts-count">
+          {shown === total ? `共 ${total} 个快捷键` : `匹配 ${shown} / ${total}`}
+        </span>
+      </div>
+      <p className="help-shortcuts-note">
+        来自统一能力注册表（CapabilityRegistry）实时生成；禁用项显示原因。
+      </p>
+      {groups.length === 0 && <div className="help-shortcuts-empty">没有匹配的快捷键</div>}
+      {groups.map((group) => (
+        <div
+          key={group.category}
+          className="shortcut-group"
+          data-help-shortcut-category={group.category}
+        >
+          <h4>
+            {group.categoryLabel}（{group.rows.length}）
+          </h4>
           <table>
             <tbody>
-              {g.rows.map((r) => (
-                <tr key={r.label}>
-                  <td>{r.label}</td>
-                  <td className="shortcut-key">{r.shortcut ?? '—'}</td>
+              {group.rows.map((row) => (
+                <tr
+                  key={row.id}
+                  data-help-command-id={row.id}
+                  className={row.enabled ? undefined : 'disabled'}
+                >
+                  <td>{row.displayLabel}</td>
+                  <td className="shortcut-key">{formatShortcut(row)}</td>
+                  <td className="shortcut-status">
+                    {row.enabled ? '可用' : `不可用：${row.disabledReason ?? '当前上下文不可用'}`}
+                  </td>
                 </tr>
               ))}
             </tbody>

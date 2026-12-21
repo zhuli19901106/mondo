@@ -31,6 +31,8 @@ import {
 } from '../../audio/automation'
 import { getAudioEngine } from '../../audio/AudioEngine'
 import { useProjectStore } from '../../state/projectStore'
+import { useEscapeKey } from '../useEscapeKey'
+import { useModalFocus } from '../useModalFocus'
 import type { PerformanceAutomationTake } from '../../performance/automationRecorder'
 
 export interface AutomationDialogProps {
@@ -438,6 +440,8 @@ export function AutomationDialog({
     stopPreview()
     onClose()
   }
+  useEscapeKey(true, closeDialog)
+  useModalFocus(true)
 
   return (
     <div className="modal-backdrop" onClick={closeDialog}>
