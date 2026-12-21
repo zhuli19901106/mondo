@@ -87,24 +87,24 @@ export function buildTrackGraph(
       try {
         input.disconnect()
       } catch {
-        /* */
+        /* 清理/释放阶段忽略：资源可能已关闭或断开，避免中断后续清理 */
       }
       for (const n of nodes) n.dispose()
       nodes = []
       try {
         gain.disconnect()
       } catch {
-        /* */
+        /* 清理/释放阶段忽略：资源可能已关闭或断开，避免中断后续清理 */
       }
       try {
         panner.disconnect()
       } catch {
-        /* */
+        /* 清理/释放阶段忽略：资源可能已关闭或断开，避免中断后续清理 */
       }
       try {
         analyser.disconnect()
       } catch {
-        /* */
+        /* 清理/释放阶段忽略：资源可能已关闭或断开，避免中断后续清理 */
       }
     },
   }

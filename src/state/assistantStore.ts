@@ -12,7 +12,13 @@ import type {
   AiStreamEvent,
 } from '../api/mondoApi'
 import { genId } from '../audio/Clip'
-import { executeMondoTool, MONDO_TOOLS, projectSummary, toOpenAiTools } from '../ai/tools'
+import {
+  isToolFailureResult,
+  projectSummary,
+  type PreviewMondoToolOutcome,
+} from '../ai/tools'
+import { capabilityRuntime } from '../capabilities/runtimeRegistry'
+import type { ProjectDiffSummary } from './transactionService'
 
 export interface AssistantMessage extends AiStoredMessage {
   streaming?: boolean
@@ -39,6 +45,14 @@ interface DoneResult {
   aborted?: boolean
 }
 
+export interface PendingToolPreview {
+  id: string
+  callId: string
+  toolName: string
+  description: string
+  diff: ProjectDiffSummary
+}
+
 interface AssistantState {
   open: boolean
   view: 'chat' | 'settings' | 'sessions'
@@ -52,6 +66,9 @@ interface AssistantState {
   error: string | null
   activeRequestId: string | null
   initialized: boolean
+  pendingToolPreview: PendingToolPreview | null
+  acceptPendingToolPreview: () => void
+  rejectPendingToolPreview: () => void
   setOpen: (open: boolean) => void
   toggle: () => void
   setView: (view: 'chat' | 'settings' | 'sessions') => void
@@ -79,6 +96,14 @@ let activeMessageId: string | null = null
 let abortRequested = false
 let offAiEvent: (() => void) | null = null
 let saveTimer: number | null = null
+let pendingToolPreviewResolve: ((accepted: boolean) => void) | null = null
+
+function settlePendingToolPreview(accepted: boolean): void {
+  const resolver = pendingToolPreviewResolve
+  pendingToolPreviewResolve = null
+  useAssistantStore.setState({ pendingToolPreview: null })
+  resolver?.(accepted)
+}
 
 function sessionTitle(messages: AssistantMessage[]): string {
   const first = messages.find((m) => m.role === 'user' && m.content.trim())
@@ -171,7 +196,11 @@ function systemPrompt(): string {
     '8. 回答可以使用 Markdown；音频 / 视频链接会被界面渲染成可播放卡片。',
     '9. 用户要求试听、播放成品或检查混音时，调用 render_audio_preview，并在回答里用 Markdown 音频链接，例如：[试听](file:///...)。',
     '10. 评价响度、动态、声场、削波或某条轨是否太响时，先调用 analyze_mix / analyze_track；所有数值必须来自工具结果，不要编造。',
-    '11. 可用工具：' + MONDO_TOOLS.map((t) => t.name).join(', '),
+    '11. 可用工具：' +
+      capabilityRuntime
+        .listByKind('ai-tool')
+        .map((entry) => entry.name)
+        .join(', '),
     ...(skill ? ['', `【已加载技能：${skill.name}】`, skill.content] : []),
     ...(extra ? ['', '用户附加要求：', extra] : []),
     '',
@@ -260,7 +289,7 @@ async function callModel(apiMessages: AiChatMessage[]): Promise<DoneResult> {
   return new Promise<DoneResult>((resolve, reject) => {
     pending = { requestId, resolve, reject }
     void window.mondo
-      .aiChat({ requestId, messages: apiMessages, tools: toOpenAiTools() })
+      .aiChat({ requestId, messages: apiMessages, tools: capabilityRuntime.toOpenAiTools() })
       .catch((err: Error) => {
         if (pending?.requestId === requestId) pending = null
         reject(err)
@@ -287,6 +316,7 @@ export const useAssistantStore = create<AssistantState>((set, get) => ({
   error: null,
   activeRequestId: null,
   initialized: false,
+  pendingToolPreview: null,
 
   setOpen: (open) => {
     set({ open })
@@ -432,8 +462,17 @@ export const useAssistantStore = create<AssistantState>((set, get) => ({
     scheduleSave()
   },
 
+  acceptPendingToolPreview: () => {
+    settlePendingToolPreview(true)
+  },
+
+  rejectPendingToolPreview: () => {
+    settlePendingToolPreview(false)
+  },
+
   stop: async () => {
     abortRequested = true
+    settlePendingToolPreview(false)
     const requestId = get().activeRequestId
     if (requestId) await window.mondo.aiAbort(requestId)
     set({ running: false, activeRequestId: null })
@@ -488,7 +527,46 @@ export const useAssistantStore = create<AssistantState>((set, get) => ({
           if (abortRequested) break
           const toolName = call.function.name
           const toolArgs = call.function.arguments
-          const result = await executeMondoTool(toolName, toolArgs)
+          let result: unknown
+          if (capabilityRuntime.aiToolRequiresPreview(toolName)) {
+            const outcome = (await capabilityRuntime.previewAiTool(
+              toolName,
+              toolArgs,
+            )) as PreviewMondoToolOutcome
+            if (outcome.requiresPreview && 'error' in outcome) {
+              result = { ok: false, error: outcome.error }
+            } else if (
+              outcome.requiresPreview &&
+              'preview' in outcome &&
+              !isToolFailureResult(outcome.result) &&
+              outcome.preview.diff.totalChanges > 0
+            ) {
+              const preview = outcome.preview
+              const accepted = await new Promise<boolean>((resolve) => {
+                pendingToolPreviewResolve = resolve
+                set({
+                  pendingToolPreview: {
+                    id: genId('tprev'),
+                    callId: call.id,
+                    toolName,
+                    description: preview.description,
+                    diff: preview.diff,
+                  },
+                })
+              })
+              if (abortRequested) break
+              result = accepted
+                ? await capabilityRuntime.executeAiTool(toolName, toolArgs)
+                : { ok: false, error: '用户已拒绝该操作' }
+            } else if (outcome.requiresPreview && 'result' in outcome) {
+              // 工具校验失败或没有实际工程变更（例如空操作）：直接作为工具结果返回，无需打扰用户。
+              result = outcome.result
+            } else {
+              result = { ok: false, error: '工具预览失败' }
+            }
+          } else {
+            result = await capabilityRuntime.executeAiTool(toolName, toolArgs)
+          }
           const resultText =
             typeof result === 'string' ? result : JSON.stringify(result, null, 2)
           const toolMessage: AssistantMessage = {
@@ -512,6 +590,7 @@ export const useAssistantStore = create<AssistantState>((set, get) => ({
     } catch (err) {
       set({ error: err instanceof Error ? err.message : String(err) })
     } finally {
+      settlePendingToolPreview(false)
       set({ running: false, activeRequestId: null })
       activeMessageId = null
       pending = null

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { createMidiNote, quantizeNotes } from '../Clip'
+import { createMidiNote, createProject, DEFAULT_SAMPLE_RATE, quantizeNotes } from '../Clip'
 
 describe('quantizeNotes', () => {
   it('snaps to the nearest beat', () => {
@@ -21,5 +21,12 @@ describe('quantizeNotes', () => {
   it('returns input when secPerBeat is invalid', () => {
     const notes = [createMidiNote(60, 0.3, 0.2, 100)]
     expect(quantizeNotes(notes, 'beat', 0, '4/4')).toBe(notes)
+  })
+})
+
+describe('R0-AJ unified default sample rate', () => {
+  it('creates new projects at 48kHz aligned with engine/bounce/recorder', () => {
+    expect(DEFAULT_SAMPLE_RATE).toBe(48000)
+    expect(createProject().sampleRate).toBe(48000)
   })
 })

@@ -53,7 +53,7 @@ export function Playhead({ time, pxPerSecond }: Props) {
     try {
       e.currentTarget.setPointerCapture(e.pointerId)
     } catch {
-      /* */
+      /* 清理/释放阶段忽略：资源可能已关闭或断开，避免中断后续清理 */
     }
     drag.current = {
       startX: e.clientX,
@@ -92,7 +92,7 @@ export function Playhead({ time, pxPerSecond }: Props) {
     try {
       e.currentTarget.releasePointerCapture(e.pointerId)
     } catch {
-      /* */
+      /* 清理/释放阶段忽略：资源可能已关闭或断开，避免中断后续清理 */
     }
     const state = useProjectStore.getState()
     const engine = getAudioEngine()

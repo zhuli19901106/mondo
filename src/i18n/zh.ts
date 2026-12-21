@@ -16,6 +16,7 @@ const MAP: Record<string, string> = {
   'New Project Window': '新建工程窗口',
   'Project Settings...': '工程设置…',
   'Preferences...': '首选项…',
+  'Command Palette...': '命令面板…',
   'Import Audio File...': '导入音频…',
   'Export Selection as WAV...': '导出选区为 WAV…',
   'Bounce to WAV...': '导出整曲 WAV…',
@@ -27,6 +28,9 @@ const MAP: Record<string, string> = {
 
   Undo: '撤销',
   Redo: '重做',
+  'Repeat Last Command': '重复上次命令',
+  'Transaction History...': '操作记录…',
+  'Export Transaction History...': '导出操作记录…',
   Cut: '剪切',
   Copy: '复制',
   Paste: '粘贴',
@@ -38,6 +42,7 @@ const MAP: Record<string, string> = {
   'Add Audio Track': '新增音频轨',
   'Add MIDI Track': '新增 MIDI 轨',
   'Delete Track': '删除轨道',
+  'Duplicate Track': '复制轨道',
   'Rename Track...': '重命名轨道…',
   'Track Color...': '轨道颜色…',
   'Mute All Tracks': '全部静音',
@@ -46,9 +51,13 @@ const MAP: Record<string, string> = {
   'Arm for Recording': '录音预备',
   'Track Mixer...': '轨道混音…',
 
+  'Batch Process Audio...': '批量处理音频…',
   'Clip Color...': '片段颜色…',
   'Clip Gain...': '片段增益…',
+  'Time Stretch / Pitch Shift...': '变速变调…',
+  'Process Clip...': '处理片段…',
   'Clip Properties...': '片段属性…',
+  'Edit Source Clip': '编辑源文件',
   'Rename Clip...': '重命名片段…',
   'Split at Playhead': '在播放头处分割',
   'Split at Selection Edges': '在选区边缘分割',
@@ -90,6 +99,8 @@ const MAP: Record<string, string> = {
   'Toggle Metronome': '开关节拍器',
   'View · Arrange': '视图 · 编排',
   'View · Detail': '视图 · 编辑器',
+  'View · Score': '视图 · 乐谱',
+  'View · Performance': '视图 · 演奏台',
   'View · Mixer': '视图 · 混音',
 
   'Piano Roll · Select': '钢琴卷帘 · 选择',
@@ -122,5 +133,6 @@ export function zh(label: string): string {
   if (MAP[label]) return MAP[label]
   if (label.startsWith('Undo ')) return `撤销 ${label.slice(5)}`
   if (label.startsWith('Redo ')) return `重做 ${label.slice(5)}`
+  if (label.startsWith('Repeat ')) return `重复 ${zh(label.slice(7))}`
   return label
 }

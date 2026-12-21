@@ -2,6 +2,7 @@ import {
   AnyClip,
   AudioClip,
   AudioTrack,
+  DEFAULT_SAMPLE_RATE,
   isAudioClip,
   isMidiClip,
   type MidiClip,
@@ -9,6 +10,15 @@ import {
   type TimeSignature,
 } from './Clip'
 import { getSynthEngine, DEFAULT_SYNTH, type SynthParams } from './SynthEngine'
+import {
+  emptyAudioEngineDiagnostics,
+  type AudioEngineDiagnostics,
+} from './deviceManager'
+import { ensureNoiseGateWorklet } from './noiseGateWorklet'
+import {
+  normalizeAudioLatencyMode,
+  type AudioLatencyMode,
+} from './audioHardwareOptions'
 import { triggerSampleNote } from './Sampler'
 import { triggerDrumNote } from './DrumSynth'
 import {
@@ -69,6 +79,9 @@ class AudioEngine {
   private midiClipGains = new Map<string, GainNode[]>()
   private buffers = new Map<string, LoadedBuffer>()
   private sfCache = new Map<string, SoundFont>()
+  private sfBytes = new Map<string, ArrayBuffer>()
+  private preferredOutputDeviceId: string | null = null
+  private preferredLatencyMode: AudioLatencyMode = 'interactive'
   private effectSignatures = new Map<string, string>()
 
   private reverb: ReverbGraph | null = null
@@ -105,6 +118,9 @@ class AudioEngine {
 
   private scrubSource: AudioBufferSourceNode | null = null
   private scrubGain: GainNode | null = null
+  /** R0-BR：Process 预览试听（不写工程/不经过 transport） */
+  private previewSource: AudioBufferSourceNode | null = null
+  private previewGain: GainNode | null = null
   private clickNodes = new Set<OscillatorNode>()
   private clickBuffers = new Set<AudioBufferSourceNode>()
 
@@ -134,7 +150,10 @@ class AudioEngine {
     const Ctx =
       window.AudioContext ||
       (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
-    this.ctx = new Ctx({ latencyHint: 'interactive' })
+    this.ctx = new Ctx({
+      latencyHint: this.preferredLatencyMode === 'playback' ? 'playback' : 'interactive',
+      sampleRate: DEFAULT_SAMPLE_RATE,
+    })
     this.master = buildMasterGraph(this.ctx, this.ctx.destination, this.masterGainValue)
     this.metronomeBus = this.ctx.createGain()
     this.metronomeBus.gain.value = this.metronomeEnabled ? this.metronomeGain : 0
@@ -145,7 +164,243 @@ class AudioEngine {
       this.reverbLevel,
       this.reverbEnabled,
     )
+    if (this.preferredOutputDeviceId) {
+      void this.applyOutputDevice(this.preferredOutputDeviceId)
+    }
+    void ensureNoiseGateWorklet(this.ctx).then((ok) => {
+      if (ok) this.rebuildWorkletEffects()
+    })
     return this.ctx
+  }
+
+  /** Worklet 模块异步加载完成后重建包含噪声门的轨道效果链。 */
+  private rebuildWorkletEffects(): void {
+    if (!this.ctx) return
+    for (const track of this.tracksSnapshot) {
+      if (!(track.effects ?? []).some((e) => e.enabled && e.type === 'noisegate')) continue
+      const graph = this.trackNodes.get(track.id)
+      if (graph) graph.rebuildEffects(track.effects ?? [])
+    }
+  }
+
+  // ===== 音频硬件诊断（R0-AK / BUG-001） =====
+  getDiagnostics(): AudioEngineDiagnostics {
+    if (!this.ctx) return emptyAudioEngineDiagnostics()
+    const ctx = this.ctx
+    const dest = ctx.destination as AudioDestinationNode & {
+      maxChannelCount?: number
+      channelCount?: number
+    }
+    const baseLatency = typeof ctx.baseLatency === 'number' ? ctx.baseLatency : null
+    const outputLatency = typeof ctx.outputLatency === 'number' ? ctx.outputLatency : null
+    return {
+      active: true,
+      state: ctx.state,
+      sampleRate: ctx.sampleRate,
+      baseLatencyMs: baseLatency === null ? null : baseLatency * 1000,
+      outputLatencyMs: outputLatency === null ? null : outputLatency * 1000,
+      outputChannels: dest.maxChannelCount ?? dest.channelCount ?? null,
+      latencyMode: this.preferredLatencyMode,
+    }
+  }
+
+  /** R0-BK：启动恢复偏好（AudioContext 尚未创建时记录，ensureContext 用其作为 latencyHint）。 */
+  setPreferredLatencyMode(mode: unknown): void {
+    const next = normalizeAudioLatencyMode(mode)
+    if (this.ctx) return
+    this.preferredLatencyMode = next
+  }
+
+  getLatencyMode(): AudioLatencyMode {
+    return this.preferredLatencyMode
+  }
+
+  /**
+   * R0-BK / BUG-001：切换延迟模式（interactive ↔ playback）。
+   * 已创建 AudioContext 时重建上下文（播放/录音中拒绝，避免丢声音/状态）；
+   * 轨道图会被释放，工程/缓冲保留，下一次播放按新上下文重建图。
+   */
+  async setLatencyMode(mode: unknown): Promise<{ ok: boolean; error?: string }> {
+    const next = normalizeAudioLatencyMode(mode)
+    if (next === this.preferredLatencyMode) return { ok: true }
+    if (this.playing) {
+      return { ok: false, error: '播放/录音中不能切换延迟模式，请先停止播放后再试' }
+    }
+    const previous = this.preferredLatencyMode
+    this.preferredLatencyMode = next
+    if (!this.ctx) return { ok: true }
+    const result = await this.rebuildContextForLatency()
+    if (!result.ok) {
+      this.preferredLatencyMode = previous
+      return result
+    }
+    return { ok: true }
+  }
+
+  private async rebuildContextForLatency(): Promise<{ ok: boolean; error?: string }> {
+    const old = this.ctx
+    this.stopPreviewBuffer()
+    this.stopInternal(false)
+    for (const graph of this.trackNodes.values()) graph.dispose()
+    this.trackNodes.clear()
+    this.sendNodes.clear()
+    this.trackSendAmounts.clear()
+    this.effectSignatures.clear()
+    this.active.clear()
+    this.midiClipGains.clear()
+    this.clickNodes.clear()
+    this.clickBuffers.clear()
+    this.reverb = null
+    this.master = null
+    this.metronomeBus = null
+    this.ctx = null
+    if (old) {
+      try {
+        await old.close()
+      } catch (err) {
+        console.warn('[mondo] 关闭旧 AudioContext 失败：', err)
+      }
+    }
+    try {
+      const ctx = this.ensureContext()
+      if (ctx.state === 'suspended') {
+        try {
+          await ctx.resume()
+        } catch (err) {
+          console.warn('[mondo] 新 AudioContext resume 失败：', err)
+        }
+      }
+      return { ok: true }
+    } catch (err) {
+      return {
+        ok: false,
+        error: `重建音频上下文失败：${err instanceof Error ? err.message : String(err)}`,
+      }
+    }
+  }
+
+  private async applyOutputDevice(
+    deviceId: string | null,
+  ): Promise<{ ok: boolean; error?: string }> {
+    const ctx = this.ctx as (AudioContext & {
+      setSinkId?: (sinkId: string) => Promise<void>
+    }) | null
+    if (!ctx) return { ok: true }
+    if (typeof ctx.setSinkId !== 'function') {
+      return { ok: false, error: '当前音频环境不支持切换输出设备' }
+    }
+    try {
+      await ctx.setSinkId(deviceId ?? '')
+      return { ok: true }
+    } catch (err) {
+      return {
+        ok: false,
+        error: `切换输出设备失败：${err instanceof Error ? err.message : String(err)}`,
+      }
+    }
+  }
+
+  /** R0-AL：持久化偏好可先于 AudioContext 创建设置，ensureContext 时自动应用。 */
+  async setPreferredOutputDevice(
+    deviceId: string | null,
+  ): Promise<{ ok: boolean; error?: string }> {
+    const normalized = deviceId && deviceId.trim() ? deviceId.trim() : null
+    this.preferredOutputDeviceId = normalized
+    if (!this.ctx) return { ok: true }
+    return this.applyOutputDevice(normalized)
+  }
+
+  async setOutputDevice(deviceId: string | null): Promise<{ ok: boolean; error?: string }> {
+    const normalized = deviceId && deviceId.trim() ? deviceId.trim() : null
+    this.preferredOutputDeviceId = normalized
+    this.ensureContext()
+    return this.applyOutputDevice(normalized)
+  }
+
+  playTestTone(freq = 440, durationSec = 0.35, gainValue = 0.18): void {
+    const ctx = this.ensureContext()
+    if (ctx.state === 'suspended') void ctx.resume()
+    const osc = ctx.createOscillator()
+    osc.type = 'sine'
+    osc.frequency.value = Math.max(20, Math.min(12000, freq))
+    const gain = ctx.createGain()
+    const dur = Math.max(0.05, Math.min(2, durationSec))
+    const level = Math.max(0, Math.min(0.5, gainValue))
+    const now = ctx.currentTime
+    gain.gain.setValueAtTime(0, now)
+    gain.gain.linearRampToValueAtTime(level, now + 0.01)
+    gain.gain.setValueAtTime(level, now + Math.max(0.02, dur - 0.03))
+    gain.gain.linearRampToValueAtTime(0, now + dur)
+    osc.connect(gain)
+    gain.connect(this.master?.gain ?? ctx.destination)
+    osc.start(now)
+    osc.stop(now + dur + 0.02)
+    osc.onended = () => {
+      try {
+        osc.disconnect()
+      } catch {
+        /* 释放阶段忽略：节点可能已断开 */
+      }
+      try {
+        gain.disconnect()
+      } catch {
+        /* 释放阶段忽略：节点可能已断开 */
+      }
+    }
+  }
+
+  /** R0-AN：声道映射诊断（StereoPanner 硬左/硬右发出测试音；无 StereoPanner 时降级为居中单声道测试音）。 */
+  playChannelTestTone(
+    channel: 0 | 1,
+    freq = channel === 0 ? 440 : 660,
+    durationSec = 0.35,
+    gainValue = 0.18,
+  ): void {
+    const ctx = this.ensureContext()
+    if (ctx.state === 'suspended') void ctx.resume()
+    const osc = ctx.createOscillator()
+    osc.type = 'sine'
+    osc.frequency.value = Math.max(20, Math.min(12000, freq))
+    const gain = ctx.createGain()
+    const dur = Math.max(0.05, Math.min(2, durationSec))
+    const level = Math.max(0, Math.min(0.5, gainValue))
+    const now = ctx.currentTime
+    gain.gain.setValueAtTime(0, now)
+    gain.gain.linearRampToValueAtTime(level, now + 0.01)
+    gain.gain.setValueAtTime(level, now + Math.max(0.02, dur - 0.03))
+    gain.gain.linearRampToValueAtTime(0, now + dur)
+    osc.connect(gain)
+    const dest = this.master?.gain ?? ctx.destination
+    let panner: StereoPannerNode | null = null
+    if (typeof ctx.createStereoPanner === 'function') {
+      panner = ctx.createStereoPanner()
+      panner.pan.value = channel === 0 ? -1 : 1
+      gain.connect(panner)
+      panner.connect(dest)
+    } else {
+      gain.connect(dest)
+    }
+    osc.start(now)
+    osc.stop(now + dur + 0.02)
+    osc.onended = () => {
+      try {
+        osc.disconnect()
+      } catch {
+        /* 释放阶段忽略：节点可能已断开 */
+      }
+      try {
+        gain.disconnect()
+      } catch {
+        /* 释放阶段忽略：节点可能已断开 */
+      }
+      if (panner) {
+        try {
+          panner.disconnect()
+        } catch {
+          /* 释放阶段忽略：节点可能已断开 */
+        }
+      }
+    }
   }
 
   // ===== Reverb =====
@@ -260,16 +515,71 @@ class AudioEngine {
       try {
         osc.disconnect()
       } catch {
-        /* */
+        /* 清理/释放阶段忽略：资源可能已关闭或断开，避免中断后续清理 */
       }
       try {
         g.disconnect()
       } catch {
-        /* */
+        /* 清理/释放阶段忽略：资源可能已关闭或断开，避免中断后续清理 */
       }
     }
     osc.start(at)
     osc.stop(at + 0.06)
+  }
+
+  /**
+   * R0-BR：Process 预览试听。通过 master 输出播放处理结果，不启动 transport、不写工程；
+   * 再次调用或 stopPreviewBuffer 会停止上一次预览。
+   */
+  previewAudioBuffer(buffer: AudioBuffer, onEnded?: () => void): void {
+    const ctx = this.ensureContext()
+    if (ctx.state === 'suspended') void ctx.resume()
+    this.stopPreviewBuffer()
+    const target = this.master?.gain ?? ctx.destination
+    const gain = ctx.createGain()
+    gain.gain.value = 1
+    const source = ctx.createBufferSource()
+    source.buffer = buffer
+    source.connect(gain)
+    gain.connect(target)
+    const cleanup = () => {
+      try {
+        source.disconnect()
+      } catch {
+        /* 清理/释放阶段忽略：预览源可能已断开 */
+      }
+      try {
+        gain.disconnect()
+      } catch {
+        /* 清理/释放阶段忽略：预览增益可能已断开 */
+      }
+      if (this.previewSource === source) {
+        this.previewSource = null
+        this.previewGain = null
+      }
+      onEnded?.()
+    }
+    source.onended = cleanup
+    this.previewSource = source
+    this.previewGain = gain
+    source.start()
+  }
+
+  stopPreviewBuffer(): void {
+    const source = this.previewSource
+    this.previewSource = null
+    this.previewGain = null
+    if (!source) return
+    try {
+      source.stop()
+    } catch {
+      /* 清理/释放阶段忽略：预览源可能已停止 */
+    }
+    try {
+      source.disconnect()
+    } catch {
+      /* 清理/释放阶段忽略：预览源可能已断开 */
+    }
   }
 
   /**
@@ -489,12 +799,12 @@ class AudioEngine {
         try {
           source.disconnect()
         } catch {
-          /* */
+          /* 清理/释放阶段忽略：资源可能已关闭或断开，避免中断后续清理 */
         }
         try {
           gain.disconnect()
         } catch {
-          /* */
+          /* 清理/释放阶段忽略：资源可能已关闭或断开，避免中断后续清理 */
         }
         if (this.scrubSource === source) {
           this.scrubSource = null
@@ -512,12 +822,12 @@ class AudioEngine {
       try {
         this.scrubSource.stop()
       } catch {
-        /* */
+        /* 清理/释放阶段忽略：资源可能已关闭或断开，避免中断后续清理 */
       }
       try {
         this.scrubSource.disconnect()
       } catch {
-        /* */
+        /* 清理/释放阶段忽略：资源可能已关闭或断开，避免中断后续清理 */
       }
       this.scrubSource = null
     }
@@ -525,7 +835,7 @@ class AudioEngine {
       try {
         this.scrubGain.disconnect()
       } catch {
-        /* */
+        /* 清理/释放阶段忽略：资源可能已关闭或断开，避免中断后续清理 */
       }
       this.scrubGain = null
     }
@@ -566,10 +876,16 @@ class AudioEngine {
 
   async loadInstrumentFile(sourceKey: string, absPath: string): Promise<void> {
     const ctx = this.ensureContext()
-    const buf = await fetch(absPath).then((r) => r.arrayBuffer()).catch(() => null)
-    if (!buf) throw new Error('loadInstrumentFile: failed to fetch ' + absPath)
+    let buf: ArrayBuffer
+    try {
+      const response = await fetch(absPath)
+      buf = await response.arrayBuffer()
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err)
+      throw new Error(`loadInstrumentFile: failed to fetch ${absPath}: ${reason}`)
+    }
     const sf = await loadSf2(ctx, buf)
-    this.sfCache.set(sourceKey, sf)
+    this.setInstrument(sourceKey, sf, buf)
   }
 
   hasInstrument(source: string): boolean {
@@ -581,8 +897,28 @@ class AudioEngine {
     return this.sfCache.get(source) ?? null
   }
 
-  setInstrument(sourceKey: string, sf: SoundFont): void {
+  /** R0-AF：SF2 加载时保留原始字节，保存工程时随工程写入 media/instruments。 */
+  setInstrument(sourceKey: string, sf: SoundFont, bytes?: ArrayBuffer): void {
     this.sfCache.set(sourceKey, sf)
+    if (bytes) this.sfBytes.set(sourceKey, bytes.slice(0))
+  }
+
+  getInstrumentBytes(source: string): ArrayBuffer | null {
+    const bytes = this.sfBytes.get(source)
+    return bytes ? bytes.slice(0) : null
+  }
+
+  listInstruments(): Array<{ source: string; sf: SoundFont }> {
+    const out: Array<{ source: string; sf: SoundFont }> = []
+    for (const [source, sf] of this.sfCache) {
+      if (source.startsWith('file:')) out.push({ source, sf })
+    }
+    return out
+  }
+
+  clearInstruments(): void {
+    this.sfCache.clear()
+    this.sfBytes.clear()
   }
 
   // ===== Track graph =====
@@ -881,12 +1217,12 @@ class AudioEngine {
       try {
         source.disconnect()
       } catch {
-        /* */
+        /* 清理/释放阶段忽略：资源可能已关闭或断开，避免中断后续清理 */
       }
       try {
         clipGain.disconnect()
       } catch {
-        /* */
+        /* 清理/释放阶段忽略：资源可能已关闭或断开，避免中断后续清理 */
       }
       const list = this.active.get(clip.id)
       if (list) {
@@ -980,7 +1316,7 @@ class AudioEngine {
       try {
         midiGain.disconnect()
       } catch {
-        /* */
+        /* 清理/释放阶段忽略：资源可能已关闭或断开，避免中断后续清理 */
       }
     }, lifeMs)
   }
@@ -1045,12 +1381,12 @@ class AudioEngine {
       try {
         osc.disconnect()
       } catch {
-        /* */
+        /* 清理/释放阶段忽略：资源可能已关闭或断开，避免中断后续清理 */
       }
       try {
         gain.disconnect()
       } catch {
-        /* */
+        /* 清理/释放阶段忽略：资源可能已关闭或断开，避免中断后续清理 */
       }
     }
     osc.start(when)
@@ -1089,17 +1425,17 @@ class AudioEngine {
       try {
         source.disconnect()
       } catch {
-        /* */
+        /* 清理/释放阶段忽略：资源可能已关闭或断开，避免中断后续清理 */
       }
       try {
         filter.disconnect()
       } catch {
-        /* */
+        /* 清理/释放阶段忽略：资源可能已关闭或断开，避免中断后续清理 */
       }
       try {
         gain.disconnect()
       } catch {
-        /* */
+        /* 清理/释放阶段忽略：资源可能已关闭或断开，避免中断后续清理 */
       }
     }
     source.start(when)
@@ -1153,11 +1489,11 @@ class AudioEngine {
           try {
             g.disconnect()
           } catch {
-            /* */
+            /* 清理/释放阶段忽略：资源可能已关闭或断开，避免中断后续清理 */
           }
         }, 60)
       } catch {
-        /* */
+        /* 清理/释放阶段忽略：资源可能已关闭或断开，避免中断后续清理 */
       }
     }
     this.midiClipGains.delete(clipId)
@@ -1200,12 +1536,12 @@ class AudioEngine {
         try {
           source.disconnect()
         } catch {
-          /* */
+          /* 清理/释放阶段忽略：资源可能已关闭或断开，避免中断后续清理 */
         }
         try {
           clipGain.disconnect()
         } catch {
-          /* */
+          /* 清理/释放阶段忽略：资源可能已关闭或断开，避免中断后续清理 */
         }
       }
     }
@@ -1219,7 +1555,7 @@ class AudioEngine {
       try {
         osc.disconnect()
       } catch {
-        /* */
+        /* 清理/释放阶段忽略：资源可能已关闭或断开，避免中断后续清理 */
       }
     }
     this.clickNodes.clear()
@@ -1232,7 +1568,7 @@ class AudioEngine {
       try {
         source.disconnect()
       } catch {
-        /* */
+        /* 清理/释放阶段忽略：资源可能已关闭或断开，避免中断后续清理 */
       }
     }
     this.clickBuffers.clear()
@@ -1329,7 +1665,7 @@ class AudioEngine {
         try {
           send.disconnect()
         } catch {
-          /* */
+          /* 清理/释放阶段忽略：资源可能已关闭或断开，避免中断后续清理 */
         }
         this.sendNodes.delete(id)
       }
@@ -1340,6 +1676,7 @@ class AudioEngine {
 
   /** 切换工程时清掉旧轨道图 / send，避免残留节点。 */
   resetTracks(): void {
+    this.stopPreviewBuffer()
     this.stopInternal(false)
     for (const graph of this.trackNodes.values()) graph.dispose()
     this.trackNodes.clear()

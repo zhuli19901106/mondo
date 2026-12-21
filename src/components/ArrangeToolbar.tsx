@@ -27,22 +27,33 @@ export function ArrangeToolbar() {
 
   const run = (id: string) => commandBus.dispatch(id, { source: 'button' })
 
+  // R0-F：按钮 tooltip 优先读取 CapabilityRegistry 的描述/快捷键；无显式元数据时保留原有中文提示。
+  const tooltipFor = (id: string, fallback: string): string => {
+    const summary = commandBus.describe(id)
+    if (!summary || summary.description === summary.displayLabel) return fallback
+    return summary.disabledReason
+      ? `${summary.description}\n不可用：${summary.disabledReason}`
+      : summary.description
+  }
+
   return (
     <div className="arrange-toolbar">
       <div className="toolbar-group">
         <button
           className="toolbar-btn icon"
+          data-command-id={CMD.EDIT_UNDO}
           onClick={() => run(CMD.EDIT_UNDO)}
           disabled={!canUndo}
-          title="撤销（Ctrl+Z）"
+          title={tooltipFor(CMD.EDIT_UNDO, '撤销（Ctrl+Z）')}
         >
           <Icon name="undo" />
         </button>
         <button
           className="toolbar-btn icon"
+          data-command-id={CMD.EDIT_REDO}
           onClick={() => run(CMD.EDIT_REDO)}
           disabled={!canRedo}
-          title="重做（Ctrl+Y）"
+          title={tooltipFor(CMD.EDIT_REDO, '重做（Ctrl+Y）')}
         >
           <Icon name="redo" />
         </button>
@@ -70,22 +81,25 @@ export function ArrangeToolbar() {
       <div className="toolbar-group">
         <button
           className="toolbar-btn primary"
+          data-command-id={CMD.FILE_IMPORT_AUDIO}
           onClick={() => run(CMD.FILE_IMPORT_AUDIO)}
-          title="导入音频（Ctrl+I）"
+          title={tooltipFor(CMD.FILE_IMPORT_AUDIO, '导入音频（Ctrl+I）')}
         >
           <Icon name="import" />
         </button>
         <button
           className="toolbar-btn"
+          data-command-id={CMD.MULTITRACK_ADD_AUDIO}
           onClick={() => run(CMD.MULTITRACK_ADD_AUDIO)}
-          title="新增音频轨"
+          title={tooltipFor(CMD.MULTITRACK_ADD_AUDIO, '新增音频轨')}
         >
           <Icon name="audio" />
         </button>
         <button
           className="toolbar-btn"
+          data-command-id={CMD.MULTITRACK_ADD_MIDI}
           onClick={() => run(CMD.MULTITRACK_ADD_MIDI)}
-          title="新增 MIDI 轨"
+          title={tooltipFor(CMD.MULTITRACK_ADD_MIDI, '新增 MIDI 轨')}
         >
           <Icon name="midi" />
         </button>
@@ -96,22 +110,25 @@ export function ArrangeToolbar() {
       <div className="toolbar-group">
         <button
           className="toolbar-btn"
+          data-command-id={CMD.CLIP_SPLIT_AT_PLAYHEAD}
           onClick={() => run(CMD.CLIP_SPLIT_AT_PLAYHEAD)}
-          title="在播放头分割（Ctrl+K / Ctrl+B）"
+          title={tooltipFor(CMD.CLIP_SPLIT_AT_PLAYHEAD, '在播放头分割（Ctrl+K / Ctrl+B）')}
         >
           <Icon name="split" />
         </button>
         <button
           className="toolbar-btn"
+          data-command-id={CMD.EDIT_DUPLICATE}
           onClick={() => run(CMD.EDIT_DUPLICATE)}
-          title="复制选中片段（Ctrl+D）"
+          title={tooltipFor(CMD.EDIT_DUPLICATE, '复制选中片段（Ctrl+D）')}
         >
           <Icon name="duplicate" />
         </button>
         <button
           className="toolbar-btn"
+          data-command-id={CMD.EDIT_DELETE}
           onClick={() => run(CMD.EDIT_DELETE)}
-          title="删除选中片段（Delete）"
+          title={tooltipFor(CMD.EDIT_DELETE, '删除选中片段（Delete）')}
         >
           <Icon name="trash" />
         </button>

@@ -1,6 +1,11 @@
 // Shared shape of the `window.mondo` bridge exposed by preload.
 // This file is the single source of truth for both renderer and preload typings.
 
+import type {
+  AudioInputChannelMap,
+  AudioLatencyMode,
+} from '../audio/audioHardwareOptions'
+
 export interface OpenFileResult {
   filePath: string
   fileName: string
@@ -21,9 +26,16 @@ export interface MediaBufferPayload {
   buffer: ArrayBuffer
 }
 
+export interface Sf2BufferPayload {
+  name: string
+  buffer: ArrayBuffer
+}
+
 export interface LoadResult {
   projectJson: unknown
   mediaFiles: MediaBufferPayload[]
+  /** R0-AF：工程 media/instruments 下的 SF2 原始字节（重开工程重新绑定） */
+  sf2Files?: Sf2BufferPayload[]
 }
 
 export interface OpenMusicXmlResult {
@@ -77,6 +89,18 @@ export interface MondoSettings {
   restoreLastProject: boolean
   /** 允许演奏台连接外接 MIDI 输入（Web MIDI；不请求 SysEx） */
   midiInputEnabled: boolean
+  /** R0-AL：首选项音频硬件页持久化的默认输出设备（null=系统默认） */
+  audioOutputDeviceId?: string | null
+  /** R0-AL：首选项音频硬件页持久化的默认输入设备（null=系统默认） */
+  audioInputDeviceId?: string | null
+  /** R0-AM：首选项禁用的输入设备 id 列表 */
+  disabledAudioInputIds?: string[]
+  /** R0-AM：首选项禁用的输出设备 id 列表 */
+  disabledAudioOutputIds?: string[]
+  /** R0-BK：延迟模式偏好（AudioContext latencyHint：interactive/playback），写 ~/.mondo/state.json */
+  audioLatencyMode?: AudioLatencyMode
+  /** R0-BK：录音输入声道映射偏好（auto/swap/left-both/right-both） */
+  audioInputChannelMap?: AudioInputChannelMap
 }
 
 export interface MidiPermissionState {
@@ -208,12 +232,17 @@ export interface AiSessionsPayload {
 
 export interface MondoApi {
   openWav: () => Promise<OpenFileResult | null>
+  /** R0-BO：批量处理多选音频文件 */
+  openAudioFiles: () => Promise<OpenFileResult[]>
+  /** R0-BO：选择批量处理输出目录 */
+  pickOutputDirectory: () => Promise<string | null>
   readFile: (filePath: string) => Promise<ArrayBuffer>
   pickProjectDirectory: (mode: 'save' | 'open') => Promise<string | null>
   saveProject: (
     dirPath: string,
     projectJson: string,
     mediaBuffers: MediaBufferPayload[],
+    sf2Files?: Sf2BufferPayload[],
   ) => Promise<{ ok: boolean; dirPath: string }>
   loadProject: (dirPath: string) => Promise<LoadResult>
   setProjectDir: (dirPath: string | null) => Promise<boolean>
@@ -236,6 +265,8 @@ export interface MondoApi {
   savePreviewMp3: (mp3: ArrayBuffer) => Promise<string>
   openMusicXmlDialog: () => Promise<OpenMusicXmlResult | null>
   saveMusicXmlDialog: (defaultName: string) => Promise<string | null>
+  saveJsonDialog: (defaultName: string) => Promise<string | null>
+  openJsonDialog: () => Promise<{ filePath: string; fileName: string; content: string } | null>
   writeFile: (filePath: string, contents: string | ArrayBuffer) => Promise<boolean>
   readFileBytes: (filePath: string) => Promise<ArrayBuffer>
 
@@ -279,6 +310,7 @@ export interface MondoApi {
   newWindow: () => Promise<boolean>
   closeWindow: () => Promise<boolean>
   openLogsFolder: () => Promise<boolean>
+  getErrorLogPath: () => Promise<string>
   toggleDevTools: () => Promise<boolean>
   getVersions: () => Promise<{ app: string; electron: string; node: string; builtAt: string }>
 

@@ -8,6 +8,7 @@ import { CMD } from '../commands/ids'
 import { BUILT_IN_INSTRUMENTS, loadSf2 } from '../audio/SoundFontLoader'
 import { getAudioEngine } from '../audio/AudioEngine'
 import type { InstrumentRef } from '../audio/Clip'
+import { useModalFocus } from './useModalFocus'
 
 interface PickerState {
   open: boolean
@@ -46,6 +47,29 @@ export function InstrumentPickerHost() {
     }
   }, [])
 
+  // R0-AF：打开选择器时合并从工程重载的 SF2 音色库，便于重开后切换 preset。
+  useEffect(() => {
+    if (!state.open) return
+    const loaded = getAudioEngine().listInstruments()
+    if (loaded.length === 0) return
+    setUserList((prev) => {
+      const known = new Set(prev.map((u) => u.source))
+      const additions: UserInstrument[] = []
+      for (const { source, sf } of loaded) {
+        if (known.has(source)) continue
+        known.add(source)
+        additions.push({
+          source,
+          name: source.startsWith('file:') ? source.slice(5) : source,
+          presets: sf.presets.slice(0, 128).map((p) => ({ program: p.program, name: p.name })),
+        })
+      }
+      return additions.length > 0 ? [...prev, ...additions] : prev
+    })
+  }, [state.open])
+
+  useModalFocus(state.open && Boolean(state.trackId))
+
   if (!state.open || !state.trackId) return null
 
   const onPick = (instrument: InstrumentRef | undefined) => {
@@ -70,7 +94,7 @@ export function InstrumentPickerHost() {
       const ctx = getAudioEngine().ensureContext()
       const sf = await loadSf2(ctx, bytes)
       const sourceKey = `file:${picked.name}`
-      getAudioEngine().setInstrument(sourceKey, sf)
+      getAudioEngine().setInstrument(sourceKey, sf, bytes)
       const entry: UserInstrument = {
         source: sourceKey,
         name: picked.name,

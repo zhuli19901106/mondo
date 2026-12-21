@@ -4,7 +4,7 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { commandBus } from '../commands/bus'
-import type { SubmenuItem } from '../commands/bus'
+import type { CommandSummary, SubmenuItem } from '../commands/bus'
 import { useProjectStore } from '../state/projectStore'
 import { zh } from '../i18n/zh'
 
@@ -21,7 +21,7 @@ const MENUS: MenuDef[] = [
   { label: '编辑', kind: 'prefix', prefixes: ['edit:'] },
   { label: '多轨', kind: 'prefix', prefixes: ['multitrack:'] },
   { label: '片段', kind: 'prefix', prefixes: ['clip:'] },
-  { label: '效果', kind: 'prefix', prefixes: ['effects:'] },
+  { label: '效果', kind: 'prefix', prefixes: ['effects:', 'reverbBus:'] },
   { label: '收藏', kind: 'favorites', prefixes: [] },
   { label: '视图', kind: 'view', prefixes: ['view:'] },
   { label: '助手', kind: 'prefix', prefixes: ['assistant:'] },
@@ -148,18 +148,28 @@ type BuiltItem =
       submenuItems?: BuiltItem[]
       dynamicLabel?: string
       checked?: boolean
+      title?: string
     }
+
+function summaryTooltip(summary: CommandSummary): string {
+  const lines = [summary.description]
+  if (summary.disabledReason) lines.push(`不可用：${summary.disabledReason}`)
+  if (summary.shortcut) lines.push(`快捷键：${summary.shortcut}`)
+  return lines.filter(Boolean).join('\n')
+}
 
 function buildSubItems(items: SubmenuItem[]): BuiltItem[] {
   return items.map((s) => {
     if (s.id === '__sep__') return { kind: 'separator' as const }
+    const summary = commandBus.describe(s.id)
     return {
       kind: 'item' as const,
       id: s.id,
-      label: zh(s.label),
-      enabled: s.enabled ?? true,
-      shortcut: s.shortcut,
-      checked: s.checked,
+      label: summary?.displayLabel ?? zh(s.label),
+      enabled: summary ? summary.enabled : (s.enabled ?? true),
+      shortcut: summary?.shortcut ?? s.shortcut,
+      checked: summary ? summary.checked : s.checked,
+      title: summary ? summaryTooltip(summary) : undefined,
       hasSubmenu: !!s.submenu,
       submenuItems: s.submenu ? buildSubItems(s.submenu) : undefined,
     }
@@ -168,21 +178,26 @@ function buildSubItems(items: SubmenuItem[]): BuiltItem[] {
 
 function buildMenuItems(prefixes: string[]): BuiltItem[] {
   if (prefixes.length === 0) return []
-  const cmds = commandBus.list()
+  const entries = commandBus
+    .list()
     .filter((c) => prefixes.some((p) => c.id.startsWith(p)))
+    .map((cmd) => ({ cmd, summary: commandBus.describe(cmd.id) }))
+    .filter((entry): entry is { cmd: ReturnType<typeof commandBus.list>[number]; summary: CommandSummary } =>
+      entry.summary !== null,
+    )
     // FILE_OPEN_RECENT 单独处理
     .sort((a, b) => {
-      const d = orderOf(a.id) - orderOf(b.id)
+      const d = orderOf(a.cmd.id) - orderOf(b.cmd.id)
       if (d !== 0) return d
-      return zh(a.label).localeCompare(zh(b.label), 'zh-CN')
+      return a.summary.displayLabel.localeCompare(b.summary.displayLabel, 'zh-CN')
     })
 
   const items: BuiltItem[] = []
   let lastGroupKey = ''
-  for (const cmd of cmds) {
+  for (const { cmd, summary } of entries) {
     // 用第一个 ':' 后面的动词分组
     const verb = cmd.id.split(':')[1] ?? cmd.id
-    const groupKey = groupKeyFor(verb)
+    const groupKey = cmd.id === 'reverbBus:toggle' ? 'fx-manage' : groupKeyFor(verb)
     if (lastGroupKey && groupKey !== lastGroupKey) {
       items.push({ kind: 'separator' })
     }
@@ -194,11 +209,12 @@ function buildMenuItems(prefixes: string[]): BuiltItem[] {
       items.push({
         kind: 'item',
         id: cmd.id,
-        label: zh(cmd.label),
-        shortcut: cmd.shortcut,
-        enabled: true,
+        label: summary.displayLabel,
+        shortcut: summary.shortcut,
+        enabled: summary.enabled,
         hasSubmenu: true,
         submenuItems: buildSubItems(subs),
+        title: summaryTooltip(summary),
       })
       continue
     }
@@ -206,11 +222,11 @@ function buildMenuItems(prefixes: string[]): BuiltItem[] {
     items.push({
       kind: 'item',
       id: cmd.id,
-      label: zh(cmd.label),
-      shortcut: cmd.shortcut,
-      enabled: commandBus.isEnabled(cmd.id),
-      dynamicLabel: cmd.dynamicLabel ? zh(cmd.dynamicLabel()) : undefined,
-      checked: commandBus.isChecked(cmd.id),
+      label: summary.displayLabel,
+      shortcut: summary.shortcut,
+      enabled: summary.enabled,
+      checked: summary.checked,
+      title: summaryTooltip(summary),
     })
   }
   return items
@@ -224,16 +240,18 @@ function buildFavoritesItems(): BuiltItem[] {
     ]
   }
   return favorites.map((id) => {
-    const cmd = commandBus.get(id)
+    const summary = commandBus.describe(id)
+    const label = summary?.displayLabel ?? zh(commandBus.resolveLabel(id))
     return {
       kind: 'item',
       id: `fav:${id}`,
-      label: cmd ? zh(commandBus.resolveLabel(id)) : id,
-      shortcut: cmd?.shortcut,
-      enabled: commandBus.isEnabled(id),
+      label,
+      shortcut: summary?.shortcut,
+      enabled: summary?.enabled ?? false,
+      title: summary ? summaryTooltip(summary) : undefined,
       hasSubmenu: true,
       submenuItems: [
-        { kind: 'item', id: `favRun:${id}`, label: '运行', enabled: commandBus.isEnabled(id) },
+        { kind: 'item', id: `favRun:${id}`, label: '运行', enabled: summary?.enabled ?? false },
         { kind: 'separator' },
         { kind: 'item', id: `favRemove:${id}`, label: '从收藏中移除', enabled: true },
       ],
@@ -241,78 +259,96 @@ function buildFavoritesItems(): BuiltItem[] {
   })
 }
 
+function summaryItem(id: string, titleOverride?: string): Extract<BuiltItem, { kind: 'item' }> | null {
+  const summary = commandBus.describe(id)
+  if (!summary) return null
+  return {
+    kind: 'item',
+    id,
+    label: summary.displayLabel,
+    shortcut: summary.shortcut,
+    enabled: summary.enabled,
+    checked: summary.checked,
+    title: titleOverride ?? summaryTooltip(summary),
+  }
+}
+
+function summarySubmenu(
+  id: string,
+  label: string,
+  title: string,
+  childIds: string[],
+): Extract<BuiltItem, { kind: 'item' }> {
+  const children = childIds
+    .map((childId) => summaryItem(childId))
+    .filter((item): item is Extract<BuiltItem, { kind: 'item' }> => item !== null)
+  return {
+    kind: 'item',
+    id,
+    label,
+    enabled: true,
+    hasSubmenu: true,
+    submenuItems: children,
+    title,
+  }
+}
+
 function buildViewItems(): BuiltItem[] {
   const items: BuiltItem[] = []
-  const push = (id: string, prefix = '') => {
-    const cmd = commandBus.get(id)
-    if (!cmd) return
-    items.push({
-      kind: 'item',
-      id: prefix ? `${prefix}|${id}` : id,
-      label: zh(cmd.label),
-      shortcut: cmd.shortcut,
-      enabled: commandBus.isEnabled(id),
-      checked: commandBus.isChecked(id),
-    })
+  const push = (id: string) => {
+    const item = summaryItem(id)
+    if (item) items.push(item)
   }
 
-  // Zoom
-  items.push({ kind: 'item', id: 'view:zoomIn', label: '放大', shortcut: 'Ctrl+=', enabled: commandBus.isEnabled('view:zoomIn'), checked: false })
-  items.push({ kind: 'item', id: 'view:zoomOut', label: '缩小', shortcut: 'Ctrl+-', enabled: commandBus.isEnabled('view:zoomOut'), checked: false })
-  items.push({ kind: 'item', id: 'view:zoomFit', label: '缩放到全曲', shortcut: 'Ctrl+0', enabled: true, checked: false })
-  items.push({ kind: 'item', id: 'view:zoomSelection', label: '缩放到选区', shortcut: 'Ctrl+Shift+0', enabled: commandBus.isEnabled('view:zoomSelection'), checked: false })
+  push('view:zoomIn')
+  push('view:zoomOut')
+  push('view:zoomFit')
+  push('view:zoomSelection')
   items.push({ kind: 'separator' })
 
-  // Snapping 子菜单
-  items.push({
-    kind: 'item',
-    id: 'view:snapping',
-    label: '吸附',
-    enabled: true,
-    hasSubmenu: true,
-    submenuItems: [
-      { kind: 'item', id: 'view:snapGrid', label: '吸附到网格', shortcut: 'Shift+G', enabled: commandBus.isEnabled('view:snapGrid'), checked: commandBus.isChecked('view:snapGrid') },
-      { kind: 'item', id: 'view:snapClipEdges', label: '吸附到片段边缘', shortcut: 'Shift+E', enabled: commandBus.isEnabled('view:snapClipEdges'), checked: commandBus.isChecked('view:snapClipEdges') },
-      { kind: 'item', id: 'view:snapPlayhead', label: '吸附到播放头', shortcut: 'Shift+P', enabled: commandBus.isEnabled('view:snapPlayhead'), checked: commandBus.isChecked('view:snapPlayhead') },
-    ],
-  })
+  items.push(
+    summarySubmenu('view:snapping', '吸附', '选择吸附目标（来自 CapabilityRegistry）', [
+      'view:snapGrid',
+      'view:snapClipEdges',
+      'view:snapPlayhead',
+    ]),
+  )
   items.push({ kind: 'separator' })
 
-  // Show / Hide 子菜单
-  items.push({
-    kind: 'item',
-    id: 'view:showHide',
-    label: '显示 / 隐藏',
-    enabled: true,
-    hasSubmenu: true,
-    submenuItems: [
-      { kind: 'item', id: 'view:showTimeRuler', label: '时间标尺', enabled: true, checked: commandBus.isChecked('view:showTimeRuler') },
-      { kind: 'item', id: 'view:showMiniMap', label: '全局缩略图', enabled: true, checked: commandBus.isChecked('view:showMiniMap') },
-      { kind: 'item', id: 'view:showHeaderDetails', label: '轨道头详情', enabled: true, checked: commandBus.isChecked('view:showHeaderDetails') },
-      { kind: 'item', id: 'view:showMediaBrowser', label: '媒体浏览器', enabled: true, checked: commandBus.isChecked('view:showMediaBrowser') },
-      { kind: 'item', id: 'view:showLevelMeters', label: '电平表', enabled: true, checked: commandBus.isChecked('view:showLevelMeters') },
-    ],
-  })
+  items.push(
+    summarySubmenu(
+      'view:showHide',
+      '显示 / 隐藏',
+      '切换时间标尺、缩略图、轨道头详情、媒体浏览器与电平表',
+      [
+        'view:showTimeRuler',
+        'view:showMiniMap',
+        'view:showHeaderDetails',
+        'view:showMediaBrowser',
+        'view:showLevelMeters',
+      ],
+    ),
+  )
+  items.push({ kind: 'separator' })
 
-  // Track Height 子菜单
-  items.push({
-    kind: 'item',
-    id: 'view:trackHeight',
-    label: '轨道高度',
-    enabled: true,
-    hasSubmenu: true,
-    submenuItems: [
-      { kind: 'item', id: 'view:trackHeightS', label: '小', enabled: true, checked: commandBus.isChecked('view:trackHeightS') },
-      { kind: 'item', id: 'view:trackHeightM', label: '中', enabled: true, checked: commandBus.isChecked('view:trackHeightM') },
-      { kind: 'item', id: 'view:trackHeightL', label: '大', enabled: true, checked: commandBus.isChecked('view:trackHeightL') },
-    ],
-  })
+  items.push(
+    summarySubmenu('view:trackHeight', '轨道高度', '调整轨道头 S / M / L 高度', [
+      'view:trackHeightS',
+      'view:trackHeightM',
+      'view:trackHeightL',
+    ]),
+  )
+  items.push({ kind: 'separator' })
 
-  void push
+  push('view:switchArrange')
+  push('view:switchDetail')
+  push('view:switchScore')
+  push('view:switchPerformance')
   return items
 }
 
 function orderOf(id: string): number {
+  if (id === 'reverbBus:toggle') return 785
   const verb = id.split(':')[1] ?? ''
   const order: Record<string, number> = {
     // 文件
@@ -338,6 +374,8 @@ function orderOf(id: string): number {
     // 编辑
     undo: 210,
     redo: 220,
+    repeatLast: 225,
+    transactionHistory: 228,
     cut: 230,
     copy: 240,
     paste: 250,
@@ -345,10 +383,12 @@ function orderOf(id: string): number {
     duplicate: 270,
     selectAll: 280,
     deselect: 290,
+    commandPalette: 295,
     preferences: 300,
     // 多轨
     addAudio: 410,
     addMidi: 420,
+    duplicateTrack: 435,
     rename: 440,
     color: 450,
     muteAll: 460,
@@ -357,6 +397,7 @@ function orderOf(id: string): number {
     arm: 490,
     metronome: 495,
     // 片段
+    editSource: 525,
     gain: 530,
     properties: 540,
     splitAtPlayhead: 550,
@@ -397,6 +438,7 @@ function orderOf(id: string): number {
     switchScore: 945,
     switchPerformance: 947,
     switchDetail: 950,
+    switchReverb: 955,
     // 助手
     toggle: 1010,
     settings: 1020,
@@ -412,12 +454,12 @@ function groupKeyFor(verb: string): string {
   if (/^(save|saveAs|revert)$/.test(verb)) return 'file-save'
   if (/^import/.test(verb)) return 'file-import'
   if (/^(export|bounce)/.test(verb)) return 'file-export'
-  if (/^(projectSettings|preferences)$/.test(verb)) return 'settings'
-  if (/^(undo|redo)$/.test(verb)) return 'edit-history'
+  if (/^(projectSettings|preferences|commandPalette)$/.test(verb)) return 'settings'
+  if (/^(undo|redo|repeatLast|transactionHistory)$/.test(verb)) return 'edit-history'
   if (/^(cut|copy|paste|delete|duplicate|selectAll|deselect)$/.test(verb)) return 'edit-basic'
-  if (/^(add|delete|rename|color)$/.test(verb)) return 'track-basic'
+  if (/^(add|delete|duplicateTrack|rename|color)$/.test(verb)) return 'track-basic'
   if (/^(muteAll|unmuteAll|unsoloAll|arm|mixer)$/.test(verb)) return 'track-mix'
-  if (/^(rename|color|gain|properties)$/.test(verb)) return 'clip-edit'
+  if (/^(editSource|rename|color|gain|properties)$/.test(verb)) return 'clip-edit'
   if (/^(split|group|ungroup|lock|unlock|snapToZero)/.test(verb)) return 'clip-structure'
   if (/^(addGain|addPan|addInvertPhase|addEQ|addEq|addCompressor)$/.test(verb)) return 'fx-add'
   if (/^(bypassAll|removeAll|toggleRack)$/.test(verb)) return 'fx-manage'
@@ -436,6 +478,8 @@ function MenuItemRow({ item, onClose }: { item: Extract<BuiltItem, { kind: 'item
     return (
       <div
         className={`menu-item has-submenu ${item.enabled ? '' : 'disabled'}`}
+        data-menu-id={item.id}
+        title={item.title}
         onMouseEnter={() => setShowSub(true)}
         onClick={() => {
           if (item.enabled) {
@@ -464,6 +508,8 @@ function MenuItemRow({ item, onClose }: { item: Extract<BuiltItem, { kind: 'item
   return (
     <div
       className={`menu-item ${item.enabled ? '' : 'disabled'}`}
+      data-menu-id={item.id}
+      title={item.title}
       onClick={() => {
         if (!item.enabled) return
         dispatchItem(item, onClose)
@@ -515,6 +561,8 @@ function SubItemRow({
   return (
     <div
       className={`menu-item ${item.enabled ? '' : 'disabled'} ${item.hasSubmenu ? 'has-submenu' : ''}`}
+      data-menu-id={item.id}
+      title={item.title}
       onMouseEnter={() => {
         if (item.hasSubmenu) setShowSub(true)
       }}

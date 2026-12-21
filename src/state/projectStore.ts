@@ -10,6 +10,7 @@ import {
   isAudioClip,
   isMidiClip,
   createProject,
+  DEFAULT_SAMPLE_RATE,
   createTrack,
   createClip,
   createMidiClip,
@@ -25,11 +26,19 @@ import { normalizeTrackAutomation } from '../audio/automation'
 import { normalizeInputDeviceId } from '../audio/audioInput'
 import { UNDO_COALESCE_MS, UNDO_MAX_ENTRIES } from './undo'
 import { getAudioEngine } from '../audio/AudioEngine'
+import { loadSf2 } from '../audio/SoundFontLoader'
+import { formatErrorMessage, notifyError, notifyWarning } from './notificationStore'
 import { removeNotesInPunchRange } from '../performance/punch'
+import { useAudioHardwareStore } from './audioHardwareStore'
+import { useAssistantStore } from './assistantStore'
 import type { PersistedProject, MediaBufferEntry } from '../project/schema'
 import { toPersisted, fromPersisted } from '../project/schema'
-import type { MediaBufferPayload, RecentProjectEntry } from '../api/mondoApi'
+import type { MediaBufferPayload, RecentProjectEntry, Sf2BufferPayload } from '../api/mondoApi'
 import { encodeWavFromBuffer } from '../audio/wavEncoder'
+import {
+  normalizeTimeTransformOptions,
+  processTimePitch,
+} from '../audio/timeTransform'
 import { trackReactivityEnabled } from './reactivity'
 import {
   sliceAudioBuffer,
@@ -41,7 +50,8 @@ import {
 import { genId } from '../audio/Clip'
 import type { ClipGroup, EffectInstance, InstrumentRef, SamplerSettings } from '../audio/Clip'
 import { TRACK_COLORS } from '../audio/Clip'
-import { defaultParams, type EffectType } from '../audio/effects'
+import { defaultParams, type EffectParams, type EffectType } from '../audio/effects'
+import { effectRegistry } from '../audio/effects/registry'
 import { BUILT_IN_LOOPS, getBuiltinNotes, type Loop } from '../audio/Loop'
 import {
   defaultMetronomePattern,
@@ -303,6 +313,17 @@ interface ProjectState {
   renameClip: (clipId: string, name: string) => void
   setClipColor: (clipId: string, color: string) => void
   setClipGain: (clipId: string, gain: number) => void
+  /** R0-BN：离线变速变调当前音频片段（WSOLA 时间伸缩 + 重采样变调；单事务可撤销） */
+  stretchClipTimePitch: (
+    clipId: string,
+    opts: { semitones: number; stretch: number },
+  ) => Promise<{ ok: boolean; error?: string; duration?: number }>
+  /** R0-BR：按 EffectRegistry Process 定义离线处理当前音频片段（单事务可撤销） */
+  applyClipProcess: (
+    clipId: string,
+    processId: string,
+    params?: EffectParams,
+  ) => Promise<{ ok: boolean; changed?: boolean; error?: string; duration?: number }>
   toggleClipLock: (clipId: string) => void
   groupSelectedClips: () => string | null
   ungroupSelectedClips: () => void
@@ -327,6 +348,28 @@ interface ProjectState {
   redo: () => Project | null
   canUndo: () => boolean
   canRedo: () => boolean
+  /** R0：TransactionService 接受提案时单次提交工程并进入撤销历史（可撤销） */
+  applyProjectTransaction: (project: Project, label: string) => void
+  /**
+   * R0-E：把任意一串 store 写动作合并成单个撤销步骤。
+   * - 嵌套调用并入最外层事务；
+   * - 抛出异常或 shouldCommit(result)===false 时回滚到事务前工程；
+   * - 工程无变化时不写撤销历史；
+   * - 仅事务提交时更新 history，期间各动作的 commit 被折叠。
+   */
+  runProjectTransaction: <T>(
+    label: string,
+    fn: () => T | Promise<T>,
+    shouldCommit?: (result: T) => boolean,
+  ) => Promise<T>
+  /**
+   * R0-Q：AI 工具预览用“试运行事务”：执行写操作并捕获变更后快照，随后立即回滚
+   * （不写撤销历史、不改 dirty、不记 Provenance），用于生成接受/拒绝前的 diff 预览。
+   */
+  previewProjectTransaction: <T>(
+    label: string,
+    fn: () => T | Promise<T>,
+  ) => Promise<{ result: T; after: Project }>
   markClean: () => void
   setProjectPath: (path: string | null) => void
   pushRecent: (path: string) => void
@@ -489,6 +532,9 @@ interface ProjectState {
   removeEffect: (trackId: string, effectId: string) => void
   setEffectEnabled: (trackId: string, effectId: string, enabled: boolean) => void
   setEffectParam: (trackId: string, effectId: string, key: string, value: number) => void
+  applyEffectParams: (trackId: string, effectId: string, params: EffectParams) => void
+  copyEffectsToAllTracks: (sourceTrackId: string) => number
+  setAllEffectsEnabled: (trackId: string, enabled: boolean) => void
   bypassAllEffects: (trackId: string) => void
   removeAllEffects: (trackId: string) => void
 }
@@ -500,8 +546,12 @@ const updateTrack = (
 ): AudioTrack[] => tracks.map((t) => (t.id === trackId ? { ...t, ...patch } : t))
 
 /** 在 ch 数组 samplePos 附近 5ms 内搜最近过零点；找不到返回 samplePos */
-function nearestZeroCrossing(ch: Float32Array, samplePos: number): number {
-  const range = Math.floor(0.005 * 44100) // 5ms @ 44.1k
+function nearestZeroCrossing(
+  ch: Float32Array,
+  samplePos: number,
+  sampleRate = 48000,
+): number {
+  const range = Math.floor(0.005 * Math.max(1, sampleRate))
   for (let d = 0; d <= range; d++) {
     for (const sign of [-1, 1]) {
       const p = samplePos + sign * d
@@ -586,8 +636,16 @@ export const useProjectStore = create<ProjectState>((set, get) => {
   // 最近一次已提交到历史的工程快照。commit 在 mutation 之后调用，
   // 所以历史里存的是“上一次 mutation 后”的状态，undo 才能回到上一版。
   let lastCommittedProject: Project = snapshotProject(initialProject)
+  // R0-E 事务批处理：事务内各动作的 commit 只标记 dirty，不逐条写撤销历史。
+  let transactionDepth = 0
+  let transactionBase: Project | null = null
+  let transactionWasDirty = false
 
   const commit = (label: string) => {
+    if (transactionDepth > 0) {
+      set({ isDirty: true })
+      return
+    }
     const now = Date.now()
     const state = get()
     const coalesce =
@@ -1038,16 +1096,8 @@ export const useProjectStore = create<ProjectState>((set, get) => {
     setTrackArmed: (trackId, armed) => {
       updateProject('setTrackArmed', (p) => {
         const target = p.tracks.find((t) => t.id === trackId)
-        if (!target) return p
-        // 单录音流：预备一条音频轨时取消其他音频轨的 R，避免录到非预期轨道
-        if (armed && target.kind === 'audio') {
-          return {
-            ...p,
-            tracks: p.tracks.map((t) =>
-              t.id === trackId ? { ...t, armed: true } : t.kind === 'audio' ? { ...t, armed: false } : t,
-            ),
-          }
-        }
+        if (!target || target.kind !== 'audio') return p
+        // R0-BJ 多轨录音：每条音频轨独立 R 预备，不再自动取消其他轨
         return {
           ...p,
           tracks: updateTrack(p.tracks, trackId, { armed }),
@@ -1521,6 +1571,106 @@ export const useProjectStore = create<ProjectState>((set, get) => {
       }))
     },
 
+    stretchClipTimePitch: async (clipId, opts) => {
+      const clip = get().project.clips.find((c) => c.id === clipId)
+      if (!clip || !isAudioClip(clip)) return { ok: false, error: '请选择音频片段' }
+      const engine = getAudioEngine()
+      const srcBuffer = clip.buffer ?? engine.getBuffer(clip.filePath)
+      if (!srcBuffer) return { ok: false, error: '片段缺少可用音频缓冲' }
+      const normalized = normalizeTimeTransformOptions(opts)
+      if (
+        Math.abs(normalized.semitones) < 1e-6 &&
+        Math.abs(normalized.stretch - 1) < 1e-6
+      ) {
+        return { ok: true, duration: clip.duration }
+      }
+      const sampleRate = srcBuffer.sampleRate
+      const startSample = Math.max(0, Math.round((clip.offset ?? 0) * sampleRate))
+      const maxLen = srcBuffer.length - startSample
+      if (maxLen <= 1) return { ok: false, error: '片段长度不足，无法处理' }
+      const length = Math.max(1, Math.min(maxLen, Math.round(clip.duration * sampleRate)))
+      const channels: Float32Array[] = []
+      for (let c = 0; c < srcBuffer.numberOfChannels; c++) {
+        channels.push(srcBuffer.getChannelData(c).slice(startSample, startSample + length))
+      }
+      const processed = processTimePitch(channels, normalized)
+      const out = engine.ensureContext().createBuffer(
+        srcBuffer.numberOfChannels,
+        Math.max(1, processed[0]?.length ?? 1),
+        sampleRate,
+      )
+      for (let c = 0; c < srcBuffer.numberOfChannels; c++) {
+        if (processed[c]) out.copyToChannel(processed[c]!, c)
+      }
+      const key = `stretch_${clip.id}_${Date.now().toString(36)}`
+      engine.setBuffer(key, out, `${clip.name}_变速变调`)
+      updateProject('stretchClipTimePitch', (p) => ({
+        ...p,
+        clips: p.clips.map((c) =>
+          c.id === clipId && isAudioClip(c)
+            ? { ...c, filePath: key, buffer: out, offset: 0, duration: out.duration }
+            : c,
+        ),
+      }))
+      return { ok: true, duration: out.duration }
+    },
+
+    applyClipProcess: async (clipId, processId, params) => {
+      const clip = get().project.clips.find((c) => c.id === clipId)
+      if (!clip || !isAudioClip(clip)) return { ok: false, error: '请选择音频片段' }
+      const def = effectRegistry.get(processId)
+      if (!def || (def.kind !== 'process' && def.kind !== 'both') || !def.apply) {
+        return { ok: false, error: `未知离线处理算法：${processId}` }
+      }
+      let normalized: EffectParams
+      try {
+        normalized = effectRegistry.normalizeParams(processId, params)
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) }
+      }
+      if (effectRegistry.isProcessNoOp(processId, normalized)) {
+        return { ok: true, changed: false, duration: clip.duration }
+      }
+      const engine = getAudioEngine()
+      const srcBuffer = clip.buffer ?? engine.getBuffer(clip.filePath)
+      if (!srcBuffer) return { ok: false, error: '片段缺少可用音频缓冲' }
+      const sampleRate = srcBuffer.sampleRate
+      const startSample = Math.max(0, Math.round((clip.offset ?? 0) * sampleRate))
+      const maxLen = srcBuffer.length - startSample
+      if (maxLen <= 1) return { ok: false, error: '片段长度不足，无法处理' }
+      const length = Math.max(1, Math.min(maxLen, Math.round(clip.duration * sampleRate)))
+      const channels: Float32Array[] = []
+      for (let c = 0; c < srcBuffer.numberOfChannels; c++) {
+        channels.push(srcBuffer.getChannelData(c).slice(startSample, startSample + length))
+      }
+      let processed: Float32Array[]
+      try {
+        processed = effectRegistry.applyProcess(processId, channels, normalized)
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) }
+      }
+      const out = engine.ensureContext().createBuffer(
+        srcBuffer.numberOfChannels,
+        Math.max(1, processed[0]?.length ?? 1),
+        sampleRate,
+      )
+      for (let c = 0; c < srcBuffer.numberOfChannels; c++) {
+        if (processed[c]) out.copyToChannel(processed[c]!, c)
+      }
+      const safeId = processId.replace(/[^a-z0-9]+/gi, '_')
+      const key = `process_${safeId}_${clip.id}_${Date.now().toString(36)}`
+      engine.setBuffer(key, out, `${clip.name}_${def.name}`)
+      updateProject(`applyClipProcess:${processId}`, (p) => ({
+        ...p,
+        clips: p.clips.map((c) =>
+          c.id === clipId && isAudioClip(c)
+            ? { ...c, filePath: key, buffer: out, offset: 0, duration: out.duration }
+            : c,
+        ),
+      }))
+      return { ok: true, changed: true, duration: out.duration }
+    },
+
     toggleClipLock: (clipId) => {
       const state = get()
       const clip = state.project.clips.find((c) => c.id === clipId)
@@ -1566,8 +1716,8 @@ export const useProjectStore = create<ProjectState>((set, get) => {
       const sr = buf.sampleRate
       const ch = buf.getChannelData(0)
       // 在 offset 附近搜最近过零点
-      const leftSample = nearestZeroCrossing(ch, Math.floor(clip.offset * sr))
-      const rightSample = nearestZeroCrossing(ch, Math.floor((clip.offset + clip.duration) * sr))
+      const leftSample = nearestZeroCrossing(ch, Math.floor(clip.offset * sr), sr)
+      const rightSample = nearestZeroCrossing(ch, Math.floor((clip.offset + clip.duration) * sr), sr)
       const newOffset = leftSample / sr
       const newDuration = Math.max(0.001, (rightSample - leftSample) / sr)
       const deltaStart = newOffset - clip.offset
@@ -1732,6 +1882,103 @@ export const useProjectStore = create<ProjectState>((set, get) => {
     },
     canUndo: () => get().past.length > 0,
     canRedo: () => get().future.length > 0,
+    applyProjectTransaction: (project, label) => {
+      updateProject(label, () => rehydrateProject(project))
+      syncMetronomeToEngine()
+    },
+    runProjectTransaction: async <T>(
+      label: string,
+      fn: () => T | Promise<T>,
+      shouldCommit?: (result: T) => boolean,
+    ): Promise<T> => {
+      if (transactionDepth > 0) {
+        transactionDepth += 1
+        try {
+          return await fn()
+        } finally {
+          transactionDepth -= 1
+        }
+      }
+      const start = get()
+      transactionBase = snapshotProject(start.project)
+      transactionWasDirty = start.isDirty
+      transactionDepth = 1
+      const rollback = () => {
+        const base = transactionBase
+        transactionBase = null
+        if (!base) return
+        set({ project: rehydrateProject(base), isDirty: transactionWasDirty })
+        syncMetronomeToEngine()
+      }
+      let result: T
+      try {
+        result = await fn()
+      } catch (err) {
+        transactionDepth = 0
+        rollback()
+        throw err
+      }
+      transactionDepth = 0
+      const base = transactionBase
+      transactionBase = null
+      if (!base) return result
+      if (shouldCommit && !shouldCommit(result)) {
+        set({ project: rehydrateProject(base), isDirty: transactionWasDirty })
+        syncMetronomeToEngine()
+        return result
+      }
+      const afterSnapshot = snapshotProject(get().project)
+      if (JSON.stringify(afterSnapshot) === JSON.stringify(base)) {
+        set({ isDirty: transactionWasDirty })
+        return result
+      }
+      const state = get()
+      set({
+        past: [
+          ...state.past.slice(-UNDO_MAX_ENTRIES + 1),
+          structuredClone(base),
+        ],
+        future: [],
+        isDirty: true,
+        // 事务不参与相邻动作的 500ms 合并，避免后续同名操作误并入本事务
+        _lastLabel: null,
+        _lastCommitAt: Date.now(),
+      })
+      lastCommittedProject = snapshotProject(get().project)
+      syncMetronomeToEngine()
+      return result
+    },
+    previewProjectTransaction: async <T>(
+      _label: string,
+      fn: () => T | Promise<T>,
+    ): Promise<{ result: T; after: Project }> => {
+      if (transactionDepth > 0) {
+        throw new Error('previewProjectTransaction 不能在已有事务中嵌套执行')
+      }
+      const start = get()
+      transactionBase = snapshotProject(start.project)
+      transactionWasDirty = start.isDirty
+      transactionDepth = 1
+      const rollback = () => {
+        const base = transactionBase
+        transactionBase = null
+        if (!base) return
+        set({ project: rehydrateProject(base), isDirty: transactionWasDirty })
+        syncMetronomeToEngine()
+      }
+      let result: T
+      try {
+        result = await fn()
+      } catch (err) {
+        transactionDepth = 0
+        rollback()
+        throw err
+      }
+      transactionDepth = 0
+      const after = snapshotProject(get().project)
+      rollback()
+      return { result, after }
+    },
     markClean: () => set({ isDirty: false }),
     setProjectPath: (path) => set({ projectPath: path }),
 
@@ -1774,6 +2021,15 @@ export const useProjectStore = create<ProjectState>((set, get) => {
       set({ sessionRestored: true, sessionRestoring: true })
       try {
         const user = await window.mondo.getUserState()
+        // R0-AL/AM：同步音频硬件偏好；被禁用的已保存输出不应用
+        useAudioHardwareStore.getState().applySettings(user.settings)
+        const hwPrefs = useAudioHardwareStore.getState()
+        const preferredOutput =
+          hwPrefs.outputDeviceId && !hwPrefs.disabledOutputIds.includes(hwPrefs.outputDeviceId)
+            ? hwPrefs.outputDeviceId
+            : null
+        void getAudioEngine().setPreferredOutputDevice(preferredOutput)
+        getAudioEngine().setPreferredLatencyMode(hwPrefs.latencyMode)
         let recent = user.recent
         let last = user.lastProjectPath
 
@@ -1875,7 +2131,25 @@ export const useProjectStore = create<ProjectState>((set, get) => {
         name: m.name,
         buffer: m.buffer,
       }))
-      const result = await window.mondo.saveProject(target, JSON.stringify(persisted), mediaBuffers)
+      // R0-AF：把工程引用的 SF2 原始字节随工程写入 media/instruments，供重开工程重新绑定。
+      const sf2Files: Sf2BufferPayload[] = []
+      const seenSf2 = new Set<string>()
+      for (const track of state.project.tracks) {
+        const source = track.instrument?.source
+        if (!source || !source.startsWith('file:') || seenSf2.has(source)) continue
+        const bytes = engine.getInstrumentBytes(source)
+        if (!bytes) continue
+        const name = source.slice('file:'.length).trim()
+        if (!name || name === '.' || name === '..' || /[\\/]/.test(name)) continue
+        seenSf2.add(source)
+        sf2Files.push({ name, buffer: bytes })
+      }
+      const result = await window.mondo.saveProject(
+        target,
+        JSON.stringify(persisted),
+        mediaBuffers,
+        sf2Files,
+      )
       if (result.ok) {
         set({
           isDirty: false,
@@ -1890,6 +2164,18 @@ export const useProjectStore = create<ProjectState>((set, get) => {
       try {
         const result = await window.mondo.loadProject(dirPath)
         const engine = getAudioEngine()
+        // R0-AF：用工程内 SF2 文件重建音色缓存；旧的会话音色不跨工程泄漏。
+        engine.clearInstruments()
+        const sf2LoadErrors: string[] = []
+        for (const f of result.sf2Files ?? []) {
+          try {
+            const ctx = engine.ensureContext()
+            const sf = await loadSf2(ctx, f.buffer)
+            engine.setInstrument(`file:${f.name}`, sf, f.buffer)
+          } catch (err) {
+            sf2LoadErrors.push(`${f.name}: ${formatErrorMessage(err)}`)
+          }
+        }
         // Decode each media file's buffer
         const mediaBuffers: Record<string, AudioBuffer> = {}
         for (const m of result.mediaFiles) {
@@ -1942,10 +2228,29 @@ export const useProjectStore = create<ProjectState>((set, get) => {
         )
         if (missing.length > 0) {
           const names = Array.from(new Set(missing.map((c) => c.name))).slice(0, 8)
-          window.alert(
-            `以下媒体文件缺失，相关 clip 将没有声音：\n${names.join('\n')}` +
+          notifyWarning(
+            '以下媒体文件缺失，相关 clip 将没有声音',
+            names.join('\n') +
               (missing.length > names.length ? `\n… 共 ${missing.length} 个` : ''),
           )
+        }
+        const missingSf2 = loaded.project.tracks.filter(
+          (t) =>
+            t.instrument &&
+            t.instrument.source.startsWith('file:') &&
+            !engine.getInstrument(t.instrument.source),
+        )
+        if (missingSf2.length > 0) {
+          const names = Array.from(
+            new Set(missingSf2.map((t) => t.instrument?.name ?? t.instrument?.source ?? '?')),
+          ).slice(0, 8)
+          notifyWarning(
+            '以下 SF2 音色文件缺失，相关 MIDI 轨将没有声音',
+            names.join('\n') +
+              (missingSf2.length > names.length ? `\n… 共 ${missingSf2.length} 个` : ''),
+          )
+        } else if (sf2LoadErrors.length > 0) {
+          notifyWarning('部分 SF2 音色文件载入失败', sf2LoadErrors.slice(0, 8).join('\n'))
         }
         for (const t of loaded.project.tracks) {
           if (t.sends?.reverb !== undefined) {
@@ -1957,8 +2262,7 @@ export const useProjectStore = create<ProjectState>((set, get) => {
       } catch (err) {
         console.error('[mondo] 打开工程失败:', err)
         if (!opts?.silent) {
-          const message = err instanceof Error ? err.message : String(err)
-          window.alert(`打开工程失败：\n${dirPath}\n\n${message}`)
+          notifyError('打开工程失败', `${dirPath}\n${formatErrorMessage(err)}`)
         }
         return false
       }
@@ -1997,6 +2301,7 @@ export const useProjectStore = create<ProjectState>((set, get) => {
       })
       lastCommittedProject = snapshotProject(fresh)
       getAudioEngine().resetTracks()
+      getAudioEngine().clearInstruments()
       getAudioEngine().setMasterGain(1)
       syncMetronomeToEngine()
       // 用户主动新建 / 关闭工程后，下次启动不应再自动打开旧的工程
@@ -2726,7 +3031,7 @@ export const useProjectStore = create<ProjectState>((set, get) => {
         const wav = await bounceToWav(s.project, {
           startSec: opts.startSec,
           endSec: opts.endSec,
-          sampleRate: opts.sampleRate ?? 48000,
+          sampleRate: opts.sampleRate ?? DEFAULT_SAMPLE_RATE,
           channels: opts.channels ?? 2,
           includeMidi: true,
           reverbEnabled: opts.reverbEnabled ?? s.ui.reverbBusEnabled,
@@ -2762,7 +3067,7 @@ export const useProjectStore = create<ProjectState>((set, get) => {
           {
             startSec: clip.startTime,
             endSec: clip.startTime + clip.duration + 1.5,
-            sampleRate: s.project.sampleRate ?? 48000,
+            sampleRate: s.project.sampleRate ?? DEFAULT_SAMPLE_RATE,
             channels: 2,
             includeMidi: true,
             reverbEnabled: s.ui.reverbBusEnabled,
@@ -3063,6 +3368,57 @@ export const useProjectStore = create<ProjectState>((set, get) => {
             ),
           }),
         }
+      })
+    },
+
+    applyEffectParams: (trackId, effectId, params) => {
+      updateProject('applyEffectPreset', (p) => {
+        const t = p.tracks.find((tr) => tr.id === trackId)
+        if (!t) return p
+        return {
+          ...p,
+          tracks: updateTrack(p.tracks, trackId, {
+            effects: (t.effects ?? []).map((e) =>
+              e.id === effectId ? { ...e, params: { ...params } } : e,
+            ),
+          }),
+        }
+      })
+    },
+
+    copyEffectsToAllTracks: (sourceTrackId) => {
+      const current = get().project
+      const source = current.tracks.find((t) => t.id === sourceTrackId)
+      const sourceEffects = source?.effects ?? []
+      if (!source || sourceEffects.length === 0 || current.tracks.length <= 1) return 0
+      const targetCount = current.tracks.length - 1
+      updateEffects('copyEffectsToAllTracks', (p) => {
+        const src = p.tracks.find((t) => t.id === sourceTrackId)
+        if (!src || (src.effects ?? []).length === 0) return p
+        return {
+          ...p,
+          tracks: p.tracks.map((t) => {
+            if (t.id === sourceTrackId) return t
+            return {
+              ...t,
+              effects: (src.effects ?? []).map((e) => ({
+                ...e,
+                id: genId('fx'),
+                params: { ...e.params },
+              })),
+            }
+          }),
+        }
+      })
+      return targetCount
+    },
+
+    setAllEffectsEnabled: (trackId, enabled) => {
+      updateEffects('setAllEffectsEnabled', (p) => {
+        const t = p.tracks.find((tr) => tr.id === trackId)
+        if (!t) return p
+        const next = (t.effects ?? []).map((e) => ({ ...e, enabled }))
+        return { ...p, tracks: updateTrack(p.tracks, trackId, { effects: next }) }
       })
     },
 

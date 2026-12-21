@@ -116,6 +116,7 @@ export type MidiRouterLike = Pick<
   setPitchBend?: (value: number) => void
   setChannelPitchBend?: (channel: number, value: number) => void
   clearChannelExpression?: () => void
+  setChannelPressure?: (value: number) => void
   handleControlChange?: (controller: number, value: number, channel?: number) => boolean
   notifyAutomationIgnored?: (reason: string) => void
 }
@@ -161,7 +162,9 @@ function closeAccessPorts(access: MidiInputAccessLike): void {
       try {
         const result = port.close?.()
         if (result && typeof (result as Promise<unknown>).catch === 'function') {
-          void (result as Promise<unknown>).catch(() => undefined)
+          void (result as Promise<unknown>).catch((err) => {
+            console.warn('[mondo] 关闭 MIDI 端口失败:', err)
+          })
         }
       } catch {
         /* ignore */
@@ -833,6 +836,7 @@ export class MidiInputService {
       }
       case 'aftertouch': {
         this.router.notifyAutomationIgnored?.('aftertouch')
+        this.router.setChannelPressure?.(parsed.value)
         if (mpeMember) {
           this.mpe.pressure(parsed.channel, parsed.value)
           this.update({

@@ -55,16 +55,23 @@ describe('per-track audio input device state', () => {
     expect(useProjectStore.getState().project.tracks[1]?.inputDeviceId).toBe('usb-mic-id')
   })
 
-  it('arms only one audio track at a time and leaves MIDI tracks untouched', () => {
+  it('arms multiple audio tracks independently and leaves MIDI tracks untouched', () => {
     const tracks = useProjectStore.getState().project.tracks
     useProjectStore.getState().setTrackArmed(tracks[0]!.id, true)
     expect(useProjectStore.getState().project.tracks[0]?.armed).toBe(true)
 
+    // R0-BJ 多轨录音：预备第 2 条音频轨不再取消第 1 条
     useProjectStore.getState().setTrackArmed(tracks[1]!.id, true)
+    expect(useProjectStore.getState().project.tracks[0]?.armed).toBe(true)
+    expect(useProjectStore.getState().project.tracks[1]?.armed).toBe(true)
+    expect(useProjectStore.getState().project.tracks[2]?.armed).toBeUndefined()
+
+    // 对 MIDI 轨调用不写入未使用字段
+    useProjectStore.getState().setTrackArmed(tracks[2]!.id, true)
+    expect(useProjectStore.getState().project.tracks[2]?.armed).toBeUndefined()
+
+    useProjectStore.getState().setTrackArmed(tracks[0]!.id, false)
     expect(useProjectStore.getState().project.tracks[0]?.armed).toBe(false)
     expect(useProjectStore.getState().project.tracks[1]?.armed).toBe(true)
-
-    useProjectStore.getState().setTrackArmed(tracks[1]!.id, false)
-    expect(useProjectStore.getState().project.tracks[1]?.armed).toBe(false)
   })
 })

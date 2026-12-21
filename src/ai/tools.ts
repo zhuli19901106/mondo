@@ -2,6 +2,7 @@
 // 只暴露“可恢复 / 低风险”的工程操作；删除类操作暂不开放给模型。
 
 import { useProjectStore } from '../state/projectStore'
+import { transactionService, type ProjectDiffSummary } from '../state/transactionService'
 import { getAudioEngine } from '../audio/AudioEngine'
 import { commandBus } from '../commands/bus'
 import { CMD } from '../commands/ids'
@@ -29,6 +30,7 @@ import {
   type MetronomeAccent,
   type MetronomeSoundId,
 } from '../audio/Metronome'
+import { aiToolRequiresPreview } from './toolRegistry'
 import type { AiToolDefinition } from '../api/mondoApi'
 import { analyzeAudioBuffer } from '../audio/analysis'
 import {
@@ -1232,25 +1234,113 @@ export function toOpenAiTools(): AiToolDefinition[] {
   }))
 }
 
+function parseToolArgs(
+  argsJson: string,
+): { args: Record<string, unknown> } | { error: string } {
+  if (!argsJson.trim()) return { args: {} }
+  try {
+    const parsed = JSON.parse(argsJson)
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return { args: parsed as Record<string, unknown> }
+    }
+    return { args: {} }
+  } catch {
+    return { error: '工具参数不是合法 JSON' }
+  }
+}
+
+/** 会直接修改工程状态、需要先预览并由用户接受/拒绝的 AI 工具（策略来自 toolRegistry 单一元数据）。 */
+export function toolRequiresPreview(name: string): boolean {
+  return aiToolRequiresPreview(name)
+}
+
+export function isToolFailureResult(result: unknown): boolean {
+  return (
+    !!result &&
+    typeof result === 'object' &&
+    !Array.isArray(result) &&
+    (result as { ok?: unknown }).ok === false
+  )
+}
+
+export interface MondoToolPreview {
+  toolName: string
+  description: string
+  args: Record<string, unknown>
+  result: unknown
+  diff: ProjectDiffSummary
+}
+
+export type PreviewMondoToolOutcome =
+  | { requiresPreview: false }
+  | { requiresPreview: true; error: string }
+  | { requiresPreview: true; preview: MondoToolPreview; result: unknown }
+
+/**
+ * R0-Q：写工具预览。试运行工具并回滚工程，返回 diff 与工具结果；
+ * 不写撤销历史、不记 Provenance。只读/播放/历史工具返回 requiresPreview:false。
+ */
+export async function previewMondoTool(
+  name: string,
+  argsJson: string,
+): Promise<PreviewMondoToolOutcome> {
+  if (!toolRequiresPreview(name)) return { requiresPreview: false }
+  const tool = tools.find((t) => t.name === name)
+  if (!tool) return { requiresPreview: true, error: `未知工具：${name}` }
+  const parsed = parseToolArgs(argsJson)
+  if ('error' in parsed) return { requiresPreview: true, error: parsed.error }
+  try {
+    const outcome = await transactionService.previewAtomic(
+      {
+        label: `AI 预览：${name}`,
+        source: 'agent',
+        description: tool.description,
+        details: { tool: name, args: parsed.args },
+      },
+      () => tool.execute(parsed.args),
+    )
+    return {
+      requiresPreview: true,
+      result: outcome.result,
+      preview: {
+        toolName: name,
+        description: tool.description,
+        args: parsed.args,
+        result: outcome.result,
+        diff: outcome.diff,
+      },
+    }
+  } catch (err) {
+    return { requiresPreview: true, error: err instanceof Error ? err.message : String(err) }
+  }
+}
+
 export async function executeMondoTool(
   name: string,
   argsJson: string,
 ): Promise<unknown> {
   const tool = tools.find((t) => t.name === name)
   if (!tool) return fail(`未知工具：${name}`)
-  let args: Record<string, unknown> = {}
-  if (argsJson.trim()) {
-    try {
-      const parsed = JSON.parse(argsJson)
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        args = parsed as Record<string, unknown>
-      }
-    } catch {
-      return fail('工具参数不是合法 JSON')
-    }
-  }
+  const parsed = parseToolArgs(argsJson)
+  if ('error' in parsed) return fail(parsed.error)
+  const args = parsed.args
   try {
-    return await tool.execute(args)
+    // undo/redo 自己操作撤销历史，不能再包进事务批处理；project_save 直接写文件不改变工程。
+    if (name === 'undo' || name === 'redo' || name === 'project_save') {
+      return await tool.execute(args)
+    }
+    const outcome = await transactionService.runAtomic(
+      {
+        label: `AI 工具：${name}`,
+        source: 'agent',
+        description: tool.description,
+        details: { tool: name, args },
+      },
+      () => tool.execute(args),
+      // 工具返回 { ok: false } 时回滚事务内任何部分写入。
+      (result) => !isToolFailureResult(result),
+    )
+    return outcome.result
   } catch (err) {
     return fail(err instanceof Error ? err.message : String(err))
   }

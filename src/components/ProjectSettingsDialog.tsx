@@ -1,20 +1,26 @@
 // Project Settings 弹窗 —— File > Project Settings...
 // 含 sampleRate / tempo / timeSig / key / loopStart / loopEnd + project name
 
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useProjectStore } from '../state/projectStore'
-import { TIME_SIGNATURES, KEY_ROOTS, type TimeSignature, type KeyRoot, type KeyMode } from '../audio/Clip'
+import { TIME_SIGNATURES, KEY_ROOTS, DEFAULT_SAMPLE_RATE, type TimeSignature, type KeyRoot, type KeyMode } from '../audio/Clip'
+import { normalizeMetronomePattern } from '../audio/Metronome'
+import { transactionService } from '../state/transactionService'
+import { notifyWarning } from '../state/notificationStore'
+import { useEscapeKey } from './useEscapeKey'
+import { useModalFocus } from './useModalFocus'
 
 export function ProjectSettingsDialog() {
   const [open, setOpen] = useState(false)
   const [name, setName] = useState('')
-  const [sampleRate, setSampleRate] = useState(44100)
+  const [sampleRate, setSampleRate] = useState(DEFAULT_SAMPLE_RATE)
   const [tempo, setTempo] = useState(120)
   const [timeSig, setTimeSig] = useState<TimeSignature>('4/4')
   const [keyRoot, setKeyRoot] = useState<KeyRoot>('C')
   const [keyMode, setKeyMode] = useState<KeyMode>('major')
   const [loopStart, setLoopStart] = useState('')
   const [loopEnd, setLoopEnd] = useState('')
+  const modalRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
     const onOpen = () => {
@@ -33,22 +39,37 @@ export function ProjectSettingsDialog() {
     return () => window.removeEventListener('mondo:openProjectSettings', onOpen)
   }, [])
 
-  if (!open) return null
-
   const onCancel = () => setOpen(false)
+  useEscapeKey(open, onCancel)
+  useModalFocus(open, modalRef)
+
+  if (!open) return null
   const onOk = () => {
     const s = useProjectStore.getState()
-    s.setProjectName(name || '未命名')
     if (sampleRate !== s.project.sampleRate) {
-      window.alert('sampleRate 修改需要新建工程（当前不支持热修改）')
+      notifyWarning('sampleRate 修改需要新建工程（当前不支持热修改）')
     }
-    // L8: tempo / 拍号 / 调号可热改
-    if (Number.isFinite(tempo) && tempo !== s.project.tempo) s.setProjectTempo(tempo)
-    if (timeSig !== s.project.timeSignature) s.setProjectTimeSignature(timeSig)
-    const newKey = { root: keyRoot, mode: keyMode }
-    if (newKey.root !== s.project.key.root || newKey.mode !== s.project.key.mode) {
-      s.setProjectKey(newKey)
-    }
+    // R0-C：工程设置的名称/速度/拍号/调性合并为一次可撤销事务（TransactionService）
+    const proposal = transactionService.proposeProject(
+      {
+        label: 'projectSettings',
+        source: 'manual',
+        description: '修改工程设置（名称/速度/拍号/调性）',
+        details: { name, tempo, timeSig, key: { root: keyRoot, mode: keyMode } },
+      },
+      (draft) => ({
+        ...draft,
+        name: name || '未命名',
+        tempo: Number.isFinite(tempo)
+          ? Math.max(20, Math.min(300, Math.round(tempo)))
+          : draft.tempo,
+        timeSignature: timeSig,
+        metronomePattern: normalizeMetronomePattern(draft.metronomePattern, timeSig),
+        key: { root: keyRoot, mode: keyMode },
+      }),
+    )
+    transactionService.acceptProject(proposal.id)
+    // 循环区间属于会话传输状态，不属于工程文档撤销事务
     if (loopStart) s.setLoopStart(Number(loopStart))
     else s.setLoopStart(null)
     if (loopEnd) s.setLoopEnd(Number(loopEnd))
@@ -58,7 +79,7 @@ export function ProjectSettingsDialog() {
 
   return (
     <div className="modal-backdrop" onClick={onCancel}>
-      <div className="modal" onClick={(e) => e.stopPropagation()}>
+      <div ref={modalRef} className="modal" onClick={(e) => e.stopPropagation()}>
         <h3>工程设置</h3>
         <label>
           工程名称

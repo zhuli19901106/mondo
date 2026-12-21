@@ -107,6 +107,72 @@ describe('userStore (~/.mondo/state.json)', () => {
     expect(state.settings.midiInputEnabled).toBe(true)
   })
 
+  it('persists audio hardware device preferences, sanitizes blanks and defaults old files', async () => {
+    await setUserSettings({
+      audioOutputDeviceId: '  spk-usb-1  ',
+      audioInputDeviceId: 'mic-builtin',
+      audioLatencyMode: 'playback',
+      audioInputChannelMap: 'swap',
+    })
+    const raw = JSON.parse(await readFile(userStateFile(), 'utf8'))
+    expect(raw.settings.audioOutputDeviceId).toBe('spk-usb-1')
+    expect(raw.settings.audioInputDeviceId).toBe('mic-builtin')
+    expect(raw.settings.audioLatencyMode).toBe('playback')
+    expect(raw.settings.audioInputChannelMap).toBe('swap')
+    _resetUserStoreForTests()
+    let state = await getUserState()
+    expect(state.settings.audioOutputDeviceId).toBe('spk-usb-1')
+    expect(state.settings.audioInputDeviceId).toBe('mic-builtin')
+    expect(state.settings.audioLatencyMode).toBe('playback')
+    expect(state.settings.audioInputChannelMap).toBe('swap')
+
+    // R0-BK：非法延迟模式/声道映射清洗回默认
+    await setUserSettings({
+      audioLatencyMode: 'turbo' as unknown as 'interactive',
+      audioInputChannelMap: 'weird' as unknown as 'auto',
+    })
+    _resetUserStoreForTests()
+    state = await getUserState()
+    expect(state.settings.audioLatencyMode).toBe('interactive')
+    expect(state.settings.audioInputChannelMap).toBe('auto')
+
+    // 空字符串清洗为 null（恢复系统默认）
+    await setUserSettings({ audioOutputDeviceId: '   ', audioInputDeviceId: null })
+    _resetUserStoreForTests()
+    state = await getUserState()
+    expect(state.settings.audioOutputDeviceId).toBeNull()
+    expect(state.settings.audioInputDeviceId).toBeNull()
+
+    // 禁用设备列表清洗：去空/去重/非字符串忽略/最多 64 项
+    await setUserSettings({
+      disabledAudioInputIds: [' mic-a ', '', 'mic-a', 123 as unknown as string, 'loopback'],
+      disabledAudioOutputIds: ['spk-1', 'spk-1'],
+    })
+    const rawDisabled = JSON.parse(await readFile(userStateFile(), 'utf8'))
+    expect(rawDisabled.settings.disabledAudioInputIds).toEqual(['mic-a', 'loopback'])
+    expect(rawDisabled.settings.disabledAudioOutputIds).toEqual(['spk-1'])
+    _resetUserStoreForTests()
+    state = await getUserState()
+    expect(state.settings.disabledAudioInputIds).toEqual(['mic-a', 'loopback'])
+    expect(state.settings.disabledAudioOutputIds).toEqual(['spk-1'])
+
+    // 旧 state 文件无设备字段时默认 null / 空列表
+    const { writeFile } = await import('node:fs/promises')
+    await writeFile(
+      userStateFile(),
+      JSON.stringify({ version: 1, settings: { restoreLastProject: true } }),
+      'utf8',
+    )
+    _resetUserStoreForTests()
+    state = await getUserState()
+    expect(state.settings.audioOutputDeviceId).toBeNull()
+    expect(state.settings.audioInputDeviceId).toBeNull()
+    expect(state.settings.disabledAudioInputIds).toEqual([])
+    expect(state.settings.disabledAudioOutputIds).toEqual([])
+    expect(state.settings.audioLatencyMode).toBe('interactive')
+    expect(state.settings.audioInputChannelMap).toBe('auto')
+  })
+
   it('clears recents without touching the last project', async () => {
     await addRecentProject('D:\\music\\Alpha')
     await setLastProject('D:\\music\\Alpha')

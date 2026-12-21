@@ -2,7 +2,7 @@
 // M1：与实时播放共用 graph.ts 的构建逻辑，包含效果链 / send / SF2 / 淡入淡出 / master。
 
 import type { Project, AudioTrack, MidiClip, MidiNote } from './Clip'
-import { isAudioClip, isMidiClip } from './Clip'
+import { DEFAULT_SAMPLE_RATE, isAudioClip, isMidiClip } from './Clip'
 import { getAudioEngine } from './AudioEngine'
 import { getSynthEngine, DEFAULT_SYNTH, type SynthParams } from './SynthEngine'
 import { SoundFontPlayer, resolveBuiltInSynthParams } from './SoundFontLoader'
@@ -16,6 +16,7 @@ import {
   computeTrackGain,
 } from './graph'
 import { scheduleTrackAutomationOnParams } from './automation'
+import { ensureNoiseGateWorklet } from './noiseGateWorklet'
 import { encodeWavFromBuffer } from './wavEncoder'
 
 export interface BounceOptions {
@@ -32,7 +33,7 @@ export async function bounceProject(
   project: Project,
   options: BounceOptions,
 ): Promise<AudioBuffer> {
-  const sampleRate = options.sampleRate ?? project.sampleRate ?? 48000
+  const sampleRate = options.sampleRate ?? project.sampleRate ?? DEFAULT_SAMPLE_RATE
   const channels = options.channels ?? 2
   const lengthSamples = Math.max(1, Math.ceil((options.endSec - options.startSec) * sampleRate))
 
@@ -41,6 +42,11 @@ export async function bounceProject(
     length: lengthSamples,
     sampleRate,
   })
+
+  const needsGateWorklet = project.tracks.some((t) =>
+    (t.effects ?? []).some((e) => e.enabled && e.type === 'noisegate'),
+  )
+  if (needsGateWorklet) await ensureNoiseGateWorklet(offline)
 
   const master = buildMasterGraph(offline, offline.destination, project.masterGain ?? 1)
   const reverb = buildReverbGraph(

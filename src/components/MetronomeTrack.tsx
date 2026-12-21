@@ -109,15 +109,7 @@ export function MetronomeTrackHeader() {
   )
 }
 
-export function MetronomeTrackLane({
-  width,
-  laneHeight,
-  pxPerSecond,
-}: {
-  width: number
-  laneHeight: number
-  pxPerSecond: number
-}) {
+export function MetronomeTrackLane({ laneHeight }: { laneHeight: number }) {
   const ref = useRef<HTMLCanvasElement>(null)
   const enabled = useProjectStore((s) => s.project.metronomeEnabled === true)
   const muted = useProjectStore((s) => s.project.metronomeMuted === true)
@@ -129,50 +121,77 @@ export function MetronomeTrackLane({
   useEffect(() => {
     const canvas = ref.current
     if (!canvas) return
-    const dpr = window.devicePixelRatio || 1
-    const w = Math.max(1, width)
-    const h = Math.max(1, laneHeight)
-    canvas.width = Math.floor(w * dpr)
-    canvas.height = Math.floor(h * dpr)
-    canvas.style.width = `${w}px`
-    canvas.style.height = `${h}px`
-    const ctx = canvas.getContext('2d')
-    if (!ctx) return
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
-    ctx.clearRect(0, 0, w, h)
-    ctx.fillStyle = enabled && !muted ? '#171a20' : '#14161b'
-    ctx.fillRect(0, 0, w, h)
+    let firstDraw = true
+    let timer: number | null = null
+    const draw = () => {
+      const dpr = window.devicePixelRatio || 1
+      const w = Math.max(1, canvas.clientWidth)
+      const h = Math.max(1, canvas.clientHeight)
+      canvas.width = Math.max(1, Math.floor(w * dpr))
+      canvas.height = Math.max(1, Math.floor(h * dpr))
+      const ctx = canvas.getContext('2d')
+      if (!ctx) return
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+      ctx.clearRect(0, 0, w, h)
+      ctx.fillStyle = enabled && !muted ? '#171a20' : '#14161b'
+      ctx.fillRect(0, 0, w, h)
 
-    if (!enabled || muted || tempo <= 0) return
-    const beatsPerBar = metronomeBeatsPerBar(timeSignature)
-    const interval = timeSignature === '6/8' ? 60 / tempo / 2 : 60 / tempo
-    const totalBeats = Math.ceil(w / Math.max(1, pxPerSecond) / interval) + 1
+      if (!enabled || muted || tempo <= 0) return
+      const px = useProjectStore.getState().pxPerSecond
+      const beatsPerBar = metronomeBeatsPerBar(timeSignature)
+      const interval = timeSignature === '6/8' ? 60 / tempo / 2 : 60 / tempo
+      const totalBeats = Math.ceil(w / Math.max(1, px) / interval) + 1
 
-    for (let beat = 0; beat < totalBeats; beat++) {
-      const x = beat * interval * pxPerSecond
-      if (x > w) break
-      const beatIndex = beat % beatsPerBar
-      const accent = pattern[beatIndex] ?? 'weak'
-      if (beatIndex === 0) {
-        ctx.fillStyle = 'rgba(255,255,255,0.10)'
-        ctx.fillRect(Math.round(x), 0, 1, h)
+      for (let beat = 0; beat < totalBeats; beat++) {
+        const x = beat * interval * px
+        if (x > w) break
+        const beatIndex = beat % beatsPerBar
+        const accent = pattern[beatIndex] ?? 'weak'
+        if (beatIndex === 0) {
+          ctx.fillStyle = 'rgba(255,255,255,0.10)'
+          ctx.fillRect(Math.round(x), 0, 1, h)
+        }
+        if (accent === 'none') continue
+        const color = metronomeAccentColor(accent)
+        ctx.globalAlpha = accent === 'strong' ? 0.95 : accent === 'weak' ? 0.75 : 0.55
+        ctx.fillStyle = color
+        const tickH = accent === 'strong' ? 12 : accent === 'weak' ? 8 : 5
+        const tickW = accent === 'strong' ? 3 : 2
+        ctx.fillRect(Math.round(x) - 1, 0, tickW, tickH)
+        ctx.globalAlpha = 0.14
+        ctx.fillRect(Math.round(x), tickH, 1, h - tickH)
+        ctx.globalAlpha = 1
       }
-      if (accent === 'none') continue
-      const color = metronomeAccentColor(accent)
-      ctx.globalAlpha = accent === 'strong' ? 0.95 : accent === 'weak' ? 0.75 : 0.55
-      ctx.fillStyle = color
-      const tickH = accent === 'strong' ? 12 : accent === 'weak' ? 8 : 5
-      const tickW = accent === 'strong' ? 3 : 2
-      ctx.fillRect(Math.round(x) - 1, 0, tickW, tickH)
-      ctx.globalAlpha = 0.14
-      ctx.fillRect(Math.round(x), tickH, 1, h - tickH)
-      ctx.globalAlpha = 1
     }
-  }, [enabled, muted, tempo, timeSignature, pattern, width, laneHeight, pxPerSecond])
+    // 缩放改变画布 CSS 宽度时由 ResizeObserver 延迟合并重绘
+    const schedule = () => {
+      if (firstDraw) {
+        firstDraw = false
+        draw()
+        return
+      }
+      if (timer !== null) window.clearTimeout(timer)
+      timer = window.setTimeout(() => {
+        timer = null
+        draw()
+      }, 110)
+    }
+    const ro = new ResizeObserver(schedule)
+    ro.observe(canvas)
+    schedule()
+    return () => {
+      ro.disconnect()
+      if (timer !== null) window.clearTimeout(timer)
+    }
+  }, [enabled, muted, tempo, timeSignature, pattern, laneHeight])
 
   return (
     <div className="lane metronome-lane" style={{ height: laneHeight }}>
-      <canvas ref={ref} className="metronome-lane-canvas" />
+      <canvas
+        ref={ref}
+        className="metronome-lane-canvas"
+        style={{ display: 'block', width: '100%', height: laneHeight }}
+      />
     </div>
   )
 }

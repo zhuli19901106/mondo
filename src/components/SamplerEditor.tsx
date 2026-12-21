@@ -4,6 +4,8 @@ import { useEffect, useMemo, useState } from 'react'
 import { useProjectStore } from '../state/projectStore'
 import { getAudioEngine } from '../audio/AudioEngine'
 import { isAudioClip, type SamplerSettings } from '../audio/Clip'
+import { samplerKeyInRange } from '../audio/Sampler'
+import { useModalFocus } from './useModalFocus'
 
 const NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B']
 
@@ -14,6 +16,7 @@ function noteName(pitch: number): string {
 function defaultSettings(s: Partial<SamplerSettings> & { sampleFile: string; sampleName: string }): SamplerSettings {
   return {
     sampleFile: s.sampleFile,
+    sampleMediaId: s.sampleMediaId,
     sampleName: s.sampleName,
     rootNote: s.rootNote ?? 60,
     keyLow: s.keyLow ?? 24,
@@ -33,6 +36,7 @@ export function SamplerEditor() {
   const audioClips = useProjectStore((s) => s.project.clips.filter(isAudioClip))
   const updateSampler = useProjectStore((s) => s.updateSampler)
   const [draft, setDraft] = useState<SamplerSettings | null>(null)
+  const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
     const onOpen = (e: Event) => {
@@ -41,8 +45,16 @@ export function SamplerEditor() {
       if (!id) return
       const target = useProjectStore.getState().project.tracks.find((t) => t.id === id)
       if (!target?.sampler) return
+      const nextDraft = defaultSettings(target.sampler)
       setTrackId(id)
-      setDraft(defaultSettings(target.sampler))
+      setDraft(nextDraft)
+      const engine = getAudioEngine()
+      const key = nextDraft.sampleMediaId ?? nextDraft.sampleFile
+      setError(
+        engine.getBuffer(key) || engine.getBuffer(nextDraft.sampleFile)
+          ? null
+          : `采样源缺失或尚未载入：${nextDraft.sampleName}`,
+      )
     }
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setTrackId(null)
@@ -68,11 +80,26 @@ export function SamplerEditor() {
     return Array.from(map.values())
   }, [audioClips])
 
+  useModalFocus(Boolean(trackId && track && draft && previewTrack))
+
   if (!trackId || !track || !draft || !previewTrack) return null
 
   const patch = (p: Partial<SamplerSettings>) => setDraft((d) => (d ? { ...d, ...p } : d))
   const preview = (pitch = draft.rootNote) => {
-    getAudioEngine().previewSamplerNote(previewTrack, pitch, 0.55)
+    if (!samplerKeyInRange(draft, pitch)) {
+      setError(
+        `音高 ${pitch}（${noteName(pitch)}）超出键区 ${Math.min(draft.keyLow, draft.keyHigh)}–${Math.max(draft.keyLow, draft.keyHigh)}`,
+      )
+      return
+    }
+    const engine = getAudioEngine()
+    const key = draft.sampleMediaId ?? draft.sampleFile
+    if (!engine.getBuffer(key) && !engine.getBuffer(draft.sampleFile)) {
+      setError(`采样源缺失或尚未载入：${draft.sampleName}`)
+      return
+    }
+    setError(null)
+    engine.previewSamplerNote(previewTrack, pitch, 0.55)
   }
 
   const apply = () => {
@@ -90,6 +117,11 @@ export function SamplerEditor() {
           </div>
           <button className="mini-btn" onClick={() => setTrackId(null)} title="关闭">×</button>
         </div>
+        {error && (
+          <div className="sampler-error" role="alert" data-sampler-error>
+            {error}
+          </div>
+        )}
 
         <div className="sampler-body">
           <div className="sampler-left">
@@ -101,10 +133,13 @@ export function SamplerEditor() {
                 onChange={(e) => {
                   const source = sources.find((s) => s.filePath === e.target.value)
                   if (!source) return
+                  setError(null)
                   patch({
                     sampleFile: source.filePath,
                     sampleName: source.name,
-                    sampleMediaId: source.filePath.startsWith('m') ? source.filePath : undefined,
+                    // 音频片段在内存/重载后都用 clip.filePath 作为引擎 buffer key，
+                    // 直接同步为 sampleMediaId，不再靠 'm' 前缀猜测 mediaId。
+                    sampleMediaId: source.filePath,
                   })
                 }}
               >

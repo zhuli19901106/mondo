@@ -9,12 +9,53 @@ import {
   normalizeInputDeviceId,
 } from './audioInput'
 import { RECORDER_WORKLET_SOURCE } from './recorderWorkletSource'
+import { DEFAULT_SAMPLE_RATE } from './Clip'
+import {
+  createRecordingPreviewBlockGate,
+  type RecordingPreviewBlockGate,
+} from './recordingPreviewBlock'
+import {
+  normalizeAudioInputChannelMap,
+  resolveRecordingChannelMap,
+  type AudioInputChannelMap,
+} from './audioHardwareOptions'
+
+// 同一 AudioContext 只注册一次 recorder-processor，供多轨同时录音复用
+const recorderWorkletLoads = new WeakMap<AudioContext, Promise<void>>()
+
+export function ensureRecorderWorkletModule(ctx: AudioContext): Promise<void> {
+  const existing = recorderWorkletLoads.get(ctx)
+  if (existing) return existing
+  const blob = new Blob([RECORDER_WORKLET_SOURCE], { type: 'text/javascript' })
+  const moduleUrl = URL.createObjectURL(blob)
+  const load = (async () => {
+    try {
+      await ctx.audioWorklet.addModule(moduleUrl)
+    } catch (err) {
+      recorderWorkletLoads.delete(ctx)
+      throw err
+    } finally {
+      URL.revokeObjectURL(moduleUrl)
+    }
+  })()
+  recorderWorkletLoads.set(ctx, load)
+  return load
+}
 
 export interface RecorderOptions {
   channelCount?: number
   onTick?: (elapsedSec: number) => void
-  /** 实时输入峰值（约 25 次/秒，0..1），用于录音中增长波形预览 */
-  onPeak?: (peak: number) => void
+  /**
+   * 每个录音预览块（默认 250ms）回调一次，用于刷新录音中波形与屏幕滚动。
+   * 不再按 40ms/处理块高频刷新 UI（Audition 风格分块预览）。
+   */
+  onBlock?: (elapsedSec: number, peak: number) => void
+  /** 输入监听：将输入源经独立监听增益送到 AudioContext.destination（默认关闭，防啸叫） */
+  monitor?: boolean
+  /** 监听增益（0..2，默认 0.8） */
+  monitorLevel?: number
+  /** R0-BK：录音输入声道映射（auto/swap/left-both/right-both），停录组装 AudioBuffer 时应用 */
+  channelMap?: AudioInputChannelMap
   /** 复用主 AudioContext；不传则自建（兼容旧调用） */
   context?: AudioContext
   /**
@@ -65,13 +106,14 @@ export class Recorder {
   private stream: MediaStream | null = null
   private node: AudioWorkletNode | null = null
   private source: MediaStreamAudioSourceNode | null = null
+  private monitorGain: GainNode | null = null
+  private monitorLevel = 0.8
   private chunks: Float32Array[][] = []
   private sampleRate = 0
   private channelCount = 2
   private actualChannels = 0
   private startedAt = 0
-  private pendingPeak = 0
-  private lastPeakEmitAt = 0
+  private blockGate: RecordingPreviewBlockGate | null = null
   private tickTimer: number | null = null
   private opts: RecorderOptions = {}
   private capturing = false
@@ -113,19 +155,54 @@ export class Recorder {
       this.ctx = opts.context
       this.ownsContext = false
     } else {
-      this.ctx = new AudioContext({ sampleRate: 48000 })
+      this.ctx = new AudioContext({ sampleRate: DEFAULT_SAMPLE_RATE })
       this.ownsContext = true
     }
     this.sampleRate = this.ctx.sampleRate
-    const blob = new Blob([RECORDER_WORKLET_SOURCE], { type: 'text/javascript' })
-    const moduleUrl = URL.createObjectURL(blob)
-    try {
-      await this.ctx.audioWorklet.addModule(moduleUrl)
-    } finally {
-      URL.revokeObjectURL(moduleUrl)
-    }
+    await ensureRecorderWorkletModule(this.ctx)
     this.source = this.ctx.createMediaStreamSource(this.stream)
     this.node = new AudioWorkletNode(this.ctx, 'recorder-processor')
+    this.monitorLevel = Math.max(
+      0,
+      Math.min(2, Number.isFinite(opts.monitorLevel) ? opts.monitorLevel! : 0.8),
+    )
+    if (opts.monitor) this.enableMonitor()
+  }
+
+  isMonitoring(): boolean {
+    return this.monitorGain !== null
+  }
+
+  /** 开启/关闭输入监听（可在录音中切换；关闭时断开监听增益并清理节点）。 */
+  setMonitoring(enabled: boolean): void {
+    if (enabled) this.enableMonitor()
+    else this.disableMonitor()
+  }
+
+  private enableMonitor(): void {
+    if (!this.ctx || !this.source) return
+    if (this.monitorGain) return
+    const gain = this.ctx.createGain()
+    gain.gain.value = this.monitorLevel
+    this.source.connect(gain)
+    gain.connect(this.ctx.destination)
+    this.monitorGain = gain
+  }
+
+  private disableMonitor(): void {
+    const gain = this.monitorGain
+    if (!gain) return
+    this.monitorGain = null
+    try {
+      this.source?.disconnect(gain)
+    } catch {
+      /* 监听节点可能已随输入源断开，清理阶段忽略重复断开 */
+    }
+    try {
+      gain.disconnect()
+    } catch {
+      /* 监听增益可能已被上下文回收，清理阶段忽略重复断开 */
+    }
   }
 
   /** 开始累积。必须在 prepare() 之后调用。 */
@@ -139,29 +216,17 @@ export class Recorder {
           this.actualChannels = channels.length
         }
         this.chunks.push(channels)
-        if (this.opts.onPeak) {
-          let peak = 0
-          for (const channel of channels) {
-            for (let i = 0; i < channel.length; i++) {
-              const v = channel[i]!
-              const a = v < 0 ? -v : v
-              if (a > peak) peak = a
-            }
-          }
-          if (peak > this.pendingPeak) this.pendingPeak = peak
-          const now = this.ctx?.currentTime ?? 0
-          if (now - this.lastPeakEmitAt >= 0.04) {
-            this.opts.onPeak(Math.min(1, this.pendingPeak))
-            this.pendingPeak = 0
-            this.lastPeakEmitAt = now
-          }
+        if (this.blockGate && channels.length > 0) {
+          const block = this.blockGate.push(channels)
+          if (block) this.opts.onBlock?.(block.elapsedSec, block.peak)
         }
       }
     }
     this.source.connect(this.node)
     this.startedAt = this.ctx.currentTime
-    this.pendingPeak = 0
-    this.lastPeakEmitAt = this.startedAt
+    this.blockGate = this.opts.onBlock
+      ? createRecordingPreviewBlockGate(this.sampleRate)
+      : null
     this.capturing = true
     if (this.opts.onTick) {
       this.tickTimer = window.setInterval(() => {
@@ -183,6 +248,7 @@ export class Recorder {
 
   /** 停止并组装 AudioBuffer（不关闭 ctx，方便下一次录音复用）。 */
   async stop(): Promise<AudioBuffer | null> {
+    this.disableMonitor()
     if (!this.node || !this.ctx || !this.capturing) return null
     this.capturing = false
     if (this.tickTimer !== null) {
@@ -191,14 +257,20 @@ export class Recorder {
     }
     this.source?.disconnect()
     this.node.port.onmessage = null
+    this.blockGate = null
 
     const totalLength = this.chunks.reduce((acc, c) => acc + (c[0]?.length ?? 0), 0)
-    const outChannels = Math.max(1, Math.min(2, this.actualChannels || this.channelCount))
+    const mapping = resolveRecordingChannelMap(
+      normalizeAudioInputChannelMap(this.opts.channelMap),
+      this.actualChannels || this.channelCount,
+    )
+    const outChannels = mapping.outputChannels
     const buffer = this.ctx.createBuffer(outChannels, Math.max(1, totalLength), this.sampleRate)
     let offset = 0
     for (const c of this.chunks) {
       for (let ch = 0; ch < outChannels; ch++) {
-        const data = c[ch]
+        const sourceIndex = mapping.sources[ch] ?? 0
+        const data = c[sourceIndex]
         if (data && data.length > 0) {
           buffer.copyToChannel(data, ch, offset)
         }
@@ -218,7 +290,7 @@ export class Recorder {
         this.node.disconnect()
         this.node.port.close()
       } catch {
-        /* */
+        /* 清理/释放阶段忽略：资源可能已关闭或断开，避免中断后续清理 */
       }
       this.node = null
     }

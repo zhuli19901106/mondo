@@ -154,7 +154,7 @@ async function runChat(
     try {
       reader.releaseLock()
     } catch {
-      /* */
+      /* 清理/释放阶段忽略：资源可能已关闭或断开，避免中断后续清理 */
     }
   }
 

@@ -5,6 +5,8 @@ import { useMemo, useState } from 'react'
 import { isAudioClip, type AudioClip } from '../../audio/Clip'
 import { getAudioEngine } from '../../audio/AudioEngine'
 import { useProjectStore } from '../../state/projectStore'
+import { useEscapeKey } from '../useEscapeKey'
+import { useModalFocus } from '../useModalFocus'
 import type { ScoreDocument } from '../../score/model'
 import {
   analyzeScoreFollowingAudioBuffer,
@@ -224,6 +226,8 @@ export function ScoreFollowDialog({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [result, setResult] = useState<ScoreFollowResult | null>(null)
+  useEscapeKey(true, onClose)
+  useModalFocus(true)
 
   const run = async () => {
     if (busy || !selectedClip) return

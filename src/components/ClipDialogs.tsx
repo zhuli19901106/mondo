@@ -4,6 +4,8 @@ import { useEffect, useState } from 'react'
 import { useProjectStore } from '../state/projectStore'
 import { TrackColorSwatches } from './TrackHeader'
 import { isAudioClip } from '../audio/Clip'
+import { useEscapeKey } from './useEscapeKey'
+import { useModalFocus } from './useModalFocus'
 
 export function ClipRenameDialog() {
   const [open, setOpen] = useState(false)
@@ -18,6 +20,8 @@ export function ClipRenameDialog() {
     window.addEventListener('mondo:openClipRename', onOpen)
     return () => window.removeEventListener('mondo:openClipRename', onOpen)
   }, [])
+  useEscapeKey(open, () => setOpen(false))
+  useModalFocus(open)
   if (!open) return null
   const ok = () => {
     const id = useProjectStore.getState().currentClipId
@@ -51,6 +55,8 @@ export function ClipColorDialog() {
     window.addEventListener('mondo:openClipColor', onOpen)
     return () => window.removeEventListener('mondo:openClipColor', onOpen)
   }, [])
+  useEscapeKey(open, () => setOpen(false))
+  useModalFocus(open)
   if (!open) return null
   const ok = () => {
     const id = useProjectStore.getState().currentClipId
@@ -94,6 +100,8 @@ export function ClipGainDialog() {
     window.addEventListener('mondo:openClipGain', onOpen)
     return () => window.removeEventListener('mondo:openClipGain', onOpen)
   }, [])
+  useEscapeKey(open, () => setOpen(false))
+  useModalFocus(open)
   if (!open) return null
   const ok = () => {
     const id = useProjectStore.getState().currentClipId
@@ -136,6 +144,8 @@ export function ClipPropertiesDialog() {
     window.addEventListener('mondo:openClipProperties', onOpen)
     return () => window.removeEventListener('mondo:openClipProperties', onOpen)
   }, [])
+  useEscapeKey(open, () => setOpen(false))
+  useModalFocus(open)
   if (!open) return null
   const ok = () => {
     const id = useProjectStore.getState().currentClipId
@@ -181,6 +191,8 @@ export function TrackRenameDialog() {
     window.addEventListener('mondo:openRenameTrack', onOpen)
     return () => window.removeEventListener('mondo:openRenameTrack', onOpen)
   }, [])
+  useEscapeKey(open, () => setOpen(false))
+  useModalFocus(open)
   if (!open) return null
   const ok = () => {
     const t = useProjectStore.getState().project.tracks[0]
