@@ -248,10 +248,17 @@ const tools: MondoTool[] = [
         const s = useProjectStore.getState()
         const track = s.addTrackWithClip(name, filePath, buffer.duration)
         const clip = useProjectStore.getState().project.clips.find((c) => c.trackId === track.id)
-        if (clip) s.attachBufferToClip(clip.id, buffer)
+        const attached = clip ? s.attachBufferToClip(clip.id, buffer) : null
         const start = num(args.startTime)
         if (clip && start !== undefined) s.moveClip(clip.id, Math.max(0, start))
-        return { ok: true, trackId: track.id, clipId: clip?.id, duration: buffer.duration }
+        return {
+          ok: true,
+          trackId: track.id,
+          clipId: clip?.id,
+          mediaId: attached?.mediaId,
+          reusedMedia: attached?.reused === true,
+          duration: buffer.duration,
+        }
       } catch (err) {
         return fail(`导入音频失败：${err instanceof Error ? err.message : String(err)}`)
       }

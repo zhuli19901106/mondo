@@ -141,8 +141,13 @@ export function registerFileCommands(): void {
     label: 'Save',
     shortcut: 'Ctrl+S',
     run: async () => {
-      const result = await useProjectStore.getState().saveProject()
-      if (result.ok) notifySuccess('工程已保存', result.dirPath ?? undefined)
+      try {
+        const result = await useProjectStore.getState().saveProject()
+        if (result.ok) notifySuccess('工程已保存', result.dirPath ?? undefined)
+        else if (result.error) notifyError('保存工程失败', result.error)
+      } catch (e) {
+        notifyError('保存工程失败', formatErrorMessage(e))
+      }
     },
   })
 
@@ -151,10 +156,30 @@ export function registerFileCommands(): void {
     label: 'Save As...',
     shortcut: 'Ctrl+Shift+S',
     run: async () => {
-      const dir = await window.mondo.pickProjectDirectory('save')
-      if (!dir) return
-      const result = await useProjectStore.getState().saveProject(dir)
-      if (result.ok) notifySuccess('工程已保存', result.dirPath ?? undefined)
+      try {
+        const dir = await window.mondo.pickProjectDirectory('save')
+        if (!dir) return
+        const current = useProjectStore.getState().projectPath
+        const norm = (p: string) => p.replace(/[\\/]+$/, '').toLowerCase()
+        if (!current || norm(dir) !== norm(current)) {
+          const occupied = await window.mondo.projectHasProject(dir)
+          if (occupied) {
+            const ok = await requestConfirm({
+              title: '覆盖已有工程',
+              message: '目标目录已经包含 project.json，另存会覆盖其中的工程文件。',
+              detail: dir,
+              confirmLabel: '覆盖保存',
+              danger: true,
+            })
+            if (!ok) return
+          }
+        }
+        const result = await useProjectStore.getState().saveProject(dir)
+        if (result.ok) notifySuccess('工程已另存为', result.dirPath ?? undefined)
+        else if (result.error) notifyError('另存工程失败', result.error)
+      } catch (e) {
+        notifyError('另存工程失败', formatErrorMessage(e))
+      }
     },
   })
 
@@ -162,17 +187,38 @@ export function registerFileCommands(): void {
     id: CMD.FILE_REVERT,
     label: 'Revert',
     enabled: () => useProjectStore.getState().projectPath !== null,
+    disabledReason: () => '当前工程尚未保存到磁盘',
     run: async () => {
-      const path = useProjectStore.getState().projectPath
+      const state = useProjectStore.getState()
+      const path = state.projectPath
       if (!path) return
-      const ok = await requestConfirm({
-        title: '恢复已保存版本',
-        message: 'Revert 会丢失当前所有未保存改动，确定吗？',
-        confirmLabel: '恢复',
-        danger: true,
-      })
-      if (!ok) return
-      await useProjectStore.getState().loadProject(path)
+      if (state.isDirty) {
+        const ok = await requestConfirm({
+          title: '恢复已保存版本',
+          message: 'Revert 会丢失当前所有未保存改动，确定吗？',
+          detail: `将重新载入：${path}`,
+          confirmLabel: '恢复',
+          danger: true,
+        })
+        if (!ok) return
+      }
+      const ok = await useProjectStore.getState().loadProject(path)
+      if (ok) {
+        await window.mondo.clearRecovery()
+        notifySuccess('已恢复到磁盘上的保存版本', path)
+      }
+    },
+  })
+
+  commandBus.register({
+    id: CMD.FILE_RELINK_MISSING_MEDIA,
+    label: 'Relink Missing Media...',
+    description: '列出当前工程缺失的音频媒体，并选择替换音频文件重新链接到引用片段',
+    keywords: ['relink', 'missing', 'media', '重链', '缺失', '媒体', '音频'],
+    enabled: () => useProjectStore.getState().missingMedia.length > 0,
+    disabledReason: () => '当前工程没有缺失媒体',
+    run: () => {
+      window.dispatchEvent(new CustomEvent('mondo:openMissingMedia'))
     },
   })
 
@@ -185,7 +231,7 @@ export function registerFileCommands(): void {
       const buf = await window.mondo.readFile(meta.filePath)
       const engine = getAudioEngine()
       const audioBuf = await engine.loadWav(buf, meta.filePath, meta.fileName)
-      await transactionService.runAtomic(
+      const run = await transactionService.runAtomic(
         {
           label: '导入音频',
           source: 'manual',
@@ -199,10 +245,18 @@ export function registerFileCommands(): void {
           const clip = useProjectStore
             .getState()
             .project.clips.find((c) => c.trackId === track.id && c.name === meta.fileName)
-          if (clip) useProjectStore.getState().attachBufferToClip(clip.id, audioBuf)
+          return clip ? useProjectStore.getState().attachBufferToClip(clip.id, audioBuf) : null
         },
       )
-      notifySuccess('已导入音频', meta.fileName)
+      const attached = run.result
+      notifySuccess(
+        '已导入音频',
+        attached?.reused
+          ? `${meta.fileName} · 复用已有媒体 ${attached.mediaId}`
+          : attached
+            ? `${meta.fileName} · 媒体 ${attached.mediaId}`
+            : meta.fileName,
+      )
     },
   })
 
@@ -294,6 +348,18 @@ export function registerFileCommands(): void {
       if (!target) return
       await window.mondo.writeFile(target, wav)
       notifySuccess('已导出选区 WAV', target)
+    },
+  })
+
+  commandBus.register({
+    id: CMD.FILE_EXPORT_AUDIO,
+    label: 'Export Audio...',
+    description: '打开音频导出对话框：选择整个会话/时间选区/所选轨道/所选片段、WAV/MP3 与分轨',
+    keywords: ['export', 'audio', 'wav', 'mp3', 'stems', '导出', '音频', '分轨', '选区'],
+    enabled: () => useProjectStore.getState().project.clips.length > 0,
+    disabledReason: () => '当前工程为空，无可导出的内容',
+    run: () => {
+      window.dispatchEvent(new CustomEvent('mondo:openExportAudio'))
     },
   })
 

@@ -28,6 +28,13 @@ import {
   type LatencyCalibration,
 } from '../audio/audioHardwareOptions'
 import { useAudioHardwareStore } from '../state/audioHardwareStore'
+import {
+  DEFAULT_AUTO_RECOVERY_INTERVAL_MS,
+  MAX_AUTO_RECOVERY_INTERVAL_MS,
+  MIN_AUTO_RECOVERY_INTERVAL_MS,
+  normalizeAutoRecoveryEnabled,
+  normalizeAutoRecoveryIntervalMs,
+} from '../project/recoveryOptions'
 import { useEscapeKey } from './useEscapeKey'
 import { useModalFocus } from './useModalFocus'
 
@@ -77,6 +84,7 @@ export function PreferencesDialog() {
   const [hwMessage, setHwMessage] = useState<string | null>(null)
   const [hwTesting, setHwTesting] = useState(false)
   const [hwChecks, setHwChecks] = useState<HardwareCheckItem[] | null>(null)
+  const [recentMissing, setRecentMissing] = useState<Record<string, boolean>>({})
   const inputDevices = useAudioInputDevices()
   const hwPrefs = useAudioHardwareStore()
   const clearRecentProjects = useProjectStore((s) => s.clearRecentProjects)
@@ -128,6 +136,25 @@ export function PreferencesDialog() {
       }
     }
   }, [open, category])
+
+  useEffect(() => {
+    if (!open || category !== 'storage' || !state) return
+    let cancelled = false
+    void Promise.all(
+      state.recent.map(async (entry) => ({
+        path: entry.path,
+        exists: await window.mondo.projectDirExists(entry.path),
+      })),
+    ).then((results) => {
+      if (cancelled) return
+      const next: Record<string, boolean> = {}
+      for (const item of results) next[item.path] = item.exists
+      setRecentMissing(next)
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [open, category, state])
 
   useEscapeKey(open, () => setOpen(false))
   useModalFocus(open, modalRef)
@@ -357,6 +384,47 @@ export function PreferencesDialog() {
     setState(updated)
   }
 
+  const toggleAutoRecovery = async () => {
+    if (!state) return
+    const enabled = !(state.settings.autoRecoveryEnabled ?? true)
+    const updated = await window.mondo.setUserSettings({ autoRecoveryEnabled: enabled })
+    setState(updated)
+    window.dispatchEvent(
+      new CustomEvent('mondo:recoveryPrefsChanged', {
+        detail: {
+          enabled,
+          intervalMs: normalizeAutoRecoveryIntervalMs(updated.settings.autoRecoveryIntervalMs),
+        },
+      }),
+    )
+  }
+
+  const changeRecoveryInterval = async (raw: string) => {
+    if (!state) return
+    const intervalMs = normalizeAutoRecoveryIntervalMs(Number(raw))
+    const updated = await window.mondo.setUserSettings({ autoRecoveryIntervalMs: intervalMs })
+    setState(updated)
+    window.dispatchEvent(
+      new CustomEvent('mondo:recoveryPrefsChanged', {
+        detail: {
+          enabled: normalizeAutoRecoveryEnabled(updated.settings.autoRecoveryEnabled),
+          intervalMs,
+        },
+      }),
+    )
+  }
+
+  const handleOpenRecent = async (path: string) => {
+    setOpen(false)
+    await useProjectStore.getState().loadProject(path)
+  }
+
+  const handleRemoveRecent = async (path: string) => {
+    await useProjectStore.getState().removeRecentProject(path)
+    const updated = await window.mondo.getUserState()
+    setState(updated)
+  }
+
   const openAssistantSettings = () => {
     const assistant = useAssistantStore.getState()
     assistant.setOpen(true)
@@ -402,6 +470,34 @@ export function PreferencesDialog() {
                 </label>
                 <p className="pref-hint">
                   关闭后，Mondo 启动时保持空工程；最近工程仍然可以从「文件 → 最近打开」中打开。
+                </p>
+                <div className="pref-section-title">崩溃恢复快照</div>
+                <label className="pref-check">
+                  <input
+                    type="checkbox"
+                    data-pref-auto-recovery
+                    checked={state?.settings.autoRecoveryEnabled ?? true}
+                    disabled={!state}
+                    onChange={() => void toggleAutoRecovery()}
+                  />
+                  <span>启用崩溃恢复快照（未保存改动自动写入应用级恢复目录）</span>
+                </label>
+                <label>
+                  恢复快照防抖间隔（ms，{MIN_AUTO_RECOVERY_INTERVAL_MS}..
+                  {MAX_AUTO_RECOVERY_INTERVAL_MS}）
+                  <input
+                    type="number"
+                    data-pref-recovery-interval
+                    min={MIN_AUTO_RECOVERY_INTERVAL_MS}
+                    max={MAX_AUTO_RECOVERY_INTERVAL_MS}
+                    step={100}
+                    value={state?.settings.autoRecoveryIntervalMs ?? DEFAULT_AUTO_RECOVERY_INTERVAL_MS}
+                    disabled={!state || !(state.settings.autoRecoveryEnabled ?? true)}
+                    onChange={(e) => void changeRecoveryInterval(e.target.value)}
+                  />
+                </label>
+                <p className="pref-hint">
+                  快照保存在用户数据目录的 recovery 目录（不写入目标工程目录）；异常退出重启后可恢复为未保存工程，正常退出/成功保存/丢弃后自动清理。
                 </p>
               </>
             )}
@@ -683,12 +779,53 @@ export function PreferencesDialog() {
                     打开配置目录
                   </button>
                   <button
+                    data-pref-clear-recent
                     onClick={() => void handleClearRecent()}
                     disabled={(state?.recent.length ?? 0) === 0}
                   >
                     清空最近工程（{state?.recent.length ?? 0}）
                   </button>
                 </div>
+                {state && state.recent.length === 0 && (
+                  <p className="pref-hint" data-pref-recent-empty>
+                    暂无最近工程。
+                  </p>
+                )}
+                {state && state.recent.length > 0 && (
+                  <ul className="pref-recent-list" data-pref-recent-list>
+                    {state.recent.map((entry) => {
+                      const missing = recentMissing[entry.path] === false
+                      return (
+                        <li className="pref-recent-row" key={entry.path} data-pref-recent={entry.path}>
+                          <div>
+                            <strong>{entry.name}</strong>
+                            <span className="pref-hint">
+                              {' '}
+                              {entry.path}
+                              {entry.openedAt
+                                ? ` · ${new Date(entry.openedAt).toLocaleString()}`
+                                : ''}
+                              {missing ? ' · 目录缺失' : ''}
+                            </span>
+                          </div>
+                          <button
+                            data-pref-recent-open={entry.path}
+                            disabled={missing}
+                            onClick={() => void handleOpenRecent(entry.path)}
+                          >
+                            打开
+                          </button>
+                          <button
+                            data-pref-recent-remove={entry.path}
+                            onClick={() => void handleRemoveRecent(entry.path)}
+                          >
+                            移除
+                          </button>
+                        </li>
+                      )
+                    })}
+                  </ul>
+                )}
               </>
             )}
 

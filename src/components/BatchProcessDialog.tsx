@@ -10,6 +10,8 @@ import {
   type BatchJobStatus,
 } from '../audio/batchProcess'
 import { MAX_TIME_STRETCH, MAX_TIME_TRANSFORM_SEMITONES, MIN_TIME_STRETCH, MIN_TIME_TRANSFORM_SEMITONES } from '../audio/timeTransform'
+import { applyProcessChain } from '../audio/processChain'
+import { listProcessTemplates, useProcessTemplateStore } from '../state/processTemplateStore'
 import { useNotificationStore } from '../state/notificationStore'
 import { useEscapeKey } from './useEscapeKey'
 import { useModalFocus } from './useModalFocus'
@@ -33,7 +35,7 @@ const STATUS_LABELS: Record<BatchJobStatus, string> = {
   cancelled: '已取消',
 }
 
-// R0-BO：批量音频文件处理面板（变速变调 + 可选峰值标准化；队列顺序执行、失败报告、取消剩余、输出到指定目录）。
+// R0-BO / R0-BS：批量音频文件处理面板（自定义变速变调 + 可选峰值标准化，或加载 Process 处理链模板；队列顺序执行、失败报告、取消剩余、输出到指定目录）。
 export function BatchProcessDialog() {
   const [open, setOpen] = useState(false)
   const [jobs, setJobs] = useState<BatchJob[]>([])
@@ -41,6 +43,7 @@ export function BatchProcessDialog() {
   const [semitones, setSemitones] = useState('0')
   const [stretch, setStretch] = useState('1')
   const [normalize, setNormalize] = useState(false)
+  const [templateId, setTemplateId] = useState('custom')
   const [suffix, setSuffix] = useState('_processed')
   const [running, setRunning] = useState(false)
   const [cancelRequested, setCancelRequested] = useState(false)
@@ -48,6 +51,8 @@ export function BatchProcessDialog() {
   const cancelRef = useRef(false)
   const jobSeq = useRef(0)
   const modalRef = useRef<HTMLDivElement>(null)
+  const userTemplates = useProcessTemplateStore((state) => state.userTemplates)
+  const templates = listProcessTemplates(userTemplates)
 
   useEffect(() => {
     const onOpen = () => {
@@ -56,6 +61,7 @@ export function BatchProcessDialog() {
       setSemitones('0')
       setStretch('1')
       setNormalize(false)
+      setTemplateId('custom')
       setSuffix('_processed')
       setRunning(false)
       setCancelRequested(false)
@@ -74,7 +80,10 @@ export function BatchProcessDialog() {
   if (!open) return null
 
   const summary = summarizeBatchJobs(jobs)
+  const selectedTemplate =
+    templateId === 'custom' ? undefined : templates.find((tpl) => tpl.id === templateId)
   const changed =
+    Boolean(selectedTemplate) ||
     Math.abs(normalizeBatchOptions({
       semitones: Number(semitones),
       stretch: Number(stretch),
@@ -125,6 +134,11 @@ export function BatchProcessDialog() {
       stretch: Number(stretch),
       normalize,
     })
+    const templatesNow = listProcessTemplates(useProcessTemplateStore.getState().userTemplates)
+    const activeTemplate =
+      templateId === 'custom'
+        ? undefined
+        : templatesNow.find((tpl) => tpl.id === templateId)
     let currentJobs = startJobs
     const updateJob = (id: string, patch: Partial<BatchJob>) => {
       currentJobs = currentJobs.map((job) => (job.id === id ? { ...job, ...patch } : job))
@@ -151,13 +165,16 @@ export function BatchProcessDialog() {
         for (let c = 0; c < inputBuffer.numberOfChannels; c++) {
           channels.push(inputBuffer.getChannelData(c))
         }
-        const processed = applyBatchProcessing(channels, opts)
+        const processed = activeTemplate
+          ? applyProcessChain(channels, activeTemplate.steps)
+          : applyBatchProcessing(channels, opts)
+        const outputChannels = Math.max(1, processed.length)
         const outputBuffer = engine.ensureContext().createBuffer(
-          inputBuffer.numberOfChannels,
+          outputChannels,
           Math.max(1, processed[0]?.length ?? 1),
           inputBuffer.sampleRate,
         )
-        for (let c = 0; c < inputBuffer.numberOfChannels; c++) {
+        for (let c = 0; c < outputChannels; c++) {
           if (processed[c]) outputBuffer.copyToChannel(processed[c]!, c)
         }
         const outputPath = buildUniqueBatchOutputPath(outputDir, job.name, suffix, usedPaths)
@@ -241,6 +258,28 @@ export function BatchProcessDialog() {
         </p>
         <div className="batch-process-options">
           <label>
+            处理模板
+            <select
+              data-batch-template-select
+              value={templateId}
+              disabled={running}
+              onChange={(e) => setTemplateId(e.target.value)}
+            >
+              <option value="custom">自定义（下方选项）</option>
+              {templates.map((tpl) => (
+                <option key={tpl.id} value={tpl.id}>
+                  {tpl.builtin ? '预设 · ' : '用户 · '}
+                  {tpl.name}
+                </option>
+              ))}
+            </select>
+          </label>
+          {selectedTemplate && (
+            <p className="pref-hint" data-batch-template-summary>
+              已选模板：{selectedTemplate.name}（{selectedTemplate.steps.length} 步）
+            </p>
+          )}
+          <label>
             变调（半音 {MIN_TIME_TRANSFORM_SEMITONES}..{MAX_TIME_TRANSFORM_SEMITONES}）
             <input
               data-batch-semitones
@@ -249,7 +288,7 @@ export function BatchProcessDialog() {
               min={MIN_TIME_TRANSFORM_SEMITONES}
               max={MAX_TIME_TRANSFORM_SEMITONES}
               value={semitones}
-              disabled={running}
+              disabled={running || Boolean(selectedTemplate)}
               onChange={(e) => setSemitones(e.target.value)}
             />
           </label>
@@ -262,7 +301,7 @@ export function BatchProcessDialog() {
               min={MIN_TIME_STRETCH}
               max={MAX_TIME_STRETCH}
               value={stretch}
-              disabled={running}
+              disabled={running || Boolean(selectedTemplate)}
               onChange={(e) => setStretch(e.target.value)}
             />
           </label>
@@ -281,7 +320,7 @@ export function BatchProcessDialog() {
               data-batch-normalize
               type="checkbox"
               checked={normalize}
-              disabled={running}
+              disabled={running || Boolean(selectedTemplate)}
               onChange={(e) => setNormalize(e.target.checked)}
             />
             <span>峰值标准化到 -1 dBFS</span>

@@ -3,7 +3,15 @@
 // 运行：pnpm test:e2e（会先 pnpm build）。
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { join } from 'node:path'
 import { createTestEnv, launchMondo, waitFor } from './helpers/mondo-app.mjs'
 import {
@@ -74,6 +82,87 @@ function jsonReady(filePath) {
   try {
     JSON.parse(readFileSync(filePath, 'utf8'))
     return true
+  } catch {
+    return false
+  }
+}
+
+/** 通过命令面板执行真实命令（先失焦避免快捷键被输入框吞掉）。 */
+async function paletteRun(page, query) {
+  await page.evaluate(() => {
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
+  })
+  await page.keyboard.press('Control+Shift+P')
+  await page.waitForSelector('[data-command-palette]')
+  const input = page.locator('[data-command-palette-input]')
+  await input.fill(query)
+  await page.waitForTimeout(120)
+  await input.press('Enter')
+}
+
+/** 读取完整 PCM WAV 头（支持 16/24-bit），未写完/损坏则抛错。 */
+function readPcmWav(filePath) {
+  const buf = readFileSync(filePath)
+  if (buf.length < 44 || buf.toString('ascii', 0, 4) !== 'RIFF') {
+    throw new Error('not a complete RIFF WAV')
+  }
+  let offset = 12
+  let channels = 0
+  let sampleRate = 0
+  let bits = 0
+  let dataOffset = -1
+  let dataSize = 0
+  while (offset + 8 <= buf.length) {
+    const id = buf.toString('ascii', offset, offset + 4)
+    const size = buf.readUInt32LE(offset + 4)
+    const start = offset + 8
+    if (id === 'fmt ') {
+      channels = buf.readUInt16LE(start + 2)
+      sampleRate = buf.readUInt32LE(start + 4)
+      bits = buf.readUInt16LE(start + 14)
+    } else if (id === 'data') {
+      dataOffset = start
+      dataSize = size
+      break
+    }
+    offset = start + size + (size % 2)
+  }
+  if (dataOffset < 0 || buf.length < dataOffset + dataSize) {
+    throw new Error('WAV data chunk incomplete')
+  }
+  const bytesPerSample = bits / 8
+  const frames = Math.floor(dataSize / (channels * bytesPerSample))
+  let peak = 0
+  if (bits === 24) {
+    for (let i = 0; i < dataSize; i += 3) {
+      let v = buf[dataOffset + i] | (buf[dataOffset + i + 1] << 8) | (buf[dataOffset + i + 2] << 16)
+      if (v & 0x800000) v -= 0x1000000
+      const a = Math.abs(v) / 0x800000
+      if (a > peak) peak = a
+    }
+  } else if (bits === 16) {
+    for (let i = 0; i < dataSize; i += 2) {
+      const a = Math.abs(buf.readInt16LE(dataOffset + i) / 0x8000)
+      if (a > peak) peak = a
+    }
+  }
+  return {
+    channels,
+    sampleRate,
+    bits,
+    dataSize,
+    durationSec: frames / sampleRate,
+    peak,
+    size: buf.length,
+  }
+}
+
+function isMp3File(filePath) {
+  try {
+    const buf = readFileSync(filePath)
+    if (buf.length < 1000) return false
+    if (buf.toString('ascii', 0, 3) === 'ID3') return true
+    return buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0
   } catch {
     return false
   }
@@ -396,7 +485,7 @@ test('golden WAV：MIDI 片段真实渲染为音频轨 → 单步撤销/重做 �
     const projectJson = join(env.project, 'project.json')
     await waitFor(() => jsonReady(projectJson), 15000, 'rendered project.json saved')
     const persisted = JSON.parse(readFileSync(projectJson, 'utf8'))
-    assert.equal(persisted.version, 10)
+    assert.equal(persisted.version, 11)
     const audioTrack = persisted.tracks.find((track) => track.kind === 'audio')
     assert.ok(audioTrack, 'rendered project should contain new audio track')
     const audioClip = audioTrack.clips[0]
@@ -1492,7 +1581,7 @@ test('golden WAV：采样器工程真实打开/编辑器换源与 Root note → 
       'saved sampler project',
     )
     const saved = JSON.parse(readFileSync(projectJsonPath, 'utf8'))
-    assert.equal(saved.version, 10)
+    assert.equal(saved.version, 11)
     const savedSampler = saved.tracks.find((t) => t.id === 't_sampler').sampler
     assert.equal(savedSampler.sampleName, 'Tone B 880')
     assert.equal(savedSampler.rootNote, 72)
@@ -1813,7 +1902,7 @@ test('golden WAV：真实 .sf2 载入/Program 切换/生成器 pan/attenuation/p
       'saved SF2 project',
     )
     const saved = JSON.parse(readFileSync(projectJsonPath, 'utf8'))
-    assert.equal(saved.version, 10)
+    assert.equal(saved.version, 11)
     const savedInstrument = saved.tracks.find((t) => t.id === 't_sf2').instrument
     assert.equal(savedInstrument.source, 'file:golden.sf2')
     assert.equal(savedInstrument.program, 2)
@@ -2292,7 +2381,16 @@ test('golden WAV：EffectRegistry 离线 Process 片段（试听预览 → 增�
     const options = await page
       .locator('[data-process-select] option')
       .evaluateAll((els) => els.map((el) => el.getAttribute('value')))
-    assert.deepEqual(options, ['process:gain', 'process:peakNormalize', 'process:timeStretch'])
+    assert.deepEqual(options, [
+      'process:channelConvert',
+      'process:dcOffset',
+      'process:fade',
+      'process:gain',
+      'process:peakNormalize',
+      'process:reverse',
+      'process:rmsNormalize',
+      'process:timeStretch',
+    ])
     assert.equal(await page.locator('[data-process-apply]').isDisabled(), true)
     assert.match(await page.locator('[data-process-description]').innerText(), /作用域：clip/)
 
@@ -2368,6 +2466,1388 @@ test('golden WAV：EffectRegistry 离线 Process 片段（试听预览 → 增�
     assert.match(await page.locator('[data-process-param-display="semitones"]').innerText(), /\+12\.0 半音/)
     await page.keyboard.press('Escape')
     await page.waitForFunction(() => !document.querySelector('[data-audio-process-dialog]'))
+
+    assert.deepEqual(runtimeErrors(mondo), [])
+  })
+})
+
+test('golden WAV：Process 多步链模板（-6dB→峰值标准化）+ 用户模板保存/重载/删除（R0-BS）', async () => {
+  await withMondo(async (mondo, env) => {
+    const { page, app } = mondo
+    const sourcePath = join(env.base, 'process-chain-source.wav')
+    writeToneWav(sourcePath, { freq: 440, seconds: 1.0, sampleRate: 48000, amplitude: 0.25 })
+    await mondo.setOpenDialogPath(sourcePath)
+    await page.keyboard.press('Control+Shift+P')
+    await page.waitForSelector('[data-command-palette]')
+    const paletteInput = page.locator('[data-command-palette-input]')
+    await paletteInput.fill('importAudio')
+    await page.waitForTimeout(120)
+    await paletteInput.press('Enter')
+    await page.waitForSelector('.clip-block:not(.midi-clip-block)', { timeout: 15000 })
+    await page.waitForSelector('.track-header-v2', { timeout: 10000 })
+    await page.locator('.clip-block:not(.midi-clip-block)').first().click()
+    await page.waitForTimeout(120)
+
+    async function bounceTo(filePath) {
+      await mondo.setSaveDialogPath(filePath)
+      await page.evaluate(() => {
+        if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
+      })
+      await page.keyboard.press('Control+Shift+M')
+      await waitFor(() => wavReady(filePath), 25000, `chain bounce written: ${filePath}`)
+      return analyzeWav(filePath)
+    }
+    async function openProcessDialog() {
+      await page.evaluate(() => {
+        if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
+      })
+      await page.keyboard.press('Control+Shift+P')
+      await page.waitForSelector('[data-command-palette]')
+      await paletteInput.fill('processAudio')
+      await page.waitForTimeout(120)
+      await paletteInput.press('Enter')
+      await page.waitForSelector('[data-audio-process-dialog]', { timeout: 5000 })
+    }
+    function readStoredTemplates() {
+      return page.evaluate(() => {
+        const raw = localStorage.getItem('mondo.processTemplates.v1')
+        return raw ? JSON.parse(raw) : null
+      })
+    }
+
+    const baseline = await bounceTo(join(env.base, 'chain-baseline.wav'))
+    const dialog = page.locator('[data-audio-process-dialog]')
+
+    // 1) 选择内置模板 boostSafe：gain(-6) → peakNormalize(-1)
+    await openProcessDialog()
+    assert.equal(await dialog.getAttribute('data-process-chain-length'), '1')
+    const templateOptions = await page
+      .locator('[data-process-template-select] option')
+      .evaluateAll((els) => els.map((el) => el.getAttribute('value')))
+    assert.equal(templateOptions[0], 'custom')
+    assert.ok(templateOptions.includes('builtin:boostSafe'))
+    assert.ok(templateOptions.includes('builtin:cleanup'))
+
+    await page.locator('[data-process-template-select]').selectOption('builtin:boostSafe')
+    assert.equal(await dialog.getAttribute('data-process-chain-length'), '2')
+    assert.equal(await dialog.getAttribute('data-process-noop'), 'false')
+    const chainSummary = await page.locator('[data-process-chain-summary]').innerText()
+    assert.match(chainSummary, /增益（离线）/)
+    assert.match(chainSummary, /峰值标准化/)
+    assert.equal(
+      await page.locator('[data-process-step="0"] [data-process-param="gainDb"]').inputValue(),
+      '-6',
+    )
+    assert.equal(
+      await page.locator('[data-process-step="1"] [data-process-param="targetPeakDb"]').inputValue(),
+      '-1',
+    )
+
+    // 预览整链：最终峰值 -1 dBFS（说明顺序为先 -6dB 再标准化）
+    await page.locator('[data-process-preview]').click()
+    await page.waitForSelector('[data-process-preview-info]')
+    const previewText = await page.locator('[data-process-preview-info]').innerText()
+    assert.match(previewText, /时长 1\.00s/, `chain preview duration: ${previewText}`)
+    assert.match(previewText, /峰值 -1\.0 dBFS/, `chain preview peak: ${previewText}`)
+    await page.locator('[data-process-stop]').click()
+
+    // 2) 应用链：Bounce 峰值比基线 ≈ (10^(-1/20))/0.25 ≈ 3.564（若顺序相反约 1.786）
+    await page.locator('[data-process-apply]').click()
+    await page.waitForFunction(() => !document.querySelector('[data-audio-process-dialog]'), undefined, {
+      timeout: 10000,
+    })
+    const chained = await bounceTo(join(env.base, 'chain-boost-safe.wav'))
+    const baselinePeak = baseline.peak
+    const ratio = chained.peak / baseline.peak
+    const expectedRatio = Math.pow(10, -1 / 20) / 0.25
+    assert.ok(
+      Math.abs(ratio - expectedRatio) < 0.25,
+      `gain->normalize chain peak ratio ~${expectedRatio.toFixed(2)}: ${ratio}`,
+    )
+    assert.ok(Math.abs(chained.durationSec - 3.0) < 0.1, `chain duration: ${chained.durationSec}`)
+    assert.ok(Math.abs(chained.dominantFrequencyHz - 440) <= 6, `chain 440Hz: ${chained.dominantFrequencyHz}`)
+
+    // 3) Ctrl+Z 单步撤销恢复基线
+    await page.evaluate(() => {
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
+    })
+    await page.keyboard.press('Control+z')
+    await page.waitForTimeout(250)
+    const undone = await bounceTo(join(env.base, 'chain-undone.wav'))
+    assert.ok(
+      Math.abs(undone.peak - baseline.peak) < 0.02,
+      `chain undo restores peak: ${undone.peak} vs ${baseline.peak}`,
+    )
+
+    // 4) 自定义两步链保存为模板 → 关闭重开 → 选模板加载 → 删除模板（ConfirmDialog）
+    await openProcessDialog()
+    await page.locator('[data-process-step="0"] [data-process-select]').selectOption('process:gain')
+    await page.locator('[data-process-step="0"] [data-process-param="gainDb"]').fill('-12')
+    await page.locator('[data-process-add-step]').click()
+    await page.waitForSelector('[data-process-step="1"]')
+    await page
+      .locator('[data-process-step="1"] [data-process-step-select]')
+      .selectOption('process:peakNormalize')
+    assert.equal(await dialog.getAttribute('data-process-chain-length'), '2')
+    await page.locator('[data-process-template-name]').fill('我的两步链')
+    await page.locator('[data-process-template-save]').click()
+    await page.waitForSelector('[data-process-template-delete]')
+    const savedTemplateId = await page.locator('[data-process-template-select]').inputValue()
+    assert.match(savedTemplateId, /^u_/)
+    const stored = await readStoredTemplates()
+    assert.equal(stored.version, 1)
+    assert.equal(stored.templates.length, 1)
+    assert.equal(stored.templates[0].name, '我的两步链')
+    assert.deepEqual(stored.templates[0].steps, [
+      { processId: 'process:gain', params: { gainDb: -12 } },
+      { processId: 'process:peakNormalize', params: { targetPeakDb: -1 } },
+    ])
+
+    // 导出用户模板库 JSON（真实保存对话框）
+    const templateExportPath = join(env.base, 'mondo-process-templates.json')
+    await mondo.setSaveDialogPath(templateExportPath)
+    await page.locator('[data-process-template-export]').click()
+    await waitFor(() => jsonReady(templateExportPath), 10000, 'process template library exported')
+    const exportedLibrary = JSON.parse(readFileSync(templateExportPath, 'utf8'))
+    assert.equal(exportedLibrary.version, 1)
+    assert.equal(exportedLibrary.kind, 'mondo.process-templates')
+    assert.equal(exportedLibrary.templates.length, 1)
+    assert.equal(exportedLibrary.templates[0].name, '我的两步链')
+    assert.deepEqual(exportedLibrary.templates[0].steps, stored.templates[0].steps)
+
+    // 关闭重开：模板仍可从 localStorage 读取并加载
+    await page.locator('[data-process-cancel]').click()
+    await page.waitForFunction(() => !document.querySelector('[data-audio-process-dialog]'))
+    await openProcessDialog()
+    assert.equal(await dialog.getAttribute('data-process-id'), 'process:gain')
+    const reloadedOptions = await page
+      .locator('[data-process-template-select] option')
+      .evaluateAll((els) => els.map((el) => ({ value: el.getAttribute('value'), text: el.textContent ?? '' })))
+    const userOption = reloadedOptions.find((item) => item.value === savedTemplateId)
+    assert.ok(userOption, 'saved user template should be listed after reopen')
+    assert.match(userOption.text, /我的两步链/)
+    await page.locator('[data-process-template-select]').selectOption(savedTemplateId)
+    assert.equal(await dialog.getAttribute('data-process-chain-length'), '2')
+    assert.equal(
+      await page.locator('[data-process-step="0"] [data-process-param="gainDb"]').inputValue(),
+      '-12',
+    )
+
+    // 删除用户模板：走 ConfirmDialog，确认后 localStorage 清空，草稿步骤保留
+    await page.locator('[data-process-template-delete]').click()
+    await page.waitForSelector('[data-testid="confirm-dialog"]')
+    assert.match(await page.locator('[data-testid="confirm-dialog"]').innerText(), /我的两步链/)
+    await page.locator('[data-testid="confirm-dialog"] [data-confirm-ok]').click()
+    await page.waitForFunction(() => !document.querySelector('[data-testid="confirm-dialog"]'))
+    const afterDelete = await readStoredTemplates()
+    assert.equal(afterDelete.version, 1)
+    assert.equal(afterDelete.templates.length, 0)
+    assert.equal(await page.locator('[data-process-template-select]').inputValue(), 'custom')
+    assert.equal(await dialog.getAttribute('data-process-chain-length'), '2')
+
+    // 合并导入刚导出的模板库 JSON：预览计数 + ConfirmDialog 后恢复用户模板
+    await mondo.setOpenDialogPath(templateExportPath)
+    await page.locator('[data-process-template-import-merge]').click()
+    await page.waitForSelector('[data-testid="confirm-dialog"]')
+    const importPreviewText = await page.locator('[data-testid="confirm-dialog"]').innerText()
+    assert.match(importPreviewText, /合并导入处理模板库/)
+    assert.match(importPreviewText, /含 1 个模板、2 个步骤/)
+    assert.match(importPreviewText, /保留现有 0 个用户模板/)
+    await page.locator('[data-testid="confirm-dialog"] [data-confirm-ok]').click()
+    await page.waitForFunction(() => !document.querySelector('[data-testid="confirm-dialog"]'))
+    const importedStored = await readStoredTemplates()
+    assert.equal(importedStored.templates.length, 1)
+    assert.equal(importedStored.templates[0].name, '我的两步链')
+    const importedOptions = await page
+      .locator('[data-process-template-select] option')
+      .evaluateAll((els) => els.map((el) => el.getAttribute('value')))
+    assert.ok(importedOptions.includes(importedStored.templates[0].id))
+    await page.locator('[data-process-cancel]').click()
+    await page.waitForFunction(() => !document.querySelector('[data-audio-process-dialog]'))
+
+    // 5) Esc 关闭对话框不写工程（项目仍保持撤销后的基线峰值）
+    await openProcessDialog()
+    await page.locator('[data-process-template-select]').selectOption('builtin:cleanup')
+    await page.keyboard.press('Escape')
+    await page.waitForFunction(() => !document.querySelector('[data-audio-process-dialog]'))
+    const afterCancel = await bounceTo(join(env.base, 'chain-after-cancel.wav'))
+    assert.ok(
+      Math.abs(afterCancel.peak - baseline.peak) < 0.02,
+      `cancel must not modify project: ${afterCancel.peak} vs ${baseline.peak}`,
+    )
+
+    // 6) 批量处理面板复用 Process 模板（R0-BS）：选择 boostSafe 模板处理源 WAV
+    await page.evaluate(() => {
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
+    })
+    await page.keyboard.press('Control+Shift+P')
+    await page.waitForSelector('[data-command-palette]')
+    await paletteInput.fill('batchProcess')
+    await page.waitForTimeout(120)
+    await paletteInput.press('Enter')
+    await page.waitForSelector('[data-batch-add]', { timeout: 5000 })
+    await page.locator('[data-batch-template-select]').selectOption('builtin:boostSafe')
+    assert.match(
+      await page.locator('[data-batch-template-summary]').innerText(),
+      /增益/,
+    )
+    assert.equal(await page.locator('[data-batch-semitones]').isDisabled(), true)
+    const batchOutDir = join(env.base, 'chain-batch-out')
+    mkdirSync(batchOutDir, { recursive: true })
+    await app.evaluate(
+      ({ dialog }, files) => {
+        dialog.showOpenDialog = async () => ({ canceled: false, filePaths: files })
+      },
+      [sourcePath],
+    )
+    await page.locator('[data-batch-add]').click()
+    await page.waitForFunction(() => document.querySelectorAll('[data-batch-job]').length === 1)
+    await app.evaluate(
+      ({ dialog }, dir) => {
+        dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [dir] })
+      },
+      batchOutDir,
+    )
+    await page.locator('[data-batch-pick-dir]').click()
+    await page.waitForFunction(
+      (dir) => (document.querySelector('[data-batch-output-path]')?.textContent ?? '').includes(dir),
+      batchOutDir,
+    )
+    await page.locator('[data-batch-suffix]').fill('_tpl')
+    await page.locator('[data-batch-run]').click()
+    await page.waitForFunction(
+      () => {
+        const text = document.querySelector('[data-batch-summary]')?.textContent ?? ''
+        return /完成\s*1/.test(text) && !/处理中\s*[1-9]/.test(text) && !/待处理\s*[1-9]/.test(text)
+      },
+      undefined,
+      { timeout: 30000 },
+    )
+    const batchOutPath = join(batchOutDir, 'process-chain-source_tpl.wav')
+    assert.ok(existsSync(batchOutPath), `template batch output should exist: ${batchOutPath}`)
+    const batchWav = analyzeWav(batchOutPath)
+    assert.ok(batchWav.peak > 0.85 && batchWav.peak < 0.94, `batch template peak -1dBFS: ${batchWav.peak}`)
+    assert.ok(Math.abs(batchWav.dominantFrequencyHz - 440) <= 6, `batch template 440Hz: ${batchWav.dominantFrequencyHz}`)
+    assert.ok(Math.abs(batchWav.durationSec - 1.0) < 0.06, `batch template duration: ${batchWav.durationSec}`)
+    await page.locator('[data-batch-close]').click()
+    await page.waitForFunction(() => !document.querySelector('[data-batch-add]'))
+
+    assert.deepEqual(runtimeErrors(mondo), [])
+  })
+})
+
+test('golden WAV：Process 多片段/轨道作用域与收藏宏（拆分→全选→-6dB→单步撤销，R0-BU）', async () => {
+  await withMondo(async (mondo, env) => {
+    const { page, app } = mondo
+    const sourcePath = join(env.base, 'scope-favorites-source.wav')
+    writeToneWav(sourcePath, { freq: 440, seconds: 1.0, sampleRate: 48000, amplitude: 0.25 })
+    await mondo.setOpenDialogPath(sourcePath)
+    await page.keyboard.press('Control+Shift+P')
+    await page.waitForSelector('[data-command-palette]')
+    const paletteInput = page.locator('[data-command-palette-input]')
+    await paletteInput.fill('importAudio')
+    await page.waitForTimeout(120)
+    await paletteInput.press('Enter')
+    await page.waitForSelector('.clip-block:not(.midi-clip-block)', { timeout: 15000 })
+    await page.waitForSelector('.track-header-v2', { timeout: 10000 })
+
+    // 点击片段中心：选中并把播放头放到约 0.5s，再通过命令面板拆分
+    await page.locator('.clip-block:not(.midi-clip-block)').first().click()
+    await page.waitForTimeout(150)
+    async function runPaletteCommand(query) {
+      await page.evaluate(() => {
+        if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
+      })
+      await page.keyboard.press('Control+Shift+P')
+      await page.waitForSelector('[data-command-palette]')
+      await paletteInput.fill(query)
+      await page.waitForTimeout(120)
+      await paletteInput.press('Enter')
+    }
+    async function bounceTo(filePath) {
+      await mondo.setSaveDialogPath(filePath)
+      await page.evaluate(() => {
+        if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
+      })
+      await page.keyboard.press('Control+Shift+M')
+      await waitFor(() => wavReady(filePath), 25000, `scope bounce written: ${filePath}`)
+      return analyzeWav(filePath)
+    }
+
+    await runPaletteCommand('clip:splitAtPlayhead')
+    await page.waitForFunction(
+      () => document.querySelectorAll('.clip-block:not(.midi-clip-block)').length === 2,
+      undefined,
+      { timeout: 10000 },
+    )
+    await runPaletteCommand('edit:selectAll')
+    await page.waitForTimeout(120)
+
+    const baseline = await bounceTo(join(env.base, 'scope-baseline.wav'))
+    assert.ok(baseline.peak > 0.15 && baseline.peak < 0.21, `scope baseline peak: ${baseline.peak}`)
+    assert.ok(Math.abs(baseline.durationSec - 3.0) < 0.12, `scope baseline duration: ${baseline.durationSec}`)
+
+    // 打开 Process 对话框：默认 current=1；切 selected=2；点击收藏宏 gainMinus6
+    await runPaletteCommand('processAudio')
+    await page.waitForSelector('[data-audio-process-dialog]', { timeout: 5000 })
+    const dialog = page.locator('[data-audio-process-dialog]')
+    assert.match(await page.locator('[data-process-target-summary]').innerText(), /目标 1 个音频片段/)
+    await page.locator('[data-process-scope]').selectOption('selected')
+    assert.match(await page.locator('[data-process-target-summary]').innerText(), /目标 2 个音频片段/)
+    const macro = page.locator('[data-process-macro="builtin:gainMinus6"]')
+    assert.equal(await macro.count(), 1)
+    assert.match(await macro.innerText(), /增益 -6 dB/)
+    await macro.click()
+    assert.equal(await dialog.getAttribute('data-process-id'), 'process:gain')
+    assert.equal(await page.locator('[data-process-step="0"] [data-process-param="gainDb"]').inputValue(), '-6')
+    assert.equal(await page.locator('[data-process-apply]').isDisabled(), false)
+
+    await page.locator('[data-process-apply]').click()
+    await page.waitForFunction(() => !document.querySelector('[data-audio-process-dialog]'), undefined, {
+      timeout: 10000,
+    })
+    const processed = await bounceTo(join(env.base, 'scope-gain-selected.wav'))
+    const ratio = processed.peak / baseline.peak
+    assert.ok(
+      ratio > 0.44 && ratio < 0.57,
+      `both selected clips should be -6dB (ratio ~0.501, only one would be ~1): ${ratio}`,
+    )
+    assert.ok(Math.abs(processed.durationSec - 3.0) < 0.12, `selected duration: ${processed.durationSec}`)
+    assert.ok(Math.abs(processed.dominantFrequencyHz - 440) <= 8, `selected 440Hz: ${processed.dominantFrequencyHz}`)
+
+    // Ctrl+Z 单步撤销恢复两个片段（若未单事务更新则仅恢复一个片段）
+    await page.evaluate(() => {
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
+    })
+    await page.keyboard.press('Control+z')
+    await page.waitForTimeout(300)
+    const undone = await bounceTo(join(env.base, 'scope-gain-undone.wav'))
+    assert.ok(
+      Math.abs(undone.peak - baseline.peak) < 0.025,
+      `single undo should restore both clips: ${undone.peak} vs ${baseline.peak}`,
+    )
+
+    // 再开对话框：track 作用域目标 2、selected 目标 2、current 目标 1；Esc 不写工程
+    await runPaletteCommand('processAudio')
+    await page.waitForSelector('[data-audio-process-dialog]', { timeout: 5000 })
+    await page.locator('[data-process-scope]').selectOption('track')
+    assert.match(await page.locator('[data-process-target-summary]').innerText(), /目标 2 个音频片段/)
+    await page.locator('[data-process-scope]').selectOption('selected')
+    assert.match(await page.locator('[data-process-target-summary]').innerText(), /目标 2 个音频片段/)
+    await page.locator('[data-process-scope]').selectOption('current')
+    assert.match(await page.locator('[data-process-target-summary]').innerText(), /目标 1 个音频片段/)
+    await page.keyboard.press('Escape')
+    await page.waitForFunction(() => !document.querySelector('[data-audio-process-dialog]'))
+    const afterCancel = await bounceTo(join(env.base, 'scope-after-esc.wav'))
+    assert.ok(
+      Math.abs(afterCancel.peak - baseline.peak) < 0.025,
+      `Esc cancel should keep baseline: ${afterCancel.peak} vs ${baseline.peak}`,
+    )
+
+    assert.deepEqual(runtimeErrors(mondo), [])
+  })
+})
+
+test('缺失媒体重链：打开工程 warning → 重新链接缺失媒体 → Bounce 恢复 → 保存重开（R1-A）', async () => {
+  await withMondo(async (mondo, env) => {
+    const { page, app } = mondo
+    const originalPath = join(env.base, 'missing-original-220.wav')
+    const replacementPath = join(env.base, 'relinked-replacement-440.wav')
+    writeToneWav(originalPath, { freq: 220, seconds: 1.5, sampleRate: 48000, amplitude: 0.25 })
+    writeToneWav(replacementPath, { freq: 440, seconds: 1.5, sampleRate: 48000, amplitude: 0.25 })
+    await mondo.setOpenDialogPath(originalPath)
+    await page.keyboard.press('Control+Shift+P')
+    await page.waitForSelector('[data-command-palette]')
+    const paletteInput = page.locator('[data-command-palette-input]')
+    await paletteInput.fill('importAudio')
+    await page.waitForTimeout(120)
+    await paletteInput.press('Enter')
+    await page.waitForSelector('.clip-block:not(.midi-clip-block)', { timeout: 15000 })
+    await page.waitForSelector('.track-header-v2', { timeout: 10000 })
+
+    // 保存工程到隔离目录后删除其 media WAV，制造缺失媒体
+    await app.evaluate(
+      ({ dialog }, dir) => {
+        dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [dir] })
+      },
+      env.project,
+    )
+    await page.evaluate(() => {
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
+    })
+    await page.keyboard.press('Control+s')
+    const projectJsonPath = join(env.project, 'project.json')
+    await waitFor(() => jsonReady(projectJsonPath), 15000, 'missing-media project saved')
+    await page.waitForFunction(() => !document.title.endsWith('*'), undefined, { timeout: 10000 })
+    const savedProject = JSON.parse(readFileSync(projectJsonPath, 'utf8'))
+    const savedClip = savedProject.tracks.find((t) => t.kind === 'audio')?.clips?.[0]
+    assert.ok(savedClip, 'saved project should contain audio clip')
+    const savedMediaId = savedClip.mediaId
+    const mediaFile = join(env.project, 'media', `${savedMediaId}.wav`)
+    assert.ok(existsSync(mediaFile), `saved media should exist: ${mediaFile}`)
+    unlinkSync(mediaFile)
+
+    // 新建空工程再打开落盘工程：出现缺失媒体 warning，clip 占位仍在
+    await page.keyboard.press('Control+n')
+    await page.waitForFunction(() => !document.querySelector('.track-input-select'))
+    await page.keyboard.press('Control+o')
+    await page.waitForSelector('.clip-block:not(.midi-clip-block)', { timeout: 15000 })
+    await page.waitForSelector('[data-notification-kind="warning"]', { timeout: 10000 })
+    const warningText = await page.locator('[data-notification-kind="warning"]').first().innerText()
+    assert.match(warningText, /媒体文件缺失/)
+
+    async function runPaletteCommand(query) {
+      await page.evaluate(() => {
+        if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
+      })
+      await page.keyboard.press('Control+Shift+P')
+      await page.waitForSelector('[data-command-palette]')
+      await paletteInput.fill(query)
+      await page.waitForTimeout(120)
+      await paletteInput.press('Enter')
+    }
+
+    // 打开缺失媒体对话框，Esc 关闭不写工程；再打开执行重链
+    await runPaletteCommand('relinkMissingMedia')
+    await page.waitForSelector('[data-missing-media-dialog]', { timeout: 5000 })
+    assert.equal(await page.locator(`[data-missing-media="${savedMediaId}"]`).count(), 1)
+    await page.keyboard.press('Escape')
+    await page.waitForFunction(() => !document.querySelector('[data-missing-media-dialog]'))
+    await runPaletteCommand('relinkMissingMedia')
+    await page.waitForSelector('[data-missing-media-dialog]', { timeout: 5000 })
+    await mondo.setOpenDialogPath(replacementPath)
+    await page.locator(`[data-missing-media-relink="${savedMediaId}"]`).click()
+    await page.waitForSelector('[data-missing-media-empty]', { timeout: 10000 })
+    assert.match(await page.locator('[data-missing-media-empty]').innerText(), /没有缺失媒体/)
+    await page.locator('[data-missing-media-close]').click()
+    await page.waitForFunction(() => !document.querySelector('[data-missing-media-dialog]'))
+
+    async function bounceTo(filePath) {
+      await mondo.setSaveDialogPath(filePath)
+      await page.evaluate(() => {
+        if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
+      })
+      await page.keyboard.press('Control+Shift+M')
+      await waitFor(() => wavReady(filePath), 25000, `relink bounce written: ${filePath}`)
+      return analyzeWav(filePath)
+    }
+
+    const relinked = await bounceTo(join(env.base, 'relinked-bounce.wav'))
+    assert.ok(Math.abs(relinked.dominantFrequencyHz - 440) <= 8, `relinked bounce should use replacement 440Hz: ${relinked.dominantFrequencyHz}`)
+    assert.ok(relinked.peak > 0.05 && relinked.rms > 0.02, `relinked bounce should be audible: peak=${relinked.peak} rms=${relinked.rms}`)
+    assert.ok(Math.abs(relinked.durationSec - 3.5) < 0.12, `relinked duration: ${relinked.durationSec}`)
+
+    // 保存重链后的工程：媒体 WAV 写回，新建再打开仍可发声且不再缺失
+    await page.evaluate(() => {
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
+    })
+    await page.keyboard.press('Control+s')
+    await waitFor(() => jsonReady(projectJsonPath), 15000, 'relinked project saved')
+    await waitFor(() => existsSync(mediaFile), 15000, 'relinked media written')
+    await page.waitForFunction(() => !document.title.endsWith('*'), undefined, { timeout: 10000 })
+    await mondo.setOpenDialogPath(env.project)
+    // 清理旧通知 toast（提示/导出成功），避免重开检查读到上一轮提示
+    for (let i = 0; i < 10; i++) {
+      const close = page.locator('.notification-close').first()
+      if ((await close.count()) === 0) break
+      await close.click({ timeout: 1000 }).catch(() => undefined)
+      await page.waitForTimeout(30)
+    }
+    await page.keyboard.press('Control+n')
+    await page.waitForFunction(() => !document.querySelector('.track-input-select'))
+    await page.keyboard.press('Control+o')
+    await page.waitForSelector('.clip-block:not(.midi-clip-block)', { timeout: 15000 })
+    await page.waitForTimeout(400)
+    assert.equal(
+      await page.locator('[data-notification-kind="warning"]').filter({ hasText: '媒体文件缺失' }).count(),
+      0,
+    )
+    const reopened = await bounceTo(join(env.base, 'relinked-reopened-bounce.wav'))
+    assert.ok(Math.abs(reopened.dominantFrequencyHz - 440) <= 8, `reopened bounce 440Hz: ${reopened.dominantFrequencyHz}`)
+    assert.ok(reopened.peak > 0.05, `reopened bounce peak: ${reopened.peak}`)
+
+    assert.deepEqual(runtimeErrors(mondo), [])
+  })
+})
+
+test('自动恢复偏好与最近工程管理（R1-C 收尾）', async () => {
+  await withMondo(async (mondo, env) => {
+    const { page, app } = mondo
+    const sourcePath = join(env.base, 'prefs-recovery-source.wav')
+    writeToneWav(sourcePath, { freq: 440, seconds: 0.5, sampleRate: 48000, amplitude: 0.25 })
+    const paletteInput = page.locator('[data-command-palette-input]')
+    async function runPaletteCommand(query) {
+      await page.evaluate(() => {
+        if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
+      })
+      await page.keyboard.press('Control+Shift+P')
+      await page.waitForSelector('[data-command-palette]')
+      await paletteInput.fill(query)
+      await page.waitForTimeout(120)
+      await paletteInput.press('Enter')
+    }
+    await mondo.setOpenDialogPath(sourcePath)
+    await runPaletteCommand('importAudio')
+    await page.waitForSelector('.clip-block:not(.midi-clip-block)', { timeout: 15000 })
+    // 保存工程以产生最近工程并清理恢复快照
+    await app.evaluate(
+      ({ dialog }, dir) => {
+        dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [dir] })
+      },
+      env.project,
+    )
+    await page.evaluate(() => {
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
+    })
+    await page.keyboard.press('Control+s')
+    await waitFor(() => jsonReady(join(env.project, 'project.json')), 15000, 'prefs project saved')
+    await page.waitForFunction(() => !document.title.endsWith('*'), undefined, { timeout: 10000 })
+
+    const openPrefs = async () => {
+      await page.locator('.menu-bar-btn', { hasText: '编辑' }).click()
+      await page.locator('.menu-panel .menu-item', { hasText: '首选项' }).click()
+      await page.waitForSelector('.preferences-modal')
+    }
+    const closePrefs = async () => {
+      await page.locator('.preferences-modal .modal-actions button').first().click()
+      await page.waitForFunction(() => !document.querySelector('.preferences-modal'))
+    }
+
+    // 最近工程列表：显示/移除/空状态
+    await openPrefs()
+    await page.locator('.preferences-modal .pref-nav-item', { hasText: '配置与元信息' }).click()
+    await page.waitForSelector('[data-pref-recent-list]')
+    const recentRow = page.locator('[data-pref-recent]').first()
+    assert.match(await recentRow.innerText(), /project/)
+    await recentRow.locator('[data-pref-recent-remove]').click()
+    await page.waitForFunction(() => document.querySelectorAll('[data-pref-recent]').length === 0)
+    await page.waitForSelector('[data-pref-recent-empty]')
+
+    // 自动恢复偏好：关闭后编辑不写恢复快照；开启并设 500ms 后编辑写快照
+    await page.locator('.preferences-modal .pref-nav-item', { hasText: '启动' }).click()
+    const autoRecovery = page.locator('[data-pref-auto-recovery]')
+    assert.equal(await autoRecovery.isChecked(), true)
+    await autoRecovery.click()
+    await page.waitForFunction(
+      () => (document.querySelector('[data-pref-auto-recovery]'))?.checked === false,
+    )
+    assert.equal(await page.locator('[data-pref-recovery-interval]').isDisabled(), true)
+    await closePrefs()
+    const snapshotPath = join(env.userData, 'recovery', 'snapshot.json')
+    await runPaletteCommand('addAudio')
+    await page.waitForTimeout(1800)
+    assert.equal(existsSync(snapshotPath), false, 'disabled auto recovery should not write snapshot')
+
+    await openPrefs()
+    await autoRecovery.click()
+    await page.waitForFunction(
+      () => (document.querySelector('[data-pref-auto-recovery]'))?.checked === true,
+    )
+    await page.locator('[data-pref-recovery-interval]').fill('500')
+    await page.waitForFunction(
+      () => document.querySelector('[data-pref-recovery-interval]')?.value === '500',
+    )
+    await closePrefs()
+    await runPaletteCommand('addAudio')
+    await waitFor(() => existsSync(snapshotPath), 5000, 'enabled auto recovery writes snapshot')
+
+    assert.deepEqual(runtimeErrors(mondo), [])
+  })
+})
+
+test('崩溃恢复：编辑自动保存恢复快照 → 异常退出重启提示 → 恢复工程并 Bounce（R1-C）', async () => {
+  const env = createTestEnv()
+  const first = await launchMondo(env)
+  let second = null
+  try {
+    const sourcePath = join(env.base, 'recovery-source.wav')
+    writeToneWav(sourcePath, { freq: 440, seconds: 1.5, sampleRate: 48000, amplitude: 0.25 })
+    await first.setOpenDialogPath(sourcePath)
+    await first.page.keyboard.press('Control+Shift+P')
+    await first.page.waitForSelector('[data-command-palette]')
+    const paletteInput = first.page.locator('[data-command-palette-input]')
+    await paletteInput.fill('importAudio')
+    await first.page.waitForTimeout(120)
+    await paletteInput.press('Enter')
+    await first.page.waitForSelector('.clip-block:not(.midi-clip-block)', { timeout: 15000 })
+    await first.page.waitForSelector('.track-header-v2', { timeout: 10000 })
+
+    // 自动保存恢复快照（脏工程变更后 1.2s 防抖写入 userData/recovery）
+    const snapshotPath = join(env.userData, 'recovery', 'snapshot.json')
+    await waitFor(() => existsSync(snapshotPath), 15000, 'recovery snapshot written')
+    assert.ok(existsSync(join(env.userData, 'recovery', 'media')), 'recovery media dir should exist')
+    const snapshot = JSON.parse(readFileSync(snapshotPath, 'utf8'))
+    assert.equal(snapshot.version, 1)
+    assert.equal(snapshot.sourceDir, null)
+
+    // 模拟异常退出（app.exit 跳过 before-quit 清理）
+    try {
+      await first.app.evaluate(({ app }) => app.exit(1))
+    } catch {
+      /* 进程退出时连接可能中断 */
+    }
+    await new Promise((resolve) => setTimeout(resolve, 800))
+    assert.ok(existsSync(snapshotPath), 'crash should keep recovery snapshot')
+
+    // 同一 userData 重启：出现恢复提示 → 恢复工程 → Bounce 有声音
+    second = await launchMondo(env)
+    await second.page.waitForSelector('[data-recovery-dialog]', { timeout: 15000 })
+    assert.ok((await second.page.locator('[data-recovery-name]').innerText()).trim().length > 0)
+    await second.page.locator('[data-recovery-restore]').click()
+    await second.page.waitForFunction(() => !document.querySelector('[data-recovery-dialog]'), undefined, {
+      timeout: 15000,
+    })
+    await second.page.waitForSelector('.clip-block:not(.midi-clip-block)', { timeout: 15000 })
+    assert.equal(existsSync(snapshotPath), false, 'restore should clear recovery snapshot')
+
+    const bouncePath = join(env.base, 'recovery-bounce.wav')
+    await second.setSaveDialogPath(bouncePath)
+    await second.page.evaluate(() => {
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
+    })
+    await second.page.keyboard.press('Control+Shift+M')
+    await waitFor(() => wavReady(bouncePath), 25000, 'recovery bounce written')
+    const recoveredWav = analyzeWav(bouncePath)
+    assert.ok(Math.abs(recoveredWav.dominantFrequencyHz - 440) <= 6, `recovery 440Hz: ${recoveredWav.dominantFrequencyHz}`)
+    assert.ok(Math.abs(recoveredWav.durationSec - 3.5) < 0.12, `recovery duration: ${recoveredWav.durationSec}`)
+    assert.ok(recoveredWav.peak > 0.05, `recovery peak: ${recoveredWav.peak}`)
+    assert.deepEqual(runtimeErrors(second), [])
+  } finally {
+    try {
+      await first.close()
+    } catch {
+      /* first app already exited */
+    }
+    try {
+      if (second) await second.close()
+    } catch {
+      /* ignore */
+    }
+    env.cleanup()
+  }
+})
+
+test('崩溃恢复：Esc/丢弃按钮清除快照后重载不误弹（R1-C）', async () => {
+  const env = createTestEnv()
+  let current = await launchMondo(env)
+  const launched = [current]
+  try {
+    const importAudio = async (sourcePath) => {
+      await current.setOpenDialogPath(sourcePath)
+      const page = current.page
+      await page.evaluate(() => {
+        if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
+      })
+      await page.keyboard.press('Control+Shift+P')
+      await page.waitForSelector('[data-command-palette]')
+      const paletteInput = page.locator('[data-command-palette-input]')
+      await paletteInput.fill('importAudio')
+      await page.waitForTimeout(120)
+      await paletteInput.press('Enter')
+      await page.waitForSelector('.clip-block:not(.midi-clip-block)', { timeout: 15000 })
+    }
+    const crash = async () => {
+      try {
+        await current.app.evaluate(({ app }) => app.exit(1))
+      } catch {
+        /* 进程退出时连接可能中断 */
+      }
+      await new Promise((resolve) => setTimeout(resolve, 800))
+    }
+    const snapshotPath = join(env.userData, 'recovery', 'snapshot.json')
+    const sourcePath = join(env.base, 'recovery-discard-source.wav')
+    writeToneWav(sourcePath, { freq: 440, seconds: 1.5, sampleRate: 48000, amplitude: 0.25 })
+
+    // 没有恢复快照时首次启动不误弹
+    assert.equal(await current.page.locator('[data-recovery-dialog]').count(), 0)
+    await importAudio(sourcePath)
+    await waitFor(() => existsSync(snapshotPath), 15000, 'snapshot written before Esc discard')
+    await crash()
+    assert.ok(existsSync(snapshotPath), 'crash keeps snapshot')
+
+    // Esc 丢弃：关闭提示、清空快照、不恢复工程；重载后不再提示
+    current = await launchMondo(env)
+    launched.push(current)
+    await current.page.waitForSelector('[data-recovery-dialog]', { timeout: 15000 })
+    assert.ok((await current.page.locator('[data-recovery-discard]').count()) === 1)
+    await current.page.keyboard.press('Escape')
+    await current.page.waitForFunction(
+      () => !document.querySelector('[data-recovery-dialog]'),
+      undefined,
+      { timeout: 10000 },
+    )
+    await waitFor(() => !existsSync(snapshotPath), 5000, 'Esc discard clears snapshot')
+    assert.equal(
+      await current.page.locator('.clip-block:not(.midi-clip-block)').count(),
+      0,
+      'discard should not restore the project',
+    )
+    assert.deepEqual(runtimeErrors(current), [])
+
+    // 再制造一次崩溃，验证“丢弃快照”按钮路径与再次重载不误弹
+    await importAudio(sourcePath)
+    await waitFor(() => existsSync(snapshotPath), 15000, 'snapshot written before button discard')
+    await crash()
+    current = await launchMondo(env)
+    launched.push(current)
+    await current.page.waitForSelector('[data-recovery-dialog]', { timeout: 15000 })
+    await current.page.locator('[data-recovery-discard]').click()
+    await current.page.waitForFunction(
+      () => !document.querySelector('[data-recovery-dialog]'),
+      undefined,
+      { timeout: 10000 },
+    )
+    await waitFor(() => !existsSync(snapshotPath), 5000, 'button discard clears snapshot')
+    await current.close()
+    launched.pop()
+    current = await launchMondo(env)
+    launched.push(current)
+    await current.page.waitForTimeout(1800)
+    assert.equal(await current.page.locator('[data-recovery-dialog]').count(), 0)
+    assert.equal(await current.page.locator('.clip-block').count(), 0)
+    assert.deepEqual(runtimeErrors(current), [])
+  } finally {
+    for (const app of launched) {
+      try {
+        await app.close()
+      } catch {
+        /* ignore */
+      }
+    }
+    env.cleanup()
+  }
+})
+
+test('崩溃恢复：正常退出清理快照且重启不误弹（R1-C）', async () => {
+  const env = createTestEnv()
+  const first = await launchMondo(env)
+  let second = null
+  try {
+    const sourcePath = join(env.base, 'recovery-normal-exit-source.wav')
+    writeToneWav(sourcePath, { freq: 440, seconds: 1.5, sampleRate: 48000, amplitude: 0.25 })
+    await first.setOpenDialogPath(sourcePath)
+    await first.page.keyboard.press('Control+Shift+P')
+    await first.page.waitForSelector('[data-command-palette]')
+    const paletteInput = first.page.locator('[data-command-palette-input]')
+    await paletteInput.fill('importAudio')
+    await first.page.waitForTimeout(120)
+    await paletteInput.press('Enter')
+    await first.page.waitForSelector('.clip-block:not(.midi-clip-block)', { timeout: 15000 })
+    const snapshotPath = join(env.userData, 'recovery', 'snapshot.json')
+    await waitFor(() => existsSync(snapshotPath), 15000, 'recovery snapshot written')
+
+    // 正常退出走 before-quit，同步清理恢复目录（不保留崩溃恢复快照）
+    await first.close()
+    await waitFor(() => !existsSync(snapshotPath), 5000, 'normal exit clears recovery snapshot')
+
+    second = await launchMondo(env)
+    await second.page.waitForTimeout(1800)
+    assert.equal(await second.page.locator('[data-recovery-dialog]').count(), 0)
+    assert.equal(await second.page.locator('.clip-block').count(), 0)
+    assert.deepEqual(runtimeErrors(second), [])
+  } finally {
+    try {
+      await first.close()
+    } catch {
+      /* first app already closed */
+    }
+    try {
+      if (second) await second.close()
+    } catch {
+      /* ignore */
+    }
+    env.cleanup()
+  }
+})
+
+test('工程：Save As 不改原目录 + 冲突确认 + Revert 脏确认与撤销栈重置（R1-D）', async () => {
+  await withMondo(async (mondo, env) => {
+    const { page } = mondo
+    const sourcePath = join(env.base, 'saveas-source.wav')
+    writeToneWav(sourcePath, { freq: 440, seconds: 0.5, sampleRate: 48000, amplitude: 0.25 })
+    await mondo.setOpenDialogPath(sourcePath)
+    await paletteRun(page, 'importAudio')
+    await page.waitForSelector('.clip-block:not(.midi-clip-block)', { timeout: 15000 })
+    await page.waitForSelector('.track-header-v2', { timeout: 10000 })
+
+    // 工程改名并保存到目录 A
+    await paletteRun(page, 'projectSettings')
+    await page.waitForSelector('.modal')
+    await page.locator('.modal label', { hasText: '工程名称' }).locator('input').fill('另存原版')
+    await page.locator('.modal .modal-actions button.primary').click()
+    await page.waitForFunction(() => !document.querySelector('.modal'))
+    await page.waitForTimeout(150)
+
+    const dirA = join(env.base, 'saveas-a')
+    const dirB = join(env.base, 'saveas-b')
+    mkdirSync(dirA, { recursive: true })
+    mkdirSync(dirB, { recursive: true })
+    await mondo.setOpenDialogPath(dirA)
+    await page.evaluate(() => {
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
+    })
+    await page.keyboard.press('Control+s')
+    const jsonA = join(dirA, 'project.json')
+    await waitFor(() => jsonReady(jsonA), 15000, 'dirA project.json saved')
+    await page.waitForFunction(() => !document.title.endsWith('*'), undefined, { timeout: 10000 })
+    const savedA = readFileSync(jsonA)
+    assert.equal(JSON.parse(savedA.toString('utf8')).name, '另存原版')
+    const mediaFilesA = readdirSync(join(dirA, 'media')).sort()
+
+    // 修改工程后 Save As 到目录 B：A 的 project.json/media 完全不变
+    await page.locator('button[data-command-id="multitrack:addAudio"]').click()
+    await page.waitForFunction(
+      () => document.querySelectorAll('.track-header-v2:not(.metronome-header)').length === 2,
+    )
+    await paletteRun(page, 'projectSettings')
+    await page.waitForSelector('.modal')
+    await page.locator('.modal label', { hasText: '工程名称' }).locator('input').fill('另存新版')
+    await page.locator('.modal .modal-actions button.primary').click()
+    await page.waitForFunction(() => !document.querySelector('.modal'))
+    await page.waitForTimeout(120)
+    await mondo.setOpenDialogPath(dirB)
+    await paletteRun(page, 'saveAs')
+    const jsonB = join(dirB, 'project.json')
+    await waitFor(() => jsonReady(jsonB), 15000, 'dirB project.json saved')
+    await page.waitForFunction(() => !document.title.endsWith('*'), undefined, { timeout: 10000 })
+    const parsedB = JSON.parse(readFileSync(jsonB, 'utf8'))
+    assert.equal(parsedB.name, '另存新版')
+    assert.equal(parsedB.tracks.length, 2)
+    assert.ok(existsSync(join(dirB, 'media')))
+    assert.deepEqual(readFileSync(jsonA), savedA, 'Save As must not modify original project.json')
+    assert.equal(JSON.parse(readFileSync(jsonA, 'utf8')).tracks.length, 1)
+    assert.deepEqual(readdirSync(join(dirA, 'media')).sort(), mediaFilesA)
+    const recent = await page.evaluate(() => window.mondo.getRecentProjects())
+    assert.ok(
+      recent.some((entry) => entry.path === dirB),
+      'Save As should register new directory as recent',
+    )
+
+    // Revert：脏改动后先 Esc 取消保留当前编辑，再确认恢复磁盘版本并重置撤销栈
+    await page.locator('button[data-command-id="multitrack:addAudio"]').click()
+    await page.waitForFunction(
+      () => document.querySelectorAll('.track-header-v2:not(.metronome-header)').length === 3,
+    )
+    await page.waitForFunction(() => document.title.endsWith('*'))
+    const savedB = readFileSync(jsonB)
+    await paletteRun(page, 'revert')
+    await page.waitForSelector('[data-testid="confirm-dialog"]')
+    assert.match(await page.locator('[data-testid="confirm-dialog"]').innerText(), /未保存/)
+    await page.keyboard.press('Escape')
+    await page.waitForFunction(() => !document.querySelector('[data-testid="confirm-dialog"]'))
+    assert.equal(await page.locator('.track-header-v2:not(.metronome-header)').count(), 3)
+    assert.ok((await page.title()).endsWith('*'), 'Esc cancel keeps unsaved edits')
+
+    await paletteRun(page, 'revert')
+    await page.waitForSelector('[data-testid="confirm-dialog"]')
+    await page.locator('[data-testid="confirm-dialog"] [data-confirm-ok]').click()
+    await page.waitForFunction(() => !document.querySelector('[data-testid="confirm-dialog"]'))
+    await page.waitForFunction(
+      () =>
+        !document.title.endsWith('*') &&
+        document.querySelectorAll('.track-header-v2:not(.metronome-header)').length === 2,
+      undefined,
+      { timeout: 15000 },
+    )
+    assert.equal(
+      await page.locator('[data-command-id="edit:undo"]').first().isDisabled(),
+      true,
+      'Revert should reset undo history',
+    )
+    assert.deepEqual(readFileSync(jsonB), savedB)
+
+    // Save As 到已有 project.json 的目录必须出现覆盖确认；取消后原目录不变
+    await mondo.setOpenDialogPath(dirA)
+    await paletteRun(page, 'saveAs')
+    await page.waitForSelector('[data-testid="confirm-dialog"]')
+    assert.match(await page.locator('[data-testid="confirm-dialog"]').innerText(), /覆盖/)
+    await page.keyboard.press('Escape')
+    await page.waitForFunction(() => !document.querySelector('[data-testid="confirm-dialog"]'))
+    assert.deepEqual(readFileSync(jsonA), savedA)
+
+    assert.deepEqual(runtimeErrors(mondo), [])
+  })
+})
+
+test('音频导出：预览/范围/24bit 44.1k/MP3/选区/片段/所选轨（R1-D）', async () => {
+  await withMondo(async (mondo, env) => {
+    const { page } = mondo
+    const sourcePath = join(env.base, 'export-scope-source.wav')
+    writeToneWav(sourcePath, { freq: 440, seconds: 1.0, sampleRate: 48000, amplitude: 0.25 })
+    const sourceBytes = readFileSync(sourcePath)
+    await mondo.setOpenDialogPath(sourcePath)
+    await paletteRun(page, 'importAudio')
+    await page.waitForSelector('.clip-block:not(.midi-clip-block)', { timeout: 15000 })
+    await page.locator('.clip-block:not(.midi-clip-block)').first().click()
+    await page.waitForTimeout(120)
+
+    const wav24Path = join(env.base, 'export-session-24.wav')
+    const mp3Path = join(env.base, 'export-session.mp3')
+    const clipPath = join(env.base, 'export-clip.wav')
+    const trackPath = join(env.base, 'export-track.wav')
+    const selectionPath = join(env.base, 'export-selection.wav')
+
+    // 1) 打开导出对话框：默认整曲预览 + 无选区时选择“时间选区”给出清晰错误
+    await paletteRun(page, 'exportAudio')
+    await page.waitForSelector('[data-export-dialog]')
+    assert.equal(await page.locator('[data-export-preview-scope]').innerText(), '整个会话')
+    assert.match(await page.locator('[data-export-preview-duration]').innerText(), /3\.00 s/)
+    assert.match(await page.locator('[data-export-preview-format]').innerText(), /WAV · 48000 Hz · 16-bit PCM/)
+    assert.match(await page.locator('[data-export-preview-target]').innerText(), /未命名_mix\.wav/)
+    await page.locator('[data-export-scope]').selectOption('selection')
+    await page.waitForSelector('[data-export-plan-error]')
+    assert.match(await page.locator('[data-export-plan-error]').innerText(), /没有时间选区/)
+    assert.equal(await page.locator('[data-export-run]').isDisabled(), true)
+    await page.locator('[data-export-scope]').selectOption('session')
+    await page.waitForFunction(() => !document.querySelector('[data-export-plan-error]'))
+
+    // 2) WAV 24-bit / 44.1kHz 整曲导出
+    await page.locator('[data-export-sample-rate]').selectOption('44100')
+    await page.locator('[data-export-bit-depth]').selectOption('24')
+    const formatText24 = await page.locator('[data-export-preview-format]').innerText()
+    assert.match(formatText24, /44100 Hz/)
+    assert.match(formatText24, /24-bit PCM/)
+    await mondo.setSaveDialogPath(wav24Path)
+    await page.locator('[data-export-run]').click()
+    await waitFor(
+      () => {
+        try {
+          return readPcmWav(wav24Path).bits === 24
+        } catch {
+          return false
+        }
+      },
+      20000,
+      '24-bit WAV export written',
+    )
+    await page.waitForFunction(() => !document.querySelector('[data-export-dialog]'))
+    const wav24 = readPcmWav(wav24Path)
+    assert.equal(wav24.channels, 2)
+    assert.equal(wav24.sampleRate, 44100)
+    assert.equal(wav24.bits, 24)
+    assert.ok(wav24.durationSec > 2.9 && wav24.durationSec < 3.1, `24bit duration: ${wav24.durationSec}`)
+    assert.ok(wav24.peak > 0.05, `24bit peak: ${wav24.peak}`)
+
+    // 3) MP3 320kbps 整曲导出
+    await paletteRun(page, 'exportAudio')
+    await page.waitForSelector('[data-export-dialog]')
+    await page.locator('[data-export-format]').selectOption('mp3')
+    await page.locator('[data-export-bitrate]').selectOption('320')
+    assert.match(await page.locator('[data-export-preview-format]').innerText(), /MP3 · 320 kbps/)
+    assert.match(await page.locator('[data-export-preview-target]').innerText(), /\.mp3$/)
+    await mondo.setSaveDialogPath(mp3Path)
+    await page.locator('[data-export-run]').click()
+    await waitFor(() => isMp3File(mp3Path), 30000, 'MP3 export written')
+    await page.waitForFunction(() => !document.querySelector('[data-export-dialog]'))
+    assert.ok(readFileSync(mp3Path).length > 5000)
+
+    // 4) 所选片段：严格按片段自身时长（1.0s，不含整曲 2s 尾部）
+    await paletteRun(page, 'exportAudio')
+    await page.waitForSelector('[data-export-dialog]')
+    await page.locator('[data-export-scope]').selectOption('selectedClips')
+    assert.match(await page.locator('[data-export-preview-duration]').innerText(), /1\.00 s/)
+    await page.locator('[data-export-format]').selectOption('wav')
+    await page.locator('[data-export-bit-depth]').selectOption('16')
+    await mondo.setSaveDialogPath(clipPath)
+    await page.locator('[data-export-run]').click()
+    await waitFor(
+      () => {
+        try {
+          return readPcmWav(clipPath).durationSec > 0.9
+        } catch {
+          return false
+        }
+      },
+      20000,
+      'selected clip export written',
+    )
+    await page.waitForFunction(() => !document.querySelector('[data-export-dialog]'))
+    const clipWav = analyzeWav(clipPath)
+    assert.ok(Math.abs(clipWav.dominantFrequencyHz - 440) <= 6, `clip 440Hz: ${clipWav.dominantFrequencyHz}`)
+    assert.ok(Math.abs(clipWav.durationSec - 1.0) < 0.06, `clip duration: ${clipWav.durationSec}`)
+
+    // 5) 所选轨道：当前轨道 1 条，整轨 1.0s + 2s 尾部 = 3.0s
+    await paletteRun(page, 'exportAudio')
+    await page.waitForSelector('[data-export-dialog]')
+    await page.locator('[data-export-scope]').selectOption('selectedTracks')
+    assert.match(await page.locator('[data-export-preview-duration]').innerText(), /3\.00 s/)
+    await mondo.setSaveDialogPath(trackPath)
+    await page.locator('[data-export-run]').click()
+    await waitFor(
+      () => {
+        try {
+          return readPcmWav(trackPath).durationSec > 2.9
+        } catch {
+          return false
+        }
+      },
+      20000,
+      'selected track export written',
+    )
+    await page.waitForFunction(() => !document.querySelector('[data-export-dialog]'))
+    const trackWav = analyzeWav(trackPath)
+    assert.ok(Math.abs(trackWav.dominantFrequencyHz - 440) <= 6, `track 440Hz: ${trackWav.dominantFrequencyHz}`)
+    assert.ok(Math.abs(trackWav.durationSec - 3.0) < 0.12, `track duration: ${trackWav.durationSec}`)
+
+    // 6) 时间选区：真实详情页拖拽波形选 10%–90%，按选区时间线范围导出
+    await page.locator('.clip-block:not(.midi-clip-block)').first().dblclick()
+    await page.waitForSelector('.detail-view .waveform')
+    const waveform = page.locator('.detail-view .waveform')
+    const box = await waveform.boundingBox()
+    assert.ok(box, 'detail waveform bounding box')
+    await page.mouse.move(box.x + box.width * 0.1, box.y + box.height * 0.5)
+    await page.mouse.down()
+    await page.mouse.move(box.x + box.width * 0.9, box.y + box.height * 0.5, { steps: 8 })
+    await page.mouse.up()
+    await page.waitForTimeout(150)
+    assert.match(await page.locator('.editor-foot').innerText(), /选区/)
+    await paletteRun(page, 'exportAudio')
+    await page.waitForSelector('[data-export-dialog]')
+    await page.locator('[data-export-scope]').selectOption('selection')
+    const selDurationText = await page.locator('[data-export-preview-duration]').innerText()
+    const selPreviewDuration = parseFloat(selDurationText)
+    assert.ok(
+      selPreviewDuration > 0.55 && selPreviewDuration < 0.95,
+      `selection preview duration: ${selPreviewDuration}`,
+    )
+    await mondo.setSaveDialogPath(selectionPath)
+    await page.locator('[data-export-run]').click()
+    await waitFor(
+      () => {
+        try {
+          return readPcmWav(selectionPath).durationSec > 0.5
+        } catch {
+          return false
+        }
+      },
+      20000,
+      'time selection export written',
+    )
+    await page.waitForFunction(() => !document.querySelector('[data-export-dialog]'))
+    const selectionWav = analyzeWav(selectionPath)
+    assert.ok(
+      Math.abs(selectionWav.dominantFrequencyHz - 440) <= 6,
+      `selection 440Hz: ${selectionWav.dominantFrequencyHz}`,
+    )
+    assert.ok(
+      selectionWav.durationSec > 0.5 && selectionWav.durationSec < 1.0,
+      `selection duration: ${selectionWav.durationSec}`,
+    )
+    assert.deepEqual(readFileSync(sourcePath), sourceBytes, 'source WAV must not be rewritten')
+
+    assert.deepEqual(runtimeErrors(mondo), [])
+  })
+})
+
+test('导出扩展：分轨 WAV/MP3、所选轨过滤与 MIDI SMF/MusicXML 产物（R1-D）', async () => {
+  await withMondo(async (mondo, env) => {
+    const { page } = mondo
+    const source440 = join(env.base, 'stem-440.wav')
+    const source880 = join(env.base, 'stem-880.wav')
+    writeToneWav(source440, { freq: 440, seconds: 1.0, sampleRate: 48000, amplitude: 0.25 })
+    writeToneWav(source880, { freq: 880, seconds: 0.5, sampleRate: 48000, amplitude: 0.25 })
+    await mondo.setOpenDialogPath(source440)
+    await paletteRun(page, 'importAudio')
+    await page.waitForSelector('.clip-block:not(.midi-clip-block)', { timeout: 15000 })
+    await mondo.setOpenDialogPath(source880)
+    await paletteRun(page, 'importAudio')
+    await page.waitForFunction(
+      () => document.querySelectorAll('.clip-block:not(.midi-clip-block)').length === 2,
+      undefined,
+      { timeout: 15000 },
+    )
+
+    await paletteRun(page, 'projectSettings')
+    await page.waitForSelector('.modal')
+    await page.locator('.modal label', { hasText: '工程名称' }).locator('input').fill('导出测试')
+    await page.locator('.modal .modal-actions button.primary').click()
+    await page.waitForFunction(() => !document.querySelector('.modal'))
+    await page.waitForTimeout(150)
+
+    const stemsWavDir = join(env.base, 'stems-wav')
+    const stemsMp3Dir = join(env.base, 'stems-mp3')
+    mkdirSync(stemsWavDir, { recursive: true })
+    mkdirSync(stemsMp3Dir, { recursive: true })
+
+    // 1) 整曲分轨 WAV：两条轨各一个文件，命名含序号与轨名，指标/时长独立
+    await mondo.setOpenDialogPath(stemsWavDir)
+    await paletteRun(page, 'exportAudio')
+    await page.waitForSelector('[data-export-dialog]')
+    const stemsCheckbox = page.locator('[data-export-stems]')
+    await stemsCheckbox.click()
+    await page.waitForFunction(() => document.querySelector('[data-export-stems]')?.checked === true)
+    const wavListText = await page.locator('[data-export-file-list]').innerText()
+    assert.match(wavListText, /导出测试_01_stem-440\.wav/)
+    assert.match(wavListText, /导出测试_02_stem-880\.wav/)
+    await page.locator('[data-export-pick-dir]').click()
+    await page.waitForFunction(
+      (dir) => document.querySelector('[data-export-output-dir]')?.textContent?.includes(dir),
+      stemsWavDir,
+    )
+    await page.locator('[data-export-run]').click()
+    await waitFor(
+      () => {
+        try {
+          const files = readdirSync(stemsWavDir).filter((f) => f.endsWith('.wav')).sort()
+          if (files.length !== 2) return false
+          return files.every((f) => readPcmWav(join(stemsWavDir, f)).durationSec > 0)
+        } catch {
+          return false
+        }
+      },
+      40000,
+      'stem WAV files written',
+    )
+    await page.waitForFunction(() => !document.querySelector('[data-export-dialog]'))
+    const stemWavFiles = readdirSync(stemsWavDir).filter((f) => f.endsWith('.wav')).sort()
+    assert.deepEqual(stemWavFiles, ['导出测试_01_stem-440.wav', '导出测试_02_stem-880.wav'])
+    const stem440 = analyzeWav(join(stemsWavDir, stemWavFiles[0]))
+    const stem880 = analyzeWav(join(stemsWavDir, stemWavFiles[1]))
+    assert.ok(Math.abs(stem440.dominantFrequencyHz - 440) <= 6, `stem1 440Hz: ${stem440.dominantFrequencyHz}`)
+    assert.ok(Math.abs(stem440.durationSec - 3.0) < 0.12, `stem1 duration: ${stem440.durationSec}`)
+    assert.ok(Math.abs(stem880.dominantFrequencyHz - 880) <= 8, `stem2 880Hz: ${stem880.dominantFrequencyHz}`)
+    // 分轨共用会话总长度（0..3.0s）以保证多轨可对齐；短轨其余部分为静音
+    assert.ok(Math.abs(stem880.durationSec - 3.0) < 0.12, `stem2 duration: ${stem880.durationSec}`)
+    assert.ok(stem440.peak > 0.05 && stem880.peak > 0.05)
+
+    // 2) 整曲分轨 MP3
+    await mondo.setOpenDialogPath(stemsMp3Dir)
+    await paletteRun(page, 'exportAudio')
+    await page.waitForSelector('[data-export-dialog]')
+    await page.locator('[data-export-format]').selectOption('mp3')
+    await page.locator('[data-export-stems]').click()
+    await page.waitForFunction(() => document.querySelector('[data-export-stems]')?.checked === true)
+    assert.match(await page.locator('[data-export-file-list]').innerText(), /_01_stem-440\.mp3/)
+    await page.locator('[data-export-pick-dir]').click()
+    await page.waitForFunction(
+      (dir) => document.querySelector('[data-export-output-dir]')?.textContent?.includes(dir),
+      stemsMp3Dir,
+    )
+    await page.locator('[data-export-run]').click()
+    await waitFor(
+      () => {
+        try {
+          const files = readdirSync(stemsMp3Dir).filter((f) => f.endsWith('.mp3')).sort()
+          return files.length === 2 && files.every((f) => isMp3File(join(stemsMp3Dir, f)))
+        } catch {
+          return false
+        }
+      },
+      40000,
+      'stem MP3 files written',
+    )
+    await page.waitForFunction(() => !document.querySelector('[data-export-dialog]'))
+    const stemMp3Files = readdirSync(stemsMp3Dir).filter((f) => f.endsWith('.mp3')).sort()
+    assert.deepEqual(stemMp3Files, ['导出测试_01_stem-440.mp3', '导出测试_02_stem-880.mp3'])
+
+    // 3) 所选轨过滤：选中第二条片段所在轨道（0.5s 片段 + 2s 尾部 = 2.5s）
+    await page.locator('.clip-block:not(.midi-clip-block)').nth(1).click()
+    await page.waitForTimeout(120)
+    const selectedTrackPath = join(env.base, 'export-selected-track-2.wav')
+    await paletteRun(page, 'exportAudio')
+    await page.waitForSelector('[data-export-dialog]')
+    await page.locator('[data-export-scope]').selectOption('selectedTracks')
+    assert.match(await page.locator('[data-export-preview-duration]').innerText(), /2\.50 s/)
+    await mondo.setSaveDialogPath(selectedTrackPath)
+    await page.locator('[data-export-run]').click()
+    await waitFor(
+      () => {
+        try {
+          return readPcmWav(selectedTrackPath).durationSec > 2.4
+        } catch {
+          return false
+        }
+      },
+      20000,
+      'selected track 2 export written',
+    )
+    await page.waitForFunction(() => !document.querySelector('[data-export-dialog]'))
+    const selectedTrackWav = analyzeWav(selectedTrackPath)
+    assert.ok(
+      Math.abs(selectedTrackWav.dominantFrequencyHz - 880) <= 8,
+      `selectedTrack 880Hz: ${selectedTrackWav.dominantFrequencyHz}`,
+    )
+    assert.ok(
+      Math.abs(selectedTrackWav.durationSec - 2.5) < 0.12,
+      `selectedTrack duration: ${selectedTrackWav.durationSec}`,
+    )
+
+    // 4) MIDI SMF 导出：真实 .mid 文件 MThd/MTrk + A4(69) note-on
+    const midiIn = join(env.base, 'export-import.mid')
+    const midiOut = join(env.base, 'export-out.mid')
+    writeMidiToneFile(midiIn, { midiNote: 69, seconds: 1, bpm: 120, name: 'Export A4' })
+    await mondo.setOpenDialogPath(midiIn)
+    await paletteRun(page, 'importMidi')
+    await page.waitForSelector('.midi-clip-block', { timeout: 15000 })
+    await mondo.setSaveDialogPath(midiOut)
+    await paletteRun(page, 'exportMidiSmf')
+    await waitFor(() => existsSync(midiOut) && readFileSync(midiOut).length > 30, 15000, 'SMF export written')
+    const midiBytes = readFileSync(midiOut)
+    assert.equal(midiBytes.toString('ascii', 0, 4), 'MThd')
+    assert.ok(midiBytes.includes(Buffer.from('MTrk', 'ascii')))
+    let foundA4 = false
+    for (let i = 0; i + 2 < midiBytes.length; i++) {
+      if (midiBytes[i] === 0x90 && midiBytes[i + 1] === 69) {
+        foundA4 = true
+        break
+      }
+    }
+    assert.ok(foundA4, 'SMF should contain A4 note-on')
+
+    // 5) MusicXML 导出：标准 score-partwise，含 A4 音高
+    const xmlOut = join(env.base, 'export-out.musicxml')
+    await mondo.setSaveDialogPath(xmlOut)
+    await paletteRun(page, 'exportMusicXml')
+    await waitFor(
+      () => {
+        try {
+          const xml = readFileSync(xmlOut, 'utf8')
+          return (
+            xml.includes('<score-partwise') &&
+            xml.includes('<step>A</step>') &&
+            xml.includes('<octave>4</octave>')
+          )
+        } catch {
+          return false
+        }
+      },
+      15000,
+      'MusicXML export written',
+    )
+
+    assert.deepEqual(runtimeErrors(mondo), [])
+  })
+})
+
+test('R1-B SourceMedia：schema v11 元数据/查重复用/撤销重做引用稳定/未引用媒体清理（R1-B）', async () => {
+  await withMondo(async (mondo, env) => {
+    const { page } = mondo
+    const dupA = join(env.base, 'dup-a.wav')
+    const dupB = join(env.base, 'dup-b.wav')
+    writeToneWav(dupA, { freq: 440, seconds: 0.5, sampleRate: 48000, amplitude: 0.25 })
+    writeFileSync(dupB, readFileSync(dupA))
+
+    // 1) 两个不同路径但内容相同的音频：第二次导入复用同一 mediaId
+    await mondo.setOpenDialogPath(dupA)
+    await paletteRun(page, 'importAudio')
+    await page.waitForSelector('.clip-block:not(.midi-clip-block)', { timeout: 15000 })
+    await mondo.setOpenDialogPath(dupB)
+    await paletteRun(page, 'importAudio')
+    await page.waitForFunction(
+      () => document.querySelectorAll('.clip-block:not(.midi-clip-block)').length === 2,
+      undefined,
+      { timeout: 15000 },
+    )
+    await page.waitForFunction(
+      () =>
+        Array.from(document.querySelectorAll('.notification-detail')).some((el) =>
+          el.textContent?.includes('复用已有媒体'),
+        ),
+      undefined,
+      { timeout: 10000 },
+    )
+
+    // 2) 保存 schema v11：完整 SourceMedia 元数据、同一 mediaId、媒体文件只写一份
+    mkdirSync(env.project, { recursive: true })
+    await mondo.setOpenDialogPath(env.project)
+    const jsonPath = join(env.project, 'project.json')
+    const saveProject = async (expectedClips) => {
+      await page.evaluate(() => {
+        if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
+      })
+      await page.keyboard.press('Control+s')
+      await waitFor(
+        () => {
+          try {
+            const p = JSON.parse(readFileSync(jsonPath, 'utf8'))
+            const count = p.tracks.reduce((sum, t) => sum + t.clips.length, 0)
+            return p.version === 11 && count === expectedClips
+          } catch {
+            return false
+          }
+        },
+        15000,
+        `saved project with ${expectedClips} clips`,
+      )
+      await page.waitForFunction(() => !document.title.endsWith('*'), undefined, { timeout: 10000 })
+      return JSON.parse(readFileSync(jsonPath, 'utf8'))
+    }
+    const saved = await saveProject(2)
+    assert.equal(saved.version, 11)
+    const mediaIds = Object.keys(saved.media)
+    assert.equal(mediaIds.length, 1, 'same content should reuse one SourceMedia entry')
+    const mediaId = mediaIds[0]
+    const media = saved.media[mediaId]
+    assert.equal(media.id, mediaId)
+    assert.equal(media.name, 'dup-a.wav')
+    assert.equal(media.file, `media/${mediaId}.wav`)
+    assert.ok(Math.abs(media.duration - 0.5) < 0.01, `media duration: ${media.duration}`)
+    assert.equal(media.sampleRate, 48000)
+    assert.equal(media.channels, 1)
+    assert.equal(media.bitDepth, 16)
+    assert.match(media.checksum, /^[0-9a-f]{16}$/)
+    const audioClips = saved.tracks.flatMap((t) => t.clips)
+    assert.equal(audioClips.length, 2)
+    assert.ok(audioClips.every((c) => c.mediaId === mediaId))
+    assert.ok(existsSync(join(env.project, 'media', `${mediaId}.wav`)))
+    assert.deepEqual(
+      readdirSync(join(env.project, 'media')).filter((f) => f.endsWith('.wav')),
+      [`${mediaId}.wav`],
+    )
+    const persistedWav = analyzeWav(join(env.project, 'media', `${mediaId}.wav`))
+    assert.equal(persistedWav.bits, 16)
+    assert.equal(persistedWav.channels, 1)
+    assert.ok(Math.abs(persistedWav.dominantFrequencyHz - 440) <= 6)
+    assert.ok(Math.abs(persistedWav.durationSec - 0.5) < 0.03)
+
+    // 3) 撤销/重做后再保存：mediaId 与媒体表引用保持稳定
+    await paletteRun(page, 'edit:undo')
+    await page.waitForFunction(
+      () => document.querySelectorAll('.clip-block:not(.midi-clip-block)').length === 1,
+      undefined,
+      { timeout: 10000 },
+    )
+    const afterUndo = await saveProject(1)
+    assert.deepEqual(Object.keys(afterUndo.media), [mediaId])
+    assert.equal(afterUndo.tracks.flatMap((t) => t.clips)[0]?.mediaId, mediaId)
+    await paletteRun(page, 'edit:redo')
+    await page.waitForFunction(
+      () => document.querySelectorAll('.clip-block:not(.midi-clip-block)').length === 2,
+      undefined,
+      { timeout: 10000 },
+    )
+    const afterRedo = await saveProject(2)
+    assert.deepEqual(Object.keys(afterRedo.media), [mediaId])
+    assert.ok(afterRedo.tracks.flatMap((t) => t.clips).every((c) => c.mediaId === mediaId))
+
+    // 4) 删除全部引用片段后保存：project.json 中未引用 SourceMedia 被清理；磁盘旧文件保留不误删
+    await paletteRun(page, 'edit:selectAll')
+    await paletteRun(page, 'edit:delete')
+    await page.waitForFunction(() => document.querySelectorAll('.clip-block').length === 0, undefined, {
+      timeout: 10000,
+    })
+    await page.evaluate(() => {
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
+    })
+    await page.keyboard.press('Control+s')
+    await waitFor(
+      () => {
+        try {
+          const p = JSON.parse(readFileSync(jsonPath, 'utf8'))
+          const count = p.tracks.reduce((sum, t) => sum + t.clips.length, 0)
+          return p.version === 11 && count === 0 && Object.keys(p.media).length === 0
+        } catch {
+          return false
+        }
+      },
+      15000,
+      'unreferenced media pruned on save',
+    )
+    await page.waitForFunction(() => !document.title.endsWith('*'), undefined, { timeout: 10000 })
+    assert.ok(
+      existsSync(join(env.project, 'media', `${mediaId}.wav`)),
+      'old media file should not be deleted silently by save',
+    )
 
     assert.deepEqual(runtimeErrors(mondo), [])
   })

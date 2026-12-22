@@ -8188,3 +8188,153 @@ body.status-resizing * {
   font-size: 9px;
   line-height: 1.35;
 }
+.audio-process-modal {
+  width: min(720px, 92vw);
+  max-height: 88vh;
+  overflow-y: auto;
+}
+.process-template-row,
+.process-step-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: flex-end;
+  margin: 8px 0;
+}
+.process-step-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 8px 0;
+}
+.process-step {
+  border: 1px solid var(--border, #2b3338);
+  border-radius: 8px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: rgba(255, 255, 255, 0.02);
+}
+.process-step-head {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.process-step-head strong {
+  margin-right: auto;
+  font-size: 12px;
+}
+.process-progress {
+  margin: 6px 0;
+}
+.process-progress progress {
+  width: 100%;
+  height: 8px;
+}
+.process-macro-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  margin: 6px 0;
+}
+.process-macro-chip {
+  border: 1px solid var(--border, #2b3338);
+  border-radius: 12px;
+  padding: 3px 8px;
+  font-size: 11px;
+  background: rgba(255, 255, 255, 0.03);
+  color: inherit;
+  cursor: pointer;
+}
+.process-macro-chip.active {
+  border-color: #5fa8a8;
+  background: rgba(95, 168, 168, 0.18);
+}
+.process-macro-chip:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.missing-media-list {
+  list-style: none;
+  padding: 0;
+  margin: 8px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.missing-media-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  border: 1px solid var(--border, #2b3338);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+.pref-recent-list {
+  list-style: none;
+  padding: 0;
+  margin: 8px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.pref-recent-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid var(--border, #2b3338);
+  border-radius: 8px;
+  padding: 6px 8px;
+}
+.pref-recent-row > div {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.pref-recent-row .pref-hint {
+  overflow-wrap: anywhere;
+}
+.export-audio-dialog {
+  width: min(640px, calc(100vw - 32px));
+}
+.export-audio-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 14px;
+  margin: 10px 0;
+}
+.export-audio-grid label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+}
+.export-audio-output {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 8px 0;
+}
+.export-audio-preview {
+  border: 1px solid var(--border, #2b3338);
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin: 10px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+}
+.export-audio-files {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  max-height: 130px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}

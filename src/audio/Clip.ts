@@ -186,6 +186,24 @@ export interface TrackAutomationLane {
   points: TrackAutomationPoint[]
 }
 
+export interface SourceMedia {
+  id: string
+  /** 原始文件名/媒体显示名（不随 clip 重命名改变） */
+  name: string
+  /** 工程内相对媒体路径（v11：media/<id>.wav） */
+  file: string
+  /** 媒体时长（秒） */
+  duration: number
+  /** 实际采样率（Hz） */
+  sampleRate: number
+  /** 声道数 */
+  channels: number
+  /** 位深（PCM） */
+  bitDepth?: number
+  /** 内容校验摘要（可用于查重） */
+  checksum?: string
+}
+
 export interface Project {
   name: string
   sampleRate: number
@@ -199,6 +217,8 @@ export interface Project {
   tracks: AudioTrack[]
   // 按 trackId 索引，渲染 / 调度都走这个
   clips: AnyClip[]
+  /** R1-B：工程媒体表（mediaId → SourceMedia）；音频 clip 通过 filePath=mediaId 引用 */
+  media?: Record<string, SourceMedia>
   /** L6: clip 分组 */
   groups?: ClipGroup[]
   /** 创作工作流：草稿/种子卡 */

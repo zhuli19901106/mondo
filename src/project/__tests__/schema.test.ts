@@ -12,6 +12,7 @@ import {
   createProject,
   createTrack,
 } from '../../audio/Clip'
+import { encodeWavFromBuffer, type WavSourceBuffer } from '../../audio/wavEncoder'
 
 describe('project schema', () => {
   it('roundtrips masterGain and clip fades', () => {
@@ -147,7 +148,7 @@ describe('project schema', () => {
     project.tracks.push(track)
     const persisted = toPersisted(project, {})
     expect(persisted.version).toBe(PROJECT_SCHEMA_VERSION)
-    expect(persisted.version).toBe(10)
+    expect(persisted.version).toBe(11)
     expect(persisted.tracks[0]!.automation).toEqual([
       {
         parameter: 'volume',
@@ -197,7 +198,7 @@ describe('project schema', () => {
     track.inputDeviceId = 'stereo-mix-device-id'
     project.tracks.push(track)
     const persisted = toPersisted(project, {})
-    expect(persisted.version).toBe(10)
+    expect(persisted.version).toBe(11)
     expect(persisted.version).toBe(PROJECT_SCHEMA_VERSION)
     expect(persisted.tracks[0]!.inputDeviceId).toBe('stereo-mix-device-id')
     expect(fromPersisted(persisted, {}).project.tracks[0]?.inputDeviceId).toBe(
@@ -211,5 +212,74 @@ describe('project schema', () => {
     delete old.tracks[0]!.inputDeviceId
     const migrated = fromPersisted(old, {})
     expect(migrated.project.tracks[0]?.inputDeviceId).toBeUndefined()
+  })
+
+  it('roundtrips v11 SourceMedia metadata, prunes unreferenced media and preserves missing placeholders', () => {
+    const project = createProject()
+    const track = createTrack(0, 'audio', 'Media')
+    project.tracks.push(track)
+    project.clips.push(createClip(track.id, 'clip.wav', 'm1', 0.5))
+    project.media = {
+      m1: {
+        id: 'm1',
+        name: 'orig.wav',
+        file: 'media/m1.wav',
+        duration: 0.5,
+        sampleRate: 48000,
+        channels: 2,
+        bitDepth: 16,
+        checksum: 'old',
+      },
+      orphan: {
+        id: 'orphan',
+        name: 'orphan.wav',
+        file: 'media/orphan.wav',
+        duration: 1,
+        sampleRate: 48000,
+        channels: 2,
+        bitDepth: 16,
+        checksum: 'orphan',
+      },
+    }
+    const samples = Float32Array.from([0.25, -0.25])
+    const source: WavSourceBuffer = {
+      numberOfChannels: 1,
+      sampleRate: 44100,
+      length: samples.length,
+      getChannelData: () => samples,
+    }
+    const wav = encodeWavFromBuffer(source)
+    const persisted = toPersisted(project, {
+      m1: { mediaId: 'm1', name: 'original.wav', buffer: wav },
+    })
+    expect(persisted.version).toBe(11)
+    expect(persisted.media.m1).toMatchObject({
+      id: 'm1',
+      name: 'original.wav',
+      file: 'media/m1.wav',
+      sampleRate: 44100,
+      channels: 1,
+      bitDepth: 16,
+    })
+    expect(persisted.media.m1?.duration).toBeCloseTo(2 / 44100, 6)
+    expect(persisted.media.m1?.checksum).toMatch(/^[0-9a-f]{16}$/)
+    expect(persisted.media.orphan).toBeUndefined()
+    expect(persisted.tracks[0]!.clips[0]!.mediaId).toBe('m1')
+    const reloaded = fromPersisted(persisted, {})
+    expect(reloaded.project.media).toEqual(persisted.media)
+    expect(reloaded.project.clips[0]?.kind === 'audio' ? reloaded.project.clips[0].filePath : '').toBe('m1')
+
+    // 缺失 buffer 时保留 runtime 媒体元数据占位，仍清理未引用 orphan
+    const missingBuffer = toPersisted(project, {})
+    expect(missingBuffer.media.m1).toMatchObject({
+      id: 'm1',
+      name: 'orig.wav',
+      file: 'media/m1.wav',
+      duration: 0.5,
+      sampleRate: 48000,
+      channels: 2,
+      bitDepth: 16,
+    })
+    expect(missingBuffer.media.orphan).toBeUndefined()
   })
 })

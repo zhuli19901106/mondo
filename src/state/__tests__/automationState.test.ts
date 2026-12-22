@@ -79,7 +79,7 @@ describe('acceptTrackAutomation store action (B4-2)', () => {
     expect(state.project.tracks[0]?.pan).toBe(0)
 
     const persisted = toPersisted(state.project, {})
-    expect(persisted.version).toBe(10)
+    expect(persisted.version).toBe(11)
     const loaded = fromPersisted(persisted, {})
     expect(loaded.project.tracks[0]?.automation).toEqual(state.project.tracks[0]?.automation)
 
@@ -165,7 +165,7 @@ describe('acceptTrackAutomation store action (B4-2)', () => {
     expect(state.past).toHaveLength(1)
     // persisted schema v9 roundtrip preserves audio track automation
     const persisted = toPersisted(state.project, {})
-    expect(persisted.version).toBe(10)
+    expect(persisted.version).toBe(11)
     expect(persisted.tracks[0]?.automation).toEqual(state.project.tracks[0]?.automation)
     const loaded = fromPersisted(persisted, {})
     expect(loaded.project.tracks[0]?.automation).toEqual(state.project.tracks[0]?.automation)

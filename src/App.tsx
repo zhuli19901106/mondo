@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { TransportBar } from './components/TransportBar'
 import { ArrangeView } from './views/ArrangeView'
 import { DetailView } from './views/DetailView'
@@ -20,6 +20,9 @@ import {
 } from './components/ClipDialogs'
 import { TimeStretchDialog } from './components/TimeStretchDialog'
 import { AudioProcessDialog } from './components/AudioProcessDialog'
+import { ExportAudioDialog } from './components/ExportAudioDialog'
+import { MissingMediaDialog } from './components/MissingMediaDialog'
+import { RecoveryDialog } from './components/RecoveryDialog'
 import { BatchProcessDialog } from './components/BatchProcessDialog'
 import { EffectRack } from './components/EffectRack'
 import { TrackContextMenu } from './components/TrackHeader'
@@ -41,6 +44,11 @@ import { commandBus } from './commands/bus'
 import { registerAllCommands } from './commands/registry'
 import { installShortcuts } from './commands/shortcut'
 import { installPlayheadKeys } from './commands/playheadKeys'
+import {
+  DEFAULT_AUTO_RECOVERY_INTERVAL_MS,
+  normalizeAutoRecoveryEnabled,
+  normalizeAutoRecoveryIntervalMs,
+} from './project/recoveryOptions'
 
 const AUTOSAVE_MS = 60_000
 
@@ -54,6 +62,10 @@ export default function App() {
   const projectName = useProjectStore((s) => s.project.name)
   const isDirtyRef = useRef(isDirty)
   const projectPathRef = useRef(projectPath)
+  const [recoveryPrefs, setRecoveryPrefs] = useState({
+    enabled: true,
+    intervalMs: DEFAULT_AUTO_RECOVERY_INTERVAL_MS,
+  })
 
   useEffect(() => {
     isDirtyRef.current = isDirty
@@ -76,6 +88,37 @@ export default function App() {
 
   useEffect(() => {
     void useProjectStore.getState().restoreSession()
+  }, [])
+
+  // R1-C：读取/监听自动恢复偏好（应用级 state.json；首选项修改时广播）
+  useEffect(() => {
+    let disposed = false
+    void window.mondo
+      .getUserState()
+      .then((user) => {
+        if (disposed) return
+        setRecoveryPrefs({
+          enabled: normalizeAutoRecoveryEnabled(user.settings.autoRecoveryEnabled),
+          intervalMs: normalizeAutoRecoveryIntervalMs(user.settings.autoRecoveryIntervalMs),
+        })
+      })
+      .catch((err) => {
+        console.warn('[mondo] 读取自动恢复偏好失败:', err)
+      })
+    const onChanged = (event: Event) => {
+      const detail = (event as CustomEvent).detail as
+        | { enabled?: unknown; intervalMs?: unknown }
+        | undefined
+      setRecoveryPrefs({
+        enabled: normalizeAutoRecoveryEnabled(detail?.enabled),
+        intervalMs: normalizeAutoRecoveryIntervalMs(detail?.intervalMs),
+      })
+    }
+    window.addEventListener('mondo:recoveryPrefsChanged', onChanged)
+    return () => {
+      disposed = true
+      window.removeEventListener('mondo:recoveryPrefsChanged', onChanged)
+    }
   }, [])
 
   useEffect(() => {
@@ -110,6 +153,34 @@ export default function App() {
     }, AUTOSAVE_MS)
     return () => window.clearInterval(id)
   }, [saveProject])
+
+  // R1-C：崩溃恢复快照（脏工程变更后按偏好间隔防抖写入应用级恢复目录；不写目标工程目录）
+  useEffect(() => {
+    if (!recoveryPrefs.enabled) return
+    let timer = 0
+    let disposed = false
+    const unsub = useProjectStore.subscribe((state, prev) => {
+      if (state.recoveryInfo) return
+      if (state.project === prev.project) return
+      if (timer) window.clearTimeout(timer)
+      const attempt = () => {
+        if (disposed) return
+        const current = useProjectStore.getState()
+        if (!current.isDirty || current.recoveryInfo) return
+        if (getAudioEngine().isPlaying) {
+          timer = window.setTimeout(attempt, recoveryPrefs.intervalMs)
+          return
+        }
+        void current.writeRecoverySnapshot()
+      }
+      timer = window.setTimeout(attempt, recoveryPrefs.intervalMs)
+    })
+    return () => {
+      disposed = true
+      if (timer) window.clearTimeout(timer)
+      unsub()
+    }
+  }, [recoveryPrefs.enabled, recoveryPrefs.intervalMs])
 
   // L6: 注册所有命令 + 启动快捷键监听
   useEffect(() => {
@@ -188,6 +259,9 @@ export default function App() {
       <ClipPropertiesDialog />
       <TimeStretchDialog />
       <AudioProcessDialog />
+      <ExportAudioDialog />
+      <MissingMediaDialog />
+      <RecoveryDialog />
       <BatchProcessDialog />
       <TrackRenameDialog />
       <EffectRack />

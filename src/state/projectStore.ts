@@ -27,14 +27,34 @@ import { normalizeInputDeviceId } from '../audio/audioInput'
 import { UNDO_COALESCE_MS, UNDO_MAX_ENTRIES } from './undo'
 import { getAudioEngine } from '../audio/AudioEngine'
 import { loadSf2 } from '../audio/SoundFontLoader'
-import { formatErrorMessage, notifyError, notifyWarning } from './notificationStore'
+import { formatErrorMessage, notifyError, notifySuccess, notifyWarning } from './notificationStore'
 import { removeNotesInPunchRange } from '../performance/punch'
 import { useAudioHardwareStore } from './audioHardwareStore'
 import { useAssistantStore } from './assistantStore'
 import type { PersistedProject, MediaBufferEntry } from '../project/schema'
+import {
+  allocateSourceMediaId,
+  applyRelinkToClips,
+  computeMediaChecksum,
+  createSourceMediaEntry,
+  findMissingMediaRefs,
+  findSourceMediaByChecksum,
+  type MediaRefSummary,
+} from '../project/mediaModel'
 import { toPersisted, fromPersisted } from '../project/schema'
-import type { MediaBufferPayload, RecentProjectEntry, Sf2BufferPayload } from '../api/mondoApi'
+import type {
+  MediaBufferPayload,
+  RecentProjectEntry,
+  Sf2BufferPayload,
+  RecoveryInfo,
+  RecoverySnapshot,
+} from '../api/mondoApi'
 import { encodeWavFromBuffer } from '../audio/wavEncoder'
+import {
+  projectForAudioExport,
+  type AudioExportOptions,
+  type AudioExportPlan,
+} from '../export/exportScope'
 import {
   normalizeTimeTransformOptions,
   processTimePitch,
@@ -52,6 +72,13 @@ import type { ClipGroup, EffectInstance, InstrumentRef, SamplerSettings } from '
 import { TRACK_COLORS } from '../audio/Clip'
 import { defaultParams, type EffectParams, type EffectType } from '../audio/effects'
 import { effectRegistry } from '../audio/effects/registry'
+import {
+  applyProcessChainAsync,
+  isProcessChainNoOp,
+  normalizeProcessSteps,
+  type ProcessChainProgress,
+  type ProcessStep,
+} from '../audio/processChain'
 import { BUILT_IN_LOOPS, getBuiltinNotes, type Loop } from '../audio/Loop'
 import {
   defaultMetronomePattern,
@@ -151,6 +178,11 @@ interface ProjectState {
   isDirty: boolean
   projectPath: string | null
   recentProjects: RecentProjectEntry[]
+  removeRecentProject: (path: string) => Promise<void>
+  /** R1-A：当前工程缺失媒体条目（按 mediaId 聚合引用片段） */
+  missingMedia: MediaRefSummary[]
+  /** R1-C：启动检测到未正常退出时的恢复快照信息（null=无） */
+  recoveryInfo: RecoveryInfo | null
   /** 启动时正在恢复上次工程 */
   sessionRestoring: boolean
   sessionRestored: boolean
@@ -324,6 +356,39 @@ interface ProjectState {
     processId: string,
     params?: EffectParams,
   ) => Promise<{ ok: boolean; changed?: boolean; error?: string; duration?: number }>
+  /** R0-BS/R0-BT：按 Process 多步链离线处理当前音频片段（单事务可撤销；支持声道数变化；步骤级进度/取消） */
+  applyClipProcessChain: (
+    clipId: string,
+    steps: readonly ProcessStep[],
+    options?: {
+      onProgress?: (progress: ProcessChainProgress) => void
+      shouldCancel?: () => boolean
+    },
+  ) => Promise<{
+    ok: boolean
+    changed?: boolean
+    cancelled?: boolean
+    error?: string
+    duration?: number
+  }>
+  /** R0-BU：多片段顺序离线处理（单事务更新；步骤级进度/取消；支持声道数变化） */
+  applyClipsProcessChain: (
+    clipIds: readonly string[],
+    steps: readonly ProcessStep[],
+    options?: {
+      onProgress?: (
+        progress: ProcessChainProgress & { clipIndex: number; clipTotal: number },
+      ) => void
+      shouldCancel?: () => boolean
+    },
+  ) => Promise<{
+    ok: boolean
+    changed?: boolean
+    cancelled?: boolean
+    error?: string
+    duration?: number
+    processedCount?: number
+  }>
   toggleClipLock: (clipId: string) => void
   groupSelectedClips: () => string | null
   ungroupSelectedClips: () => void
@@ -338,7 +403,24 @@ interface ProjectState {
   resizeClipRight: (clipId: string, newDuration: number) => void
   splitClipAt: (clipId: string, atTime: number) => void
 
-  attachBufferToClip: (clipId: string, buffer: AudioBuffer) => void
+  attachBufferToClip: (
+    clipId: string,
+    buffer: AudioBuffer,
+  ) => { mediaId: string; reused: boolean } | null
+  /** R1-A：重新扫描缺失媒体（按 clip.buffer / engine buffer 判定） */
+  refreshMissingMedia: () => void
+  /** R1-A：重链指定缺失媒体到替换音频文件（解码后附着到所有引用 clip；可撤销） */
+  relinkMissingMedia: (
+    mediaId: string,
+    filePath: string,
+    fileName?: string,
+  ) => Promise<{ ok: boolean; error?: string; clipIds?: string[] }>
+  /** R1-C：写入应用级恢复快照（不写目标工程目录，不提示） */
+  writeRecoverySnapshot: () => Promise<boolean>
+  /** R1-C：从恢复快照恢复工程（保持未保存脏状态，清理快照） */
+  restoreRecoverySnapshot: () => Promise<boolean>
+  /** R1-C：丢弃恢复快照 */
+  discardRecoverySnapshot: () => Promise<void>
   getClip: (clipId: string) => AnyClip | undefined
   getTrack: (trackId: string) => AudioTrack | undefined
 
@@ -379,7 +461,9 @@ interface ProjectState {
   clearRecentProjects: () => Promise<void>
 
   // Persistence
-  saveProject: (dirPath?: string) => Promise<{ ok: boolean; dirPath: string | null }>
+  saveProject: (
+    dirPath?: string,
+  ) => Promise<{ ok: boolean; dirPath: string | null; error?: string }>
   loadProject: (dirPath: string, opts?: { silent?: boolean }) => Promise<boolean>
   newProject: () => void
 
@@ -522,6 +606,11 @@ interface ProjectState {
     reverbEnabled?: boolean
     reverbLevel?: number
   }) => Promise<ArrayBuffer>
+  /** R1-D：按解析后的导出范围/格式渲染字节（单轨可选 onlyTrackId 用于分轨） */
+  renderAudioExport: (
+    plan: AudioExportPlan,
+    options: AudioExportOptions & { onlyTrackId?: string | null },
+  ) => Promise<ArrayBuffer>
   /** 把 MIDI 片段用当前音色 / 效果 / 发送渲染成音频片段，放到新建音频轨。 */
   renderMidiClipToAudio: (clipId: string) => Promise<{ trackId: string; clipId: string } | null>
   // ===== L6 Effect Rack toggle =====
@@ -703,6 +792,84 @@ export const useProjectStore = create<ProjectState>((set, get) => {
     })
   }
 
+  const buildPersistencePayload = (
+    state: ProjectState,
+  ): {
+    projectJson: string
+    mediaBuffers: MediaBufferPayload[]
+    sf2Files: Sf2BufferPayload[]
+  } => {
+    const engine = getAudioEngine()
+    const mediaMap: Record<string, MediaBufferEntry> = {}
+    const mediaIdMap: Record<string, string> = {}
+    const usedIds = new Set<string>()
+    const projectMedia = state.project.media ?? {}
+    for (const id of Object.keys(projectMedia)) usedIds.add(id)
+    let mediaIndex = 0
+    for (const clip of state.project.clips) {
+      if (!isAudioClip(clip)) continue
+      if (mediaIdMap[clip.filePath]) continue
+      const buf = clip.buffer ?? engine.getBuffer(clip.filePath)
+      if (!buf) continue
+      const existingMedia = projectMedia[clip.filePath]
+      let mediaId: string
+      if (existingMedia) {
+        mediaId = clip.filePath
+      } else if (isSafeMediaId(clip.filePath) && !usedIds.has(clip.filePath)) {
+        mediaId = clip.filePath
+      } else {
+        const base = sanitizeMediaIdBase(clip.filePath)
+        mediaId = `m${String(mediaIndex++).padStart(3, '0')}_${base}`
+        while (usedIds.has(mediaId)) {
+          mediaId = `m${String(mediaIndex++).padStart(3, '0')}_${base}`
+        }
+      }
+      usedIds.add(mediaId)
+      mediaIdMap[clip.filePath] = mediaId
+      const bytes = encodeWavCached(buf)
+      const checksum = computeMediaChecksum(bytes)
+      mediaMap[mediaId] = {
+        mediaId,
+        name: existingMedia?.name || clip.name || basenameOf(clip.filePath),
+        buffer: bytes,
+        duration: buf.duration,
+        sampleRate: buf.sampleRate,
+        channels: buf.numberOfChannels,
+        bitDepth: 16,
+        checksum,
+      }
+    }
+    const persisted: PersistedProject = toPersisted(state.project, mediaMap, {
+      ui: {
+        trackHeight: state.ui.trackHeight,
+        view: state.ui.view,
+        reverbBusEnabled: state.ui.reverbBusEnabled,
+        reverbBusLevel: state.ui.reverbBusLevel,
+      },
+      snapping: { ...state.snapping },
+      favorites: [...state.favorites],
+      mediaIdMap,
+    })
+    const mediaBuffers: MediaBufferPayload[] = Object.values(mediaMap).map((m) => ({
+      mediaId: m.mediaId,
+      name: m.name,
+      buffer: m.buffer,
+    }))
+    const sf2Files: Sf2BufferPayload[] = []
+    const seenSf2 = new Set<string>()
+    for (const track of state.project.tracks) {
+      const source = track.instrument?.source
+      if (!source || !source.startsWith('file:') || seenSf2.has(source)) continue
+      const bytes = engine.getInstrumentBytes(source)
+      if (!bytes) continue
+      const name = source.slice('file:'.length).trim()
+      if (!name || name === '.' || name === '..' || /[\\/]/.test(name)) continue
+      seenSf2.add(source)
+      sf2Files.push({ name, buffer: bytes })
+    }
+    return { projectJson: JSON.stringify(persisted), mediaBuffers, sf2Files }
+  }
+
   return {
     project: initialProject,
     currentClipId: null,
@@ -721,6 +888,8 @@ export const useProjectStore = create<ProjectState>((set, get) => {
     isDirty: false,
     projectPath: null,
     recentProjects: [],
+    missingMedia: [],
+    recoveryInfo: null,
     sessionRestoring: false,
     sessionRestored: false,
     _lastLabel: null,
@@ -1616,59 +1785,124 @@ export const useProjectStore = create<ProjectState>((set, get) => {
     },
 
     applyClipProcess: async (clipId, processId, params) => {
-      const clip = get().project.clips.find((c) => c.id === clipId)
-      if (!clip || !isAudioClip(clip)) return { ok: false, error: '请选择音频片段' }
       const def = effectRegistry.get(processId)
       if (!def || (def.kind !== 'process' && def.kind !== 'both') || !def.apply) {
         return { ok: false, error: `未知离线处理算法：${processId}` }
       }
-      let normalized: EffectParams
+      return get().applyClipProcessChain(clipId, [{ processId, params: params ?? {} }])
+    },
+
+    applyClipProcessChain: async (clipId, steps, options) =>
+      get().applyClipsProcessChain([clipId], steps, options),
+
+    applyClipsProcessChain: async (clipIds, steps, options) => {
+      const uniqueIds = Array.from(new Set(clipIds))
+      const targetClips: AudioClip[] = []
+      for (const id of uniqueIds) {
+        const clip = get().project.clips.find((c) => c.id === id)
+        if (clip && isAudioClip(clip)) targetClips.push(clip)
+      }
+      if (targetClips.length === 0) return { ok: false, error: '请选择音频片段' }
+      if (!steps || steps.length === 0) return { ok: false, error: '请至少添加一个处理步骤' }
+      let normalized: ProcessStep[]
       try {
-        normalized = effectRegistry.normalizeParams(processId, params)
+        normalized = normalizeProcessSteps(steps)
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) }
       }
-      if (effectRegistry.isProcessNoOp(processId, normalized)) {
-        return { ok: true, changed: false, duration: clip.duration }
+      if (isProcessChainNoOp(normalized)) {
+        return {
+          ok: true,
+          changed: false,
+          duration: targetClips[0]!.duration,
+          processedCount: 0,
+        }
       }
       const engine = getAudioEngine()
-      const srcBuffer = clip.buffer ?? engine.getBuffer(clip.filePath)
-      if (!srcBuffer) return { ok: false, error: '片段缺少可用音频缓冲' }
-      const sampleRate = srcBuffer.sampleRate
-      const startSample = Math.max(0, Math.round((clip.offset ?? 0) * sampleRate))
-      const maxLen = srcBuffer.length - startSample
-      if (maxLen <= 1) return { ok: false, error: '片段长度不足，无法处理' }
-      const length = Math.max(1, Math.min(maxLen, Math.round(clip.duration * sampleRate)))
-      const channels: Float32Array[] = []
-      for (let c = 0; c < srcBuffer.numberOfChannels; c++) {
-        channels.push(srcBuffer.getChannelData(c).slice(startSample, startSample + length))
+      const chainLabel = normalized
+        .map((step) => effectRegistry.get(step.processId)?.name ?? step.processId)
+        .join(' → ')
+      const results: Array<{
+        clipId: string
+        key: string
+        out: AudioBuffer
+        label: string
+      }> = []
+      const total = targetClips.length
+      for (let index = 0; index < total; index++) {
+        const clip = targetClips[index]!
+        const srcBuffer = clip.buffer ?? engine.getBuffer(clip.filePath)
+        if (!srcBuffer) {
+          return { ok: false, error: `片段 ${clip.name} 缺少可用音频缓冲` }
+        }
+        const sampleRate = srcBuffer.sampleRate
+        const startSample = Math.max(0, Math.round((clip.offset ?? 0) * sampleRate))
+        const maxLen = srcBuffer.length - startSample
+        if (maxLen <= 1) {
+          return { ok: false, error: `片段 ${clip.name} 长度不足，无法处理` }
+        }
+        const length = Math.max(1, Math.min(maxLen, Math.round(clip.duration * sampleRate)))
+        const channels: Float32Array[] = []
+        for (let c = 0; c < srcBuffer.numberOfChannels; c++) {
+          channels.push(srcBuffer.getChannelData(c).slice(startSample, startSample + length))
+        }
+        let processed: Float32Array[]
+        try {
+          const outcome = await applyProcessChainAsync(channels, normalized, {
+            shouldCancel: options?.shouldCancel,
+            onProgress: (progress) =>
+              options?.onProgress?.({
+                ...progress,
+                clipIndex: index,
+                clipTotal: total,
+              }),
+          })
+          if (!outcome.ok) {
+            return { ok: false, cancelled: true, error: '已取消处理，未修改工程' }
+          }
+          processed = outcome.channels
+        } catch (err) {
+          return { ok: false, error: err instanceof Error ? err.message : String(err) }
+        }
+        const outChannels = Math.max(1, processed.length)
+        const out = engine
+          .ensureContext()
+          .createBuffer(outChannels, Math.max(1, processed[0]?.length ?? 1), sampleRate)
+        for (let c = 0; c < outChannels; c++) {
+          if (processed[c]) out.copyToChannel(processed[c]!, c)
+        }
+        results.push({
+          clipId: clip.id,
+          key: `process_chain_${clip.id}_${Date.now().toString(36)}_${index}`,
+          out,
+          label: `${clip.name}_${chainLabel}`,
+        })
       }
-      let processed: Float32Array[]
-      try {
-        processed = effectRegistry.applyProcess(processId, channels, normalized)
-      } catch (err) {
-        return { ok: false, error: err instanceof Error ? err.message : String(err) }
+      for (const result of results) {
+        engine.setBuffer(result.key, result.out, result.label)
       }
-      const out = engine.ensureContext().createBuffer(
-        srcBuffer.numberOfChannels,
-        Math.max(1, processed[0]?.length ?? 1),
-        sampleRate,
-      )
-      for (let c = 0; c < srcBuffer.numberOfChannels; c++) {
-        if (processed[c]) out.copyToChannel(processed[c]!, c)
-      }
-      const safeId = processId.replace(/[^a-z0-9]+/gi, '_')
-      const key = `process_${safeId}_${clip.id}_${Date.now().toString(36)}`
-      engine.setBuffer(key, out, `${clip.name}_${def.name}`)
-      updateProject(`applyClipProcess:${processId}`, (p) => ({
+      const byId = new Map(results.map((result) => [result.clipId, result]))
+      updateProject('applyClipProcessChain', (p) => ({
         ...p,
-        clips: p.clips.map((c) =>
-          c.id === clipId && isAudioClip(c)
-            ? { ...c, filePath: key, buffer: out, offset: 0, duration: out.duration }
-            : c,
-        ),
+        clips: p.clips.map((c) => {
+          const result = byId.get(c.id)
+          return result && isAudioClip(c)
+            ? {
+                ...c,
+                filePath: result.key,
+                buffer: result.out,
+                offset: 0,
+                duration: result.out.duration,
+              }
+            : c
+        }),
       }))
-      return { ok: true, changed: true, duration: out.duration }
+      return {
+        ok: true,
+        changed: true,
+        duration: results[0]?.out.duration,
+        processedCount: results.length,
+      }
     },
 
     toggleClipLock: (clipId) => {
@@ -1839,10 +2073,195 @@ export const useProjectStore = create<ProjectState>((set, get) => {
 
     attachBufferToClip: (clipId, buffer) => {
       const state = get()
+      const clip = state.project.clips.find((c) => c.id === clipId)
+      if (!clip || !isAudioClip(clip)) return null
+      const mediaTable = state.project.media ?? {}
+      const bytes = encodeWavCached(buffer)
+      const checksum = computeMediaChecksum(bytes)
+      const current = mediaTable[clip.filePath]
+      let mediaId = clip.filePath
+      let reused = false
+      if (current) {
+        if (!current.checksum || current.checksum === checksum) {
+          mediaId = clip.filePath
+        } else {
+          mediaId = allocateSourceMediaId(clip.filePath, Object.keys(mediaTable), checksum)
+        }
+      } else {
+        const duplicate = findSourceMediaByChecksum(mediaTable, checksum)
+        if (duplicate) {
+          mediaId = duplicate.id
+          reused = true
+        } else {
+          mediaId = allocateSourceMediaId(clip.filePath, Object.keys(mediaTable), checksum)
+        }
+      }
+      const sourceName =
+        mediaTable[mediaId]?.name || clip.name || basenameOf(clip.filePath)
+      const entry = createSourceMediaEntry(mediaId, sourceName, buffer, checksum, 16)
       const clips = state.project.clips.map((c) =>
-        c.id === clipId ? { ...c, buffer, duration: buffer.duration } : c,
+        c.id === clipId && isAudioClip(c)
+          ? { ...c, filePath: mediaId, buffer, duration: buffer.duration }
+          : c,
       )
-      set({ project: { ...state.project, clips } })
+      set({
+        project: {
+          ...state.project,
+          clips,
+          media: { ...mediaTable, [mediaId]: entry },
+        },
+      })
+      getAudioEngine().setBuffer(mediaId, buffer, entry.name)
+      return { mediaId, reused }
+    },
+
+    refreshMissingMedia: () => {
+      const engine = getAudioEngine()
+      set({
+        missingMedia: findMissingMediaRefs(
+          get().project.clips,
+          (clip) => !!clip.buffer || !!engine.getBuffer(clip.filePath),
+        ),
+      })
+    },
+
+    relinkMissingMedia: async (mediaId, filePath, fileName) => {
+      const entry = get().missingMedia.find((item) => item.mediaId === mediaId)
+      if (!entry) return { ok: false, error: '未找到缺失媒体条目' }
+      try {
+        const bytes = await window.mondo.readFileBytes(filePath)
+        const engine = getAudioEngine()
+        const name = fileName?.trim() || basenameOf(filePath)
+        const buffer = await engine.loadWav(bytes, mediaId, name)
+        const result = applyRelinkToClips(get().project.clips, mediaId, buffer)
+        if (result.clipIds.length === 0) {
+          return { ok: false, error: '没有音频片段引用该媒体' }
+        }
+        const archive = encodeWavCached(buffer)
+        const checksum = computeMediaChecksum(archive)
+        updateProject('relinkMissingMedia', (p) => ({
+          ...p,
+          clips: result.clips,
+          media: {
+            ...(p.media ?? {}),
+            [mediaId]: createSourceMediaEntry(mediaId, name, buffer, checksum, 16),
+          },
+        }))
+        get().refreshMissingMedia()
+        return { ok: true, clipIds: result.clipIds }
+      } catch (err) {
+        return { ok: false, error: formatErrorMessage(err) }
+      }
+    },
+
+    writeRecoverySnapshot: async () => {
+      const state = get()
+      if (!state.isDirty || state.recoveryInfo) return false
+      try {
+        const payload = buildPersistencePayload(state)
+        const result = await window.mondo.writeRecovery(
+          payload.projectJson,
+          payload.mediaBuffers,
+          payload.sf2Files,
+          state.projectPath,
+        )
+        return result.ok
+      } catch (err) {
+        console.warn('[mondo] 写入恢复快照失败:', err)
+        return false
+      }
+    },
+
+    restoreRecoverySnapshot: async () => {
+      try {
+        const snapshot = await window.mondo.readRecovery()
+        if (!snapshot) {
+          set({ recoveryInfo: null })
+          return false
+        }
+        const engine = getAudioEngine()
+        engine.clearInstruments()
+        engine.clearBuffers()
+        const sf2Errors: string[] = []
+        for (const f of snapshot.sf2Files ?? []) {
+          try {
+            const sf = await loadSf2(engine.ensureContext(), f.buffer)
+            engine.setInstrument(`file:${f.name}`, sf, f.buffer)
+          } catch (err) {
+            sf2Errors.push(`${f.name}: ${formatErrorMessage(err)}`)
+          }
+        }
+        const mediaBuffers: Record<string, AudioBuffer> = {}
+        for (const m of snapshot.mediaFiles) {
+          const buf = await engine.loadWav(m.buffer, m.mediaId, m.name)
+          mediaBuffers[m.mediaId] = buf
+        }
+        const loaded = fromPersisted(snapshot.projectJson as PersistedProject, mediaBuffers)
+        const missingMedia = findMissingMediaRefs(
+          loaded.project.clips,
+          (clip) => !!clip.buffer || !!engine.getBuffer(clip.filePath),
+        )
+        engine.resetTracks()
+        set({
+          project: loaded.project,
+          ui: {
+            ...DEFAULT_UI,
+            trackHeight: loaded.ui.trackHeight,
+            view: loaded.ui.view === 'mixer' ? 'arrange' : loaded.ui.view ?? 'arrange',
+            reverbBusEnabled: loaded.ui.reverbBusEnabled ?? true,
+            reverbBusLevel: loaded.ui.reverbBusLevel ?? 0.5,
+          },
+          snapping: { ...DEFAULT_SNAPPING, ...loaded.snapping },
+          favorites: loaded.favorites,
+          helpOpen: null,
+          userLoops: [],
+          isDirty: true,
+          projectPath: snapshot.sourceDir,
+          missingMedia,
+          recoveryInfo: null,
+          past: [],
+          future: [],
+          _lastLabel: null,
+          _lastCommitAt: 0,
+          selection: null,
+          viewport: null,
+          clipboard: null,
+          selectedClipIds: [],
+          currentTrackId: null,
+          currentClipId: null,
+          currentTime: 0,
+          arrangeTime: 0,
+          playStartMarker: null,
+          isPlaying: false,
+          isPaused: false,
+          loopStart: null,
+          loopEnd: null,
+        })
+        lastCommittedProject = snapshotProject(loaded.project)
+        engine.setReverbBusEnabled(loaded.ui.reverbBusEnabled ?? true)
+        engine.setReverbBusLevel(loaded.ui.reverbBusLevel ?? 0.5)
+        engine.setMasterGain(loaded.project.masterGain ?? 1)
+        syncMetronomeToEngine()
+        for (const t of loaded.project.tracks) {
+          if (t.sends?.reverb !== undefined) {
+            engine.setTrackSend(t.id, t.sends.reverb)
+          }
+        }
+        await window.mondo.clearRecovery()
+        notifySuccess('已恢复未保存工程', snapshot.sourceDir ?? snapshot.savedAt)
+        if (sf2Errors.length > 0) {
+          notifyWarning('部分恢复 SF2 音色文件载入失败', sf2Errors.slice(0, 8).join('\n'))
+        }
+        return true
+      } catch (err) {
+        notifyError('恢复工程失败', formatErrorMessage(err))
+        return false
+      }
+    },
+
+    discardRecoverySnapshot: async () => {
+      await window.mondo.clearRecovery()
+      set({ recoveryInfo: null })
     },
 
     getClip: (clipId) => get().project.clips.find((c) => c.id === clipId),
@@ -2053,6 +2472,14 @@ export const useProjectStore = create<ProjectState>((set, get) => {
 
         set({ recentProjects: recent })
 
+        // R1-C：检测上次未正常退出留下的恢复快照（仅提示，不自动覆盖当前工程）
+        try {
+          const recovery = await window.mondo.readRecoveryInfo()
+          if (recovery) set({ recoveryInfo: recovery })
+        } catch (err) {
+          console.warn('[mondo] 检查恢复快照失败:', err)
+        }
+
         if (user.settings.restoreLastProject && last) {
           const ok = await get().loadProject(last, { silent: true })
           if (!ok) {
@@ -2077,6 +2504,11 @@ export const useProjectStore = create<ProjectState>((set, get) => {
       }
     },
 
+    removeRecentProject: async (path) => {
+      const recent = await window.mondo.removeRecentProject(path)
+      set({ recentProjects: recent })
+    },
+
     // ===== Persistence =====
 
     saveProject: async (dirPath?: string) => {
@@ -2086,78 +2518,26 @@ export const useProjectStore = create<ProjectState>((set, get) => {
         target = await window.mondo.pickProjectDirectory('save')
         if (!target) return { ok: false, dirPath: null }
       }
-      // Collect media payloads from engine buffers, and assign safe media IDs.
-      const engine = getAudioEngine()
-      const mediaMap: Record<string, MediaBufferEntry> = {}
-      const mediaIdMap: Record<string, string> = {}
-      const usedIds = new Set<string>()
-      let mediaIndex = 0
-      for (const clip of state.project.clips) {
-        if (!isAudioClip(clip)) continue
-        if (mediaIdMap[clip.filePath]) continue
-        const buf = engine.getBuffer(clip.filePath)
-        if (!buf) continue
-        let mediaId: string
-        if (isSafeMediaId(clip.filePath) && !usedIds.has(clip.filePath)) {
-          mediaId = clip.filePath
-        } else {
-          const base = sanitizeMediaIdBase(clip.filePath)
-          mediaId = `m${String(mediaIndex++).padStart(3, '0')}_${base}`
-          while (usedIds.has(mediaId)) {
-            mediaId = `m${String(mediaIndex++).padStart(3, '0')}_${base}`
-          }
+      const payload = buildPersistencePayload(state)
+      try {
+        const result = await window.mondo.saveProject(
+          target,
+          payload.projectJson,
+          payload.mediaBuffers,
+          payload.sf2Files,
+        )
+        if (result.ok) {
+          set({
+            isDirty: false,
+            projectPath: result.dirPath,
+          })
+          void window.mondo.clearRecovery()
+          get().pushRecent(result.dirPath)
         }
-        usedIds.add(mediaId)
-        mediaIdMap[clip.filePath] = mediaId
-        mediaMap[mediaId] = {
-          mediaId,
-          name: clip.name || basenameOf(clip.filePath),
-          buffer: encodeWavCached(buf),
-        }
+        return { ok: result.ok, dirPath: result.dirPath }
+      } catch (err) {
+        return { ok: false, dirPath: null, error: formatErrorMessage(err) }
       }
-      const persisted: PersistedProject = toPersisted(state.project, mediaMap, {
-        ui: {
-          trackHeight: state.ui.trackHeight,
-          view: state.ui.view,
-          reverbBusEnabled: state.ui.reverbBusEnabled,
-          reverbBusLevel: state.ui.reverbBusLevel,
-        },
-        snapping: { ...state.snapping },
-        favorites: [...state.favorites],
-        mediaIdMap,
-      })
-      const mediaBuffers: MediaBufferPayload[] = Object.values(mediaMap).map((m) => ({
-        mediaId: m.mediaId,
-        name: m.name,
-        buffer: m.buffer,
-      }))
-      // R0-AF：把工程引用的 SF2 原始字节随工程写入 media/instruments，供重开工程重新绑定。
-      const sf2Files: Sf2BufferPayload[] = []
-      const seenSf2 = new Set<string>()
-      for (const track of state.project.tracks) {
-        const source = track.instrument?.source
-        if (!source || !source.startsWith('file:') || seenSf2.has(source)) continue
-        const bytes = engine.getInstrumentBytes(source)
-        if (!bytes) continue
-        const name = source.slice('file:'.length).trim()
-        if (!name || name === '.' || name === '..' || /[\\/]/.test(name)) continue
-        seenSf2.add(source)
-        sf2Files.push({ name, buffer: bytes })
-      }
-      const result = await window.mondo.saveProject(
-        target,
-        JSON.stringify(persisted),
-        mediaBuffers,
-        sf2Files,
-      )
-      if (result.ok) {
-        set({
-          isDirty: false,
-          projectPath: result.dirPath,
-        })
-        get().pushRecent(result.dirPath)
-      }
-      return { ok: result.ok, dirPath: result.dirPath }
     },
 
     loadProject: async (dirPath: string, opts?: { silent?: boolean }) => {
@@ -2166,6 +2546,8 @@ export const useProjectStore = create<ProjectState>((set, get) => {
         const engine = getAudioEngine()
         // R0-AF：用工程内 SF2 文件重建音色缓存；旧的会话音色不跨工程泄漏。
         engine.clearInstruments()
+        // R1-B：清空旧媒体缓冲，确保缺失文件不被上次会话缓存误判为可用
+        engine.clearBuffers()
         const sf2LoadErrors: string[] = []
         for (const f of result.sf2Files ?? []) {
           try {
@@ -2183,6 +2565,10 @@ export const useProjectStore = create<ProjectState>((set, get) => {
           mediaBuffers[m.mediaId] = buf
         }
         const loaded = fromPersisted(result.projectJson as PersistedProject, mediaBuffers)
+        const missingMedia = findMissingMediaRefs(
+          loaded.project.clips,
+          (clip) => !!clip.buffer || !!engine.getBuffer(clip.filePath),
+        )
         engine.resetTracks()
         set({
           project: loaded.project,
@@ -2199,6 +2585,7 @@ export const useProjectStore = create<ProjectState>((set, get) => {
           userLoops: [],
           isDirty: false,
           projectPath: dirPath,
+          missingMedia,
           past: [],
           future: [],
           _lastLabel: null,
@@ -2277,6 +2664,7 @@ export const useProjectStore = create<ProjectState>((set, get) => {
         project: fresh,
         isDirty: false,
         projectPath: null,
+        missingMedia: [],
         past: [],
         future: [],
         _lastLabel: null,
@@ -2396,6 +2784,7 @@ export const useProjectStore = create<ProjectState>((set, get) => {
         return s
       })
       // 上面那段写得太乱，下面用更直接的写法重做
+      let createdClipIds: string[] = []
       set((s) => {
         const newClips = s.project.clips.filter((c) => c.id !== clip.id)
         // 1) 把整段 buffer 重新算出来（删区间后的全长）
@@ -2416,8 +2805,15 @@ export const useProjectStore = create<ProjectState>((set, get) => {
             buffer: rightBuffer,
           })
         }
+        createdClipIds = newClips.filter((c) => c.id !== clip.id || leftBuffer).map((c) => c.id)
         return { project: { ...s.project, clips: newClips } }
       })
+      for (const id of createdClipIds) {
+        const binding = get().project.clips.find((c) => c.id === id)
+        if (binding && isAudioClip(binding) && binding.buffer) {
+          get().attachBufferToClip(id, binding.buffer)
+        }
+      }
       commit('deleteSelection')
       set({ selection: null })
     },
@@ -2440,6 +2836,8 @@ export const useProjectStore = create<ProjectState>((set, get) => {
           ),
         },
       }))
+      // R1-B：裁剪后的内容视为新 SourceMedia（避免修改仍被其它 clip 共享的原媒体）
+      get().attachBufferToClip(clip.id, newBuffer)
       commit('trimSelection')
       set({ selection: null })
     },
@@ -2477,7 +2875,8 @@ export const useProjectStore = create<ProjectState>((set, get) => {
       set((s) => ({
         project: { ...s.project, clips: [...s.project.clips, newClip] },
       }))
-      // 把新 buffer 也丢进 engine 的 buffer cache（key = newId）
+      // R1-B：注册 SourceMedia（新 buffer 独立 mediaId）并缓存到 engine
+      get().attachBufferToClip(newClip.id, newBuffer)
       engine.setBuffer(newId, newBuffer, state.clipboard.name)
       commit('pasteAtPlayhead')
     },
@@ -3046,6 +3445,36 @@ export const useProjectStore = create<ProjectState>((set, get) => {
       }
     },
 
+    renderAudioExport: async (plan, options) => {
+      set({ isBouncing: true, bounceProgress: 0 })
+      try {
+        const s = get()
+        const scoped = projectForAudioExport(s.project, plan, options.onlyTrackId ?? null)
+        const { bounceProject } = await import('../audio/Bounce')
+        const buffer = await bounceProject(scoped, {
+          startSec: plan.startSec,
+          endSec: plan.endSec,
+          sampleRate: options.sampleRate,
+          channels: options.channels,
+          includeMidi: true,
+          reverbEnabled: s.ui.reverbBusEnabled,
+          reverbLevel: s.ui.reverbBusLevel,
+        })
+        let bytes: ArrayBuffer
+        if (options.format === 'mp3') {
+          const wav = encodeWavFromBuffer(buffer)
+          bytes = await window.mondo.encodeMp3(wav, options.mp3Bitrate)
+        } else {
+          bytes = encodeWavFromBuffer(buffer, { bitDepth: options.bitDepth })
+        }
+        set({ isBouncing: false, bounceProgress: 1 })
+        return bytes
+      } catch (err) {
+        set({ isBouncing: false, bounceProgress: 0 })
+        throw err
+      }
+    },
+
     renderMidiClipToAudio: async (clipId) => {
       const s = get()
       const clip = s.project.clips.find((c) => c.id === clipId)
@@ -3090,6 +3519,8 @@ export const useProjectStore = create<ProjectState>((set, get) => {
           selectedClipIds: [audioClip.id],
           currentClipId: audioClip.id,
         }))
+        // R1-B：把渲染输出登记为独立 SourceMedia 后再提交单步撤销
+        get().attachBufferToClip(audioClip.id, buffer)
         commit('renderMidiToAudio')
         get().setTrackMute(sourceTrack.id, true)
         set({ isBouncing: false, bounceProgress: 1 })

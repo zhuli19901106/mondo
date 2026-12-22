@@ -16,6 +16,7 @@
     "electron.vite.config.ts",
     "src/api/**/*.ts",
     "src/audio/Metronome.ts",
-    "src/audio/audioHardwareOptions.ts"
+    "src/audio/audioHardwareOptions.ts",
+    "src/project/recoveryOptions.ts"
   ]
 }

@@ -16,6 +16,11 @@ import {
   normalizeAudioInputChannelMap,
   normalizeAudioLatencyMode,
 } from '../../src/audio/audioHardwareOptions'
+import {
+  normalizeAutoRecoveryEnabled,
+  normalizeAutoRecoveryIntervalMs,
+  DEFAULT_AUTO_RECOVERY_INTERVAL_MS,
+} from '../../src/project/recoveryOptions'
 
 export const USER_STATE_VERSION = 1
 export const RECENT_MAX = 12
@@ -29,6 +34,8 @@ const DEFAULT_SETTINGS: MondoSettings = {
   disabledAudioOutputIds: [],
   audioLatencyMode: 'interactive',
   audioInputChannelMap: 'auto',
+  autoRecoveryEnabled: true,
+  autoRecoveryIntervalMs: DEFAULT_AUTO_RECOVERY_INTERVAL_MS,
 }
 
 export function mondoHomeDir(): string {
@@ -130,6 +137,8 @@ function cleanSettings(value: unknown): MondoSettings {
     disabledAudioOutputIds: cleanDisabledDeviceIds(record['disabledAudioOutputIds']),
     audioLatencyMode: normalizeAudioLatencyMode(record['audioLatencyMode']),
     audioInputChannelMap: normalizeAudioInputChannelMap(record['audioInputChannelMap']),
+    autoRecoveryEnabled: normalizeAutoRecoveryEnabled(record['autoRecoveryEnabled']),
+    autoRecoveryIntervalMs: normalizeAutoRecoveryIntervalMs(record['autoRecoveryIntervalMs']),
   }
 }
 
@@ -241,6 +250,17 @@ export async function addRecentProject(
 export async function clearRecentProjects(): Promise<MondoUserState> {
   return updateUserState((state) => {
     state.recent = []
+    return state
+  })
+}
+
+export async function removeRecentProject(dirPath: string): Promise<MondoUserState> {
+  return updateUserState((state) => {
+    const key = dirPath.toLowerCase()
+    state.recent = state.recent.filter((p) => p.path.toLowerCase() !== key)
+    if (state.lastProjectPath && state.lastProjectPath.toLowerCase() === key) {
+      state.lastProjectPath = null
+    }
     return state
   })
 }

@@ -38,6 +38,17 @@ export interface LoadResult {
   sf2Files?: Sf2BufferPayload[]
 }
 
+export interface RecoveryInfo {
+  savedAt: string
+  sourceDir: string | null
+  name: string
+}
+
+export interface RecoverySnapshot extends LoadResult {
+  savedAt: string
+  sourceDir: string | null
+}
+
 export interface OpenMusicXmlResult {
   filePath: string
   fileName: string
@@ -101,6 +112,10 @@ export interface MondoSettings {
   audioLatencyMode?: AudioLatencyMode
   /** R0-BK：录音输入声道映射偏好（auto/swap/left-both/right-both） */
   audioInputChannelMap?: AudioInputChannelMap
+  /** R1-C：自动写入崩溃恢复快照（默认开启） */
+  autoRecoveryEnabled?: boolean
+  /** R1-C：恢复快照防抖间隔 ms（500..10000，默认 1200） */
+  autoRecoveryIntervalMs?: number
 }
 
 export interface MidiPermissionState {
@@ -245,6 +260,15 @@ export interface MondoApi {
     sf2Files?: Sf2BufferPayload[],
   ) => Promise<{ ok: boolean; dirPath: string }>
   loadProject: (dirPath: string) => Promise<LoadResult>
+  writeRecovery: (
+    projectJson: string,
+    mediaBuffers: MediaBufferPayload[],
+    sf2Files?: Sf2BufferPayload[],
+    sourceDir?: string | null,
+  ) => Promise<{ ok: boolean; savedAt: string }>
+  readRecoveryInfo: () => Promise<RecoveryInfo | null>
+  readRecovery: () => Promise<RecoverySnapshot | null>
+  clearRecovery: () => Promise<boolean>
   setProjectDir: (dirPath: string | null) => Promise<boolean>
   listMedia: (dirPath: string) => Promise<MediaListEntry[]>
   listProjectTree: () => Promise<ProjectTreeEntry[]>
@@ -283,6 +307,9 @@ export interface MondoApi {
   getRecentProjects: () => Promise<RecentProjectEntry[]>
   addRecentProject: (path: string) => Promise<RecentProjectEntry[]>
   clearRecentProjects: () => Promise<RecentProjectEntry[]>
+  removeRecentProject: (path: string) => Promise<RecentProjectEntry[]>
+  projectDirExists: (dirPath: string) => Promise<boolean>
+  projectHasProject: (dirPath: string) => Promise<boolean>
   setLastProject: (path: string | null) => Promise<boolean>
   setUserSettings: (patch: Partial<MondoSettings>) => Promise<MondoUserState>
   getMondoHome: () => Promise<string>
