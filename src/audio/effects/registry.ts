@@ -503,6 +503,102 @@ function applyTimeStretchProcess(
   return processTimePitch(channels, opts)
 }
 
+function cloneChannels(channels: readonly Float32Array[]): Float32Array[] {
+  return channels.map((channel) => new Float32Array(channel))
+}
+
+function applyDcOffsetProcess(channels: readonly Float32Array[]): Float32Array[] {
+  return channels.map((channel) => {
+    const out = new Float32Array(channel.length)
+    if (channel.length === 0) return out
+    let sum = 0
+    for (let i = 0; i < channel.length; i++) sum += channel[i] ?? 0
+    const mean = sum / channel.length
+    for (let i = 0; i < channel.length; i++) out[i] = (channel[i] ?? 0) - mean
+    return out
+  })
+}
+
+function applyFadeProcess(
+  channels: readonly Float32Array[],
+  params: EffectParams,
+): Float32Array[] {
+  const fadeIn = clamp(Number.isFinite(params.fadeIn) ? params.fadeIn! : 0.1, 0, 0.5)
+  const fadeOut = clamp(Number.isFinite(params.fadeOut) ? params.fadeOut! : 0.1, 0, 0.5)
+  return channels.map((channel) => {
+    const n = channel.length
+    const out = new Float32Array(channel)
+    const inFrames = Math.round(n * fadeIn)
+    const outFrames = Math.round(n * fadeOut)
+    for (let i = 0; i < inFrames && i < n; i++) {
+      out[i] = (out[i] ?? 0) * (inFrames > 1 ? i / (inFrames - 1) : 0)
+    }
+    for (let k = 0; k < outFrames && k < n; k++) {
+      const idx = n - 1 - k
+      out[idx] = (out[idx] ?? 0) * (outFrames > 1 ? k / (outFrames - 1) : 0)
+    }
+    return out
+  })
+}
+
+function applyReverseProcess(channels: readonly Float32Array[]): Float32Array[] {
+  return channels.map((channel) => {
+    const out = new Float32Array(channel.length)
+    for (let i = 0; i < channel.length; i++) out[i] = channel[channel.length - 1 - i] ?? 0
+    return out
+  })
+}
+
+function applyChannelConvertProcess(
+  channels: readonly Float32Array[],
+  params: EffectParams,
+): Float32Array[] {
+  const mode = Math.round(params.mode ?? 0) >= 1 ? 1 : 0
+  if (channels.length === 0) return []
+  if (mode === 0) {
+    if (channels.length <= 1) return cloneChannels(channels)
+    const len = channels[0]?.length ?? 0
+    const out = new Float32Array(len)
+    const count = channels.length
+    for (const channel of channels) {
+      for (let i = 0; i < len; i++) out[i] = (out[i] ?? 0) + (channel[i] ?? 0) / count
+    }
+    return [out]
+  }
+  if (channels.length === 1) {
+    return [new Float32Array(channels[0]!), new Float32Array(channels[0]!)]
+  }
+  return cloneChannels(channels)
+}
+
+function applyRmsNormalizeProcess(
+  channels: readonly Float32Array[],
+  params: EffectParams,
+): Float32Array[] {
+  const targetDb = clamp(
+    Number.isFinite(params.targetRmsDb) ? params.targetRmsDb! : -18,
+    -40,
+    0,
+  )
+  let sumSq = 0
+  let count = 0
+  for (const channel of channels) {
+    for (let i = 0; i < channel.length; i++) {
+      const v = channel[i] ?? 0
+      sumSq += v * v
+      count++
+    }
+  }
+  const rms = count > 0 ? Math.sqrt(sumSq / count) : 0
+  if (rms <= 1e-9) return cloneChannels(channels)
+  const factor = Math.pow(10, targetDb / 20) / rms
+  return channels.map((channel) => {
+    const out = new Float32Array(channel.length)
+    for (let i = 0; i < channel.length; i++) out[i] = (channel[i] ?? 0) * factor
+    return out
+  })
+}
+
 const PROCESS_DEFINITIONS: readonly EffectDefinition[] = [
   {
     id: 'process:gain',
@@ -548,6 +644,86 @@ const PROCESS_DEFINITIONS: readonly EffectDefinition[] = [
     manualPath: '音频片段右键/命令面板 → 处理片段… → 变速变调；或 变速变调…',
     keywords: ['process', 'stretch', 'pitch', '变速', '变调', '时间'],
     apply: applyTimeStretchProcess,
+  },
+  {
+    id: 'process:dcOffset',
+    name: '去除直流偏移',
+    kind: 'process',
+    category: 'restoration',
+    description: '减去每个声道的平均采样值（DC offset）',
+    scopes: ['clip', 'file'],
+    params: [],
+    defaults: {},
+    docsAnchor: 'process:dcOffset',
+    manualPath: '音频片段右键/命令面板 → 处理片段… → 去除直流偏移',
+    keywords: ['process', 'dc', 'offset', '直流', '偏移'],
+    apply: applyDcOffsetProcess,
+  },
+  {
+    id: 'process:fade',
+    name: '淡入淡出',
+    kind: 'process',
+    category: 'amplitude',
+    description: '线性淡入/淡出（占片段比例 0..50%，默认各 10%）',
+    scopes: ['clip', 'file'],
+    params: [
+      param('fadeIn', '淡入', 0, 0.5, 0.1, 0.01, 'percent'),
+      param('fadeOut', '淡出', 0, 0.5, 0.1, 0.01, 'percent'),
+    ],
+    defaults: { fadeIn: 0.1, fadeOut: 0.1 },
+    docsAnchor: 'process:fade',
+    manualPath: '音频片段右键/命令面板 → 处理片段… → 淡入淡出',
+    keywords: ['process', 'fade', '淡入', '淡出'],
+    apply: applyFadeProcess,
+  },
+  {
+    id: 'process:reverse',
+    name: '反转',
+    kind: 'process',
+    category: 'timePitch',
+    description: '将每个声道按时间倒序排列（片段反转）',
+    scopes: ['clip', 'file'],
+    params: [],
+    defaults: {},
+    docsAnchor: 'process:reverse',
+    manualPath: '音频片段右键/命令面板 → 处理片段… → 反转',
+    keywords: ['process', 'reverse', '反转', '倒放'],
+    apply: applyReverseProcess,
+  },
+  {
+    id: 'process:channelConvert',
+    name: '声道转换',
+    kind: 'process',
+    category: 'stereo',
+    description: '立体声平均合并为单声道，或单声道复制为双声道',
+    scopes: ['clip', 'file'],
+    params: [
+      param('mode', '模式', 0, 1, 0, 1, 'options', {
+        options: [
+          { value: 0, label: '合并为单声道' },
+          { value: 1, label: '复制为立体声' },
+        ],
+      }),
+    ],
+    defaults: { mode: 0 },
+    docsAnchor: 'process:channelConvert',
+    manualPath: '音频片段右键/命令面板 → 处理片段… → 声道转换',
+    keywords: ['process', 'channel', 'mono', 'stereo', '声道', '单声道', '立体声'],
+    apply: applyChannelConvertProcess,
+  },
+  {
+    id: 'process:rmsNormalize',
+    name: 'RMS 标准化',
+    kind: 'process',
+    category: 'amplitude',
+    description: '按全声道均方根（RMS）缩放到目标 dBFS（静音保持静音）',
+    scopes: ['clip', 'file'],
+    params: [db('targetRmsDb', '目标 RMS', -40, 0, -18, 0.5)],
+    defaults: { targetRmsDb: -18 },
+    docsAnchor: 'process:rmsNormalize',
+    manualPath: '音频片段右键/命令面板 → 处理片段… → RMS 标准化',
+    keywords: ['process', 'rms', 'normalize', '标准化', '均方根'],
+    apply: applyRmsNormalizeProcess,
   },
 ]
 
@@ -694,6 +870,9 @@ export class EffectRegistry {
     if (!def || (def.kind !== 'process' && def.kind !== 'both')) return true
     const p = this.normalizeParams(id, params)
     if (id === 'process:gain') return Math.abs((p.gainDb ?? 0)) < 1e-6
+    if (id === 'process:fade') {
+      return Math.abs(p.fadeIn ?? 0) < 1e-6 && Math.abs(p.fadeOut ?? 0) < 1e-6
+    }
     if (id === 'process:timeStretch') {
       return Math.abs((p.semitones ?? 0)) < 1e-6 && Math.abs((p.stretch ?? 1) - 1) < 1e-6
     }
@@ -737,13 +916,13 @@ export function formatEffectParamValue(
     case 'linearDb':
       return `${(20 * Math.log10(Math.max(1e-6, value))).toFixed(1)} dB`
     case 'hz':
-      return value >= 1000 ? `${(value / 1000).toFixed(2)} kHz` : `${value.toFixed(0)} Hz`
+      return value >= 1000
+        ? `${(value / 1000).toFixed(2)} kHz`
+        : `${paramDef.step < 1 ? value.toFixed(2) : Math.round(value)} Hz`
     case 'ms':
-      return value < 0.01
-        ? `${(value * 1000).toFixed(1)} ms`
-        : `${(value * 1000).toFixed(0)} ms`
+      return `${Math.round(value * 1000)} ms`
     case 'seconds':
-      return `${value.toFixed(2)} s`
+      return `${value.toFixed(1)} s`
     case 'percent':
       return `${Math.round(value * 100)}%`
     case 'ratio':
@@ -755,9 +934,10 @@ export function formatEffectParamValue(
     case 'drive':
       return `x${value.toFixed(1)}`
     case 'pan':
-      if (Math.abs(value) < 0.005) return '居中'
+      if (Math.abs(value) < 0.005) return 'C'
       return value < 0 ? `L${Math.round(-value * 100)}` : `R${Math.round(value * 100)}`
     case 'number':
+      return value.toFixed(1)
     default:
       return value.toFixed(2)
   }

@@ -122,6 +122,8 @@ export function MediaBrowser() {
       useProjectStore.setState((s) => ({
         project: { ...s.project, clips: [...s.project.clips, newClip] },
       }))
+      // R1-B：拖入音频登记 SourceMedia（相同内容按 checksum 复用同一 mediaId）
+      useProjectStore.getState().attachBufferToClip(newClip.id, buffer)
       useProjectStore.getState().commit('addClip')
     }
 

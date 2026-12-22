@@ -5,9 +5,9 @@
 
 ## 统计
 
-- 已注册命令：172
-- 运行期统一能力（capabilityRuntime）：201（命令 172 + AI 工具 29）
-- CMD 常量：163；未注册（允许清单外）：0
+- 已注册命令：174
+- 运行期统一能力（capabilityRuntime）：203（命令 174 + AI 工具 29）
+- CMD 常量：165；未注册（允许清单外）：0
 - 命令分类：14
 - AI 工具：29
 
@@ -93,7 +93,7 @@
 | `effects:removeAll` | 全部移除 | Remove All | — | 否 | disabled | `command:effects:removeAll` |
 | `effects:toggleRack` | 显示 / 隐藏效果器架 | Toggle Effect Rack | — | 是 | disabled | `command:effects:toggleRack` |
 
-### 文件（`file`，20）
+### 文件（`file`，22）
 
 | id | 中文标签 | 英文标签 | 快捷键 | 当前启用 | Agent | 文档锚点 |
 |---|---|---|---|---|---|---|
@@ -103,6 +103,7 @@
 | `file:clearRecent` | 清空最近 | 清空最近 | — | 是 | disabled | `command:file:clearRecent` |
 | `file:close` | 关闭 | Close | — | 是 | disabled | `command:file:close` |
 | `file:exit` | 退出 | Exit | — | 是 | disabled | `command:file:exit` |
+| `file:exportAudio` | 导出音频… | Export Audio... | — | 否 | disabled | `command:file:exportAudio` |
 | `file:exportMidiSmf` | 导出 MIDI… | Export MIDI as SMF... | — | 否 | disabled | `command:file:exportMidiSmf` |
 | `file:exportMusicXml` | 导出 MusicXML… | Export as MusicXML... | — | 否 | disabled | `command:file:exportMusicXml` |
 | `file:exportSelectionWav` | 导出选区为 WAV… | Export Selection as WAV... | — | 否 | disabled | `command:file:exportSelectionWav` |
@@ -114,6 +115,7 @@
 | `file:openPath` | 打开路径 | Open Path | — | 是 | disabled | `command:file:openPath` |
 | `file:openRecent` | 最近打开 | Open Recent | — | 是 | disabled | `command:file:openRecent` |
 | `file:projectSettings` | 工程设置… | Project Settings... | — | 是 | disabled | `command:file:projectSettings` |
+| `file:relinkMissingMedia` | 重新链接缺失媒体… | Relink Missing Media... | — | 否 | disabled | `command:file:relinkMissingMedia` |
 | `file:revert` | 恢复到已保存版本 | Revert | — | 否 | disabled | `command:file:revert` |
 | `file:save` | 保存 | Save | Ctrl+S | 是 | disabled | `command:file:save` |
 | `file:saveAs` | 另存为… | Save As... | Ctrl+Shift+S | 是 | disabled | `command:file:saveAs` |

@@ -16,7 +16,13 @@ import {
   type SeedCard,
   type ChordEvent,
   type TrackAutomationLane,
+  type SourceMedia,
 } from '../audio/Clip'
+import {
+  computeMediaChecksum,
+  normalizeSourceMediaTable,
+  parseWavMetadata,
+} from './mediaModel'
 import {
   isMetronomeSoundId,
   normalizeMetronomePattern,
@@ -29,7 +35,9 @@ import { normalizeTrackAutomation } from '../audio/automation'
 // M1 schema v8：加 masterGain / clip fade
 // B4-2 schema v9：加 track automation（CC7 音量 / CC10 声像；旧工程迁移 automation 缺省为空）
 // 录音输入设备 schema v10：加 track inputDeviceId（可选；旧工程默认跟随系统默认输入设备）
-export const PROJECT_SCHEMA_VERSION = 10
+// R1-B schema v11：媒体提升为显式 SourceMedia（id/name/file/duration/sampleRate/channels/bitDepth/checksum），
+// clip 持久化仍只引用 mediaId；旧 v1–v10 media 元数据迁移补全。
+export const PROJECT_SCHEMA_VERSION = 11
 
 function normalizePersistedInputDeviceId(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined
@@ -65,13 +73,10 @@ export interface PersistedSnapping {
   gridDivision?: 'bar' | 'beat' | 'half' | 'sixteenth'
 }
 
-export interface PersistedMedia {
-  file: string
-  name: string
-  sampleRate: number
-  numChannels: number
-  length: number
-}
+export interface PersistedSourceMedia extends SourceMedia {}
+
+/** 兼容旧命名；v11 起与 SourceMedia 一致。 */
+export type PersistedMedia = PersistedSourceMedia
 
 export interface PersistedClip {
   id: string
@@ -169,6 +174,12 @@ export interface MediaBufferEntry {
   mediaId: string
   name: string
   buffer: ArrayBuffer
+  /** R1-B：可由 AudioBuffer/编码结果直接提供的 SourceMedia 元数据（缺失时从 WAV 解析） */
+  duration?: number
+  sampleRate?: number
+  channels?: number
+  bitDepth?: number
+  checksum?: string
 }
 
 function sampleBaseName(path: string): string {
@@ -212,12 +223,34 @@ export function toPersisted(
   for (const id of Object.keys(mediaEntries)) {
     const entry = mediaEntries[id]
     if (!entry) continue
-    mediaOut[id] = {
-      file: `media/${id}.wav`,
-      name: entry.name,
-      sampleRate: 0,
-      numChannels: 0,
-      length: entry.buffer.byteLength,
+    const mediaId = entry.mediaId || id
+    const parsed = parseWavMetadata(entry.buffer)
+    const duration =
+      typeof entry.duration === 'number' && Number.isFinite(entry.duration)
+        ? Math.max(0, entry.duration)
+        : parsed?.duration ?? 0
+    const sampleRate =
+      typeof entry.sampleRate === 'number' && entry.sampleRate > 0
+        ? entry.sampleRate
+        : parsed?.sampleRate ?? 0
+    const channels =
+      typeof entry.channels === 'number' && entry.channels > 0
+        ? Math.round(entry.channels)
+        : parsed?.channels ?? 0
+    const bitDepth =
+      entry.bitDepth === 24 || entry.bitDepth === 16 ? entry.bitDepth : parsed?.bitDepth ?? 16
+    const checksum =
+      entry.checksum ??
+      (entry.buffer.byteLength > 0 ? computeMediaChecksum(entry.buffer) : undefined)
+    mediaOut[mediaId] = {
+      id: mediaId,
+      file: `media/${mediaId}.wav`,
+      name: entry.name || mediaId,
+      duration,
+      sampleRate,
+      channels,
+      bitDepth,
+      ...(checksum ? { checksum } : {}),
     }
   }
   for (const clip of project.clips) {
@@ -313,6 +346,32 @@ export function toPersisted(
     clipIds: g.clipIds,
     color: g.color,
   }))
+  // R1-B：合并运行时媒体表（保留缺失媒体占位元数据），并按“仅持久化被引用媒体”策略清理
+  for (const [runtimeId, media] of Object.entries(project.media ?? {})) {
+    const persistedId = opts?.mediaIdMap?.[runtimeId] ?? runtimeId
+    if (mediaOut[persistedId]) continue
+    mediaOut[persistedId] = {
+      id: persistedId,
+      file: media.file || `media/${persistedId}.wav`,
+      name: media.name || persistedId,
+      duration: media.duration,
+      sampleRate: media.sampleRate,
+      channels: media.channels,
+      ...(media.bitDepth ? { bitDepth: media.bitDepth } : {}),
+      ...(media.checksum ? { checksum: media.checksum } : {}),
+    }
+  }
+  const referencedPersistedMedia = new Set<string>()
+  for (const track of persistedTracks) {
+    for (const clip of track.clips) {
+      if (clip.mediaId) referencedPersistedMedia.add(clip.mediaId)
+    }
+    const samplerId = track.sampler?.sampleMediaId
+    if (samplerId) referencedPersistedMedia.add(samplerId)
+  }
+  for (const id of Object.keys(mediaOut)) {
+    if (!referencedPersistedMedia.has(id)) delete mediaOut[id]
+  }
   return {
     version: PROJECT_SCHEMA_VERSION,
     name: project.name,
@@ -352,7 +411,7 @@ export function fromPersisted(
   const m6 = migrateV6ToV7(m5)
   const m7 = migrateV7ToV8(m6)
   const m8 = migrateV8ToV9(m7)
-  const m9 = migrateV9ToV10(m8)
+  const m9 = migrateV10ToV11(migrateV9ToV10(m8))
   const tracks: AudioTrack[] = []
   const clips: AnyClip[] = []
   for (const pt of m9.tracks) {
@@ -452,6 +511,7 @@ export function fromPersisted(
           : 0.6,
       tracks,
       clips,
+      media: { ...m9.media },
       groups,
       seeds: m9.seeds ?? [],
       chords: m9.chords ?? [],
@@ -564,6 +624,24 @@ function migrateV9ToV10(p: PersistedProject): PersistedProject {
     tracks: p.tracks.map((t) => ({
       ...t,
       inputDeviceId: normalizePersistedInputDeviceId(t.inputDeviceId),
+    })),
+  }
+}
+
+// v10 → v11: 媒体提升为显式 SourceMedia；旧 media 表补全 id/duration/sampleRate/channels/bitDepth
+function migrateV10ToV11(p: PersistedProject): PersistedProject {
+  const sampleRate = typeof p.sampleRate === 'number' && p.sampleRate > 0 ? p.sampleRate : 48000
+  const media = normalizeSourceMediaTable(p.media, sampleRate)
+  return {
+    ...p,
+    version: 11,
+    media,
+    tracks: p.tracks.map((t) => ({
+      ...t,
+      clips: t.clips.map((c) => ({
+        ...c,
+        mediaId: typeof c.mediaId === 'string' ? c.mediaId : '',
+      })),
     })),
   }
 }

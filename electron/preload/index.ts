@@ -4,6 +4,8 @@ import type {
   MediaBufferPayload,
   Sf2BufferPayload,
   LoadResult,
+  RecoveryInfo,
+  RecoverySnapshot,
   MediaListEntry,
   MondoSettings,
   MondoUserState,
@@ -42,6 +44,18 @@ const api: MondoApi = {
     ipcRenderer.invoke('project:save', dirPath, projectJson, mediaBuffers, sf2Files ?? []),
   loadProject: (dirPath: string): Promise<LoadResult> =>
     ipcRenderer.invoke('project:load', dirPath),
+  writeRecovery: (
+    projectJson: string,
+    mediaBuffers: MediaBufferPayload[],
+    sf2Files?: Sf2BufferPayload[],
+    sourceDir?: string | null,
+  ): Promise<{ ok: boolean; savedAt: string }> =>
+    ipcRenderer.invoke('project:writeRecovery', projectJson, mediaBuffers, sf2Files ?? [], sourceDir ?? null),
+  readRecoveryInfo: (): Promise<RecoveryInfo | null> =>
+    ipcRenderer.invoke('project:readRecoveryInfo'),
+  readRecovery: (): Promise<RecoverySnapshot | null> =>
+    ipcRenderer.invoke('project:readRecovery'),
+  clearRecovery: (): Promise<boolean> => ipcRenderer.invoke('project:clearRecovery'),
   setProjectDir: (dirPath: string | null): Promise<boolean> =>
     ipcRenderer.invoke('project:setDir', dirPath),
   listProjectTree: (): Promise<ProjectTreeEntry[]> =>
@@ -108,6 +122,12 @@ const api: MondoApi = {
     ipcRenderer.invoke('user:addRecent', path),
   clearRecentProjects: (): Promise<RecentProjectEntry[]> =>
     ipcRenderer.invoke('user:clearRecent'),
+  removeRecentProject: (path: string): Promise<RecentProjectEntry[]> =>
+    ipcRenderer.invoke('user:removeRecent', path),
+  projectDirExists: (dirPath: string): Promise<boolean> =>
+    ipcRenderer.invoke('project:dirExists', dirPath),
+  projectHasProject: (dirPath: string): Promise<boolean> =>
+    ipcRenderer.invoke('project:hasProject', dirPath),
   setLastProject: (path: string | null): Promise<boolean> =>
     ipcRenderer.invoke('user:setLastProject', path),
   setUserSettings: (patch: Partial<MondoSettings>): Promise<MondoUserState> =>

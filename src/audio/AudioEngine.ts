@@ -874,6 +874,11 @@ class AudioEngine {
     this.buffers.delete(key)
   }
 
+  /** R1-B：切换/重载工程时清空媒体缓冲，避免旧会话缓存掩盖磁盘媒体缺失。 */
+  clearBuffers(): void {
+    this.buffers.clear()
+  }
+
   async loadInstrumentFile(sourceKey: string, absPath: string): Promise<void> {
     const ctx = this.ensureContext()
     let buf: ArrayBuffer

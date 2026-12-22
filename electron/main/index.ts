@@ -1,11 +1,12 @@
 import { app, BrowserWindow, desktopCapturer, ipcMain, dialog, shell, Menu, MenuItemConstructorOptions, screen, protocol, session } from 'electron'
 import { join } from 'node:path'
 import * as path from 'node:path'
-import { existsSync, mkdirSync, promises as fs } from 'node:fs'
+import { existsSync, mkdirSync, rmSync, promises as fs } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import {
   addRecentProject,
   clearRecentProjects,
+  removeRecentProject,
   getUserState,
   mondoHomeDir,
   setLastProject,
@@ -270,6 +271,7 @@ function buildAppMenu(): void {
         mkItem('Import MIDI...', 'file:importMidi'),
         mkItem('Import MusicXML...', 'file:importMusicXml'),
         sep,
+        mkItem('Export Audio...', 'file:exportAudio', { enabled: isEn('file:exportAudio') }),
         mkItem('Export Selection as WAV...', 'file:exportSelectionWav', { enabled: isEn('file:exportSelectionWav') }),
         mkItem('Bounce to WAV...', 'file:bounceWav', { accelerator: 'CmdOrCtrl+Shift+M', enabled: isEn('file:bounceWav') }),
         mkItem('Bounce to MP3...', 'file:bounceMp3', { enabled: isEn('file:bounceMp3') }),
@@ -848,6 +850,29 @@ ipcMain.handle('project:setDir', async (_event, dirPath: string | null) => {
   return true
 })
 
+ipcMain.handle('project:dirExists', async (_event, dirPath: string) => {
+  if (typeof dirPath !== 'string' || !dirPath.trim()) return false
+  try {
+    const stat = await fs.stat(dirPath)
+    return stat.isDirectory()
+  } catch {
+    return false
+  }
+})
+
+ipcMain.handle('project:hasProject', async (_event, dirPath: string) => {
+  if (typeof dirPath !== 'string' || !dirPath.trim()) return false
+  try {
+    const stat = await fs.stat(join(dirPath, 'project.json'))
+    return stat.isFile()
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+      return false
+    }
+    return false
+  }
+})
+
 const PROJECT_TREE_SKIP = new Set(['.git', 'node_modules', 'out', 'dist', '.DS_Store'])
 
 function projectRoot(): string | null {
@@ -1056,6 +1081,159 @@ ipcMain.handle('project:load', async (_event, dirPath: string) => {
   }
   await rememberProject(dirPath, projectDisplayName(projectJson))
   return { projectJson, mediaFiles, sf2Files }
+})
+
+// R1-C：自动保存恢复快照（userData/recovery；正常退出自动清理，异常退出保留供下次启动恢复）
+function recoveryRootDir(): string {
+  return join(app.getPath('userData'), 'recovery')
+}
+
+ipcMain.handle(
+  'project:writeRecovery',
+  async (
+    _event,
+    projectJson: string,
+    mediaBuffers: MediaBufferPayload[],
+    sf2Files: Sf2BufferPayload[] = [],
+    sourceDir: string | null = null,
+  ) => {
+    const dir = recoveryRootDir()
+    const mediaDir = join(dir, 'media')
+    await fs.rm(dir, { recursive: true, force: true })
+    await fs.mkdir(mediaDir, { recursive: true })
+    for (const m of mediaBuffers) {
+      const safeId = String(m.mediaId || '').replace(/[^A-Za-z0-9_-]/g, '_')
+      if (!safeId) continue
+      const target = join(mediaDir, `${safeId}.wav`)
+      const tmp = `${target}.tmp`
+      await fs.writeFile(tmp, Buffer.from(m.buffer))
+      await fs.rename(tmp, target)
+    }
+    if (sf2Files.length > 0) {
+      const sf2Dir = join(mediaDir, 'instruments')
+      await fs.mkdir(sf2Dir, { recursive: true })
+      for (const f of sf2Files) {
+        const safeName = path.basename(String(f.name || '')).trim()
+        if (!safeName || safeName === '.' || safeName === '..') continue
+        const target = join(sf2Dir, safeName)
+        const tmp = `${target}.tmp`
+        await fs.writeFile(tmp, Buffer.from(f.buffer))
+        await fs.rename(tmp, target)
+      }
+    }
+    const meta = {
+      version: 1,
+      savedAt: new Date().toISOString(),
+      sourceDir: typeof sourceDir === 'string' && sourceDir.trim() ? sourceDir : null,
+      projectJson,
+    }
+    const tmpMeta = join(dir, 'snapshot.json.tmp')
+    await fs.writeFile(tmpMeta, JSON.stringify(meta), 'utf8')
+    await fs.rename(tmpMeta, join(dir, 'snapshot.json'))
+    return { ok: true, savedAt: meta.savedAt }
+  },
+)
+
+ipcMain.handle('project:readRecoveryInfo', async () => {
+  try {
+    const raw = await fs.readFile(join(recoveryRootDir(), 'snapshot.json'), 'utf8')
+    const meta = JSON.parse(raw) as {
+      version?: unknown
+      savedAt?: unknown
+      sourceDir?: unknown
+      projectJson?: unknown
+    }
+    if (meta.version !== 1 || typeof meta.projectJson !== 'string') return null
+    let name = '未命名工程'
+    try {
+      const parsed = JSON.parse(meta.projectJson) as { name?: unknown }
+      if (typeof parsed.name === 'string' && parsed.name.trim()) name = parsed.name.trim()
+    } catch {
+      /* 快照 JSON 可读但工程名解析失败时使用默认名称 */
+    }
+    return {
+      savedAt: typeof meta.savedAt === 'string' ? meta.savedAt : '',
+      sourceDir: typeof meta.sourceDir === 'string' ? meta.sourceDir : null,
+      name,
+    }
+  } catch {
+    return null
+  }
+})
+
+ipcMain.handle('project:readRecovery', async () => {
+  const dir = recoveryRootDir()
+  const raw = await fs.readFile(join(dir, 'snapshot.json'), 'utf8')
+  const meta = JSON.parse(raw) as {
+    version?: unknown
+    savedAt?: unknown
+    sourceDir?: unknown
+    projectJson?: unknown
+  }
+  if (meta.version !== 1 || typeof meta.projectJson !== 'string') return null
+  const projectJson = JSON.parse(meta.projectJson)
+  const mediaDir = join(dir, 'media')
+  const mediaFiles: { mediaId: string; name: string; buffer: ArrayBuffer }[] = []
+  let entries: string[] = []
+  try {
+    entries = await fs.readdir(mediaDir)
+  } catch {
+    entries = []
+  }
+  for (const entry of entries) {
+    const ext = entry.split('.').pop()?.toLowerCase() ?? ''
+    if (!MEDIA_EXTENSIONS.has(ext)) continue
+    const mediaId = entry.replace(/\.[^.]+$/, '')
+    const buf = await fs.readFile(join(mediaDir, entry))
+    mediaFiles.push({
+      mediaId,
+      name: entry,
+      buffer: buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength),
+    })
+  }
+  const sf2Files: { name: string; buffer: ArrayBuffer }[] = []
+  const instrumentsDir = join(mediaDir, 'instruments')
+  let instrumentEntries: string[] = []
+  try {
+    instrumentEntries = await fs.readdir(instrumentsDir)
+  } catch {
+    instrumentEntries = []
+  }
+  for (const entry of instrumentEntries) {
+    if (entry.startsWith('.') || entry.endsWith('.tmp')) continue
+    try {
+      const full = join(instrumentsDir, entry)
+      const stat = await fs.stat(full)
+      if (!stat.isFile()) continue
+      const buf = await fs.readFile(full)
+      sf2Files.push({
+        name: entry,
+        buffer: buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength),
+      })
+    } catch {
+      /* 忽略不可读恢复 SF2 条目 */
+    }
+  }
+  return {
+    savedAt: typeof meta.savedAt === 'string' ? meta.savedAt : '',
+    sourceDir: typeof meta.sourceDir === 'string' ? meta.sourceDir : null,
+    projectJson,
+    mediaFiles,
+    sf2Files,
+  }
+})
+
+ipcMain.handle('project:clearRecovery', async () => {
+  await fs.rm(recoveryRootDir(), { recursive: true, force: true })
+  return true
+})
+
+app.on('before-quit', () => {
+  try {
+    rmSync(recoveryRootDir(), { recursive: true, force: true })
+  } catch {
+    /* 正常退出清理恢复快照失败不阻止退出 */
+  }
 })
 
 ipcMain.handle('fs:listMedia', async (_event, dirPath: string) => {
@@ -1345,6 +1523,14 @@ ipcMain.handle('user:addRecent', async (_event, projectPath: string) => {
 
 ipcMain.handle('user:clearRecent', async () => {
   const state = await clearRecentProjects()
+  lastRecent = state.recent
+  buildAppMenu()
+  return state.recent
+})
+
+ipcMain.handle('user:removeRecent', async (_event, projectPath: unknown) => {
+  const safePath = typeof projectPath === 'string' ? projectPath : ''
+  const state = await removeRecentProject(safePath)
   lastRecent = state.recent
   buildAppMenu()
   return state.recent

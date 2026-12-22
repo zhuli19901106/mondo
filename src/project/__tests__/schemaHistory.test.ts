@@ -7,7 +7,7 @@ import {
 } from '../schema'
 
 /**
- * 历史 schema fixture 迁移矩阵：v1..v10 的显式最小 fixture 均可加载到当前版本，
+ * 历史 schema fixture 迁移矩阵：v1..v11 的显式最小 fixture 均可加载到当前版本，
  * 旧字段缺失时填默认值，已有字段不被迁移丢弃；迁移后保存再次加载保持字段一致。
  */
 function makeLegacyFixture(version: number): PersistedProject {
@@ -71,13 +71,25 @@ function makeLegacyFixture(version: number): PersistedProject {
     tempo: 96,
     duration: 2,
     media: {
-      m1: {
-        file: 'media/m1.wav',
-        name: 'clip.wav',
-        sampleRate: 44100,
-        numChannels: 1,
-        length: 176444,
-      },
+      m1:
+        version >= 11
+          ? {
+              id: 'm1',
+              file: 'media/m1.wav',
+              name: 'clip.wav',
+              duration: 2,
+              sampleRate: 44100,
+              channels: 1,
+              bitDepth: 16,
+              checksum: 'deadbeef00000001',
+            }
+          : {
+              file: 'media/m1.wav',
+              name: 'clip.wav',
+              sampleRate: 44100,
+              numChannels: 1,
+              length: 176444,
+            },
     },
     tracks,
     midiClips:
@@ -124,8 +136,8 @@ function makeLegacyFixture(version: number): PersistedProject {
   return fixture as unknown as PersistedProject
 }
 
-describe('project schema legacy fixture migration matrix (v1..v10)', () => {
-  const versions = Array.from({ length: 10 }, (_, index) => index + 1)
+describe('project schema legacy fixture migration matrix (v1..v11)', () => {
+  const versions = Array.from({ length: 11 }, (_, index) => index + 1)
 
   it.each(versions)('loads v%i fixture to current schema with defaults and preserved fields', (version) => {
     const raw = makeLegacyFixture(version)
@@ -164,6 +176,18 @@ describe('project schema legacy fixture migration matrix (v1..v10)', () => {
     const audioClip = project.clips.find((clip) => clip.id === 'c1')
     expect(audioClip?.kind).toBe('audio')
     expect(audioClip?.kind === 'audio' ? audioClip.filePath : undefined).toBe('m1')
+    expect(project.media?.m1).toMatchObject({
+      id: 'm1',
+      name: 'clip.wav',
+      file: 'media/m1.wav',
+      sampleRate: 44100,
+      channels: 1,
+      bitDepth: 16,
+    })
+    expect(project.media?.m1?.duration).toBeCloseTo(2, 5)
+    expect(project.media?.m1?.checksum).toBe(
+      version >= 11 ? 'deadbeef00000001' : undefined,
+    )
     expect(audioClip?.duration).toBe(2)
     expect(audioClip && audioClip.kind === 'audio' ? audioClip.fadeIn : undefined).toBe(
       version >= 8 ? 0.1 : undefined,
@@ -196,9 +220,22 @@ describe('project schema legacy fixture migration matrix (v1..v10)', () => {
       const loaded = fromPersisted(makeLegacyFixture(version), {})
       const persisted = toPersisted(loaded.project, {})
       expect(persisted.version).toBe(PROJECT_SCHEMA_VERSION)
-      expect(persisted.version).toBe(10)
+      expect(persisted.version).toBe(11)
+      expect(persisted.media.m1).toMatchObject({
+        id: 'm1',
+        name: 'clip.wav',
+        file: 'media/m1.wav',
+        sampleRate: 44100,
+        channels: 1,
+        bitDepth: 16,
+      })
+      expect(persisted.media.m1?.duration).toBeCloseTo(2, 5)
+      expect(persisted.media.m1?.checksum).toBe(
+        version >= 11 ? 'deadbeef00000001' : undefined,
+      )
       const reloaded = fromPersisted(persisted, {})
       expect(reloaded.project.name).toBe(loaded.project.name)
+      expect(reloaded.project.media?.m1).toEqual(persisted.media.m1)
       expect(reloaded.project.tracks.map((track) => track.id)).toEqual(
         loaded.project.tracks.map((track) => track.id),
       )

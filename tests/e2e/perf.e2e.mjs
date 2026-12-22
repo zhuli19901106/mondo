@@ -318,7 +318,7 @@ test('性能基线：冷启动、大工程打开/保存、交互帧与延迟、B
     await waitFor(() => jsonReady(projectJsonPath), 10000, 'saved large project JSON')
     const largeProjectSaveMs = performance.now() - saveStart
     const saved = JSON.parse(readFileSync(projectJsonPath, 'utf8'))
-    assert.equal(saved.version, 10)
+    assert.equal(saved.version, 11)
     assert.equal(saved.tracks.length, LARGE_PROJECT_COUNTS.totalTracks)
     assert.equal(saved.midiClips.length, LARGE_PROJECT_COUNTS.midiClips)
     assert.equal(saved.tracks.find((track) => track.kind === 'audio').clips.length, 8)

@@ -105,6 +105,23 @@ describe('userStore (~/.mondo/state.json)', () => {
     const state = await getUserState()
     expect(state.settings.restoreLastProject).toBe(false)
     expect(state.settings.midiInputEnabled).toBe(true)
+    expect(state.settings.autoRecoveryEnabled).toBe(true)
+    expect(state.settings.autoRecoveryIntervalMs).toBe(1200)
+  })
+
+  it('persists auto recovery settings and clamps invalid interval', async () => {
+    await setUserSettings({ autoRecoveryEnabled: false, autoRecoveryIntervalMs: 50 })
+    let state = await getUserState()
+    expect(state.settings.autoRecoveryEnabled).toBe(false)
+    expect(state.settings.autoRecoveryIntervalMs).toBe(500)
+    await setUserSettings({ autoRecoveryEnabled: true, autoRecoveryIntervalMs: 99999 })
+    _resetUserStoreForTests()
+    state = await getUserState()
+    expect(state.settings.autoRecoveryEnabled).toBe(true)
+    expect(state.settings.autoRecoveryIntervalMs).toBe(10000)
+    await setUserSettings({ autoRecoveryIntervalMs: 'bad' as unknown as number })
+    state = await getUserState()
+    expect(state.settings.autoRecoveryIntervalMs).toBe(1200)
   })
 
   it('persists audio hardware device preferences, sanitizes blanks and defaults old files', async () => {

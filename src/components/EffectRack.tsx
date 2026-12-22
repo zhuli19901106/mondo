@@ -24,6 +24,11 @@ import {
   type EffectType,
 } from '../audio/effects'
 import { findMatchingPreset, presetsForEffect } from '../audio/effects/presets'
+import {
+  effectRegistry,
+  formatEffectParamValue,
+  type EffectParamDefinition,
+} from '../audio/effects/registry'
 import { requestConfirm } from '../state/confirmStore'
 import {
   favoriteKeyOf,
@@ -72,28 +77,6 @@ function subLabelFor(t: EffectType): string {
   return 'Utility'
 }
 
-function db(value: number): string {
-  if (!Number.isFinite(value)) return '—'
-  return `${value > 0 ? '+' : ''}${value.toFixed(1)} dB`
-}
-
-function ratio(value: number): string {
-  return `${value.toFixed(1)}:1`
-}
-
-function ms(value: number): string {
-  return `${Math.round(value * 1000)} ms`
-}
-
-function panLabel(value: number): string {
-  if (Math.abs(value) < 0.005) return 'C'
-  return value < 0 ? `L${Math.round(Math.abs(value) * 100)}` : `R${Math.round(value * 100)}`
-}
-
-function gainDb(value: number): string {
-  return db(20 * Math.log10(Math.max(0.0001, value)))
-}
-
 function Slider({
   label,
   value,
@@ -129,6 +112,40 @@ function Slider({
         onChange={(e) => onChange(Number(e.target.value))}
       />
     </label>
+  )
+}
+
+function effectParamMeta(type: EffectType, key: string): EffectParamDefinition {
+  const meta = effectRegistry.get(type)?.params.find((item) => item.key === key)
+  if (!meta) throw new Error(`EffectRegistry 缺少参数元数据：${type}.${key}`)
+  return meta
+}
+
+function ParamSlider({
+  type,
+  param,
+  value,
+  disabled,
+  onChange,
+}: {
+  type: EffectType
+  param: string
+  value: number
+  disabled: boolean
+  onChange: (value: number) => void
+}) {
+  const meta = effectParamMeta(type, param)
+  return (
+    <Slider
+      label={meta.label}
+      value={value}
+      min={meta.min}
+      max={meta.max}
+      step={meta.step}
+      display={formatEffectParamValue(meta, value)}
+      disabled={disabled}
+      onChange={onChange}
+    />
   )
 }
 
@@ -206,36 +223,36 @@ function EqPanel({
       </div>
       <EqCurve gains={gains} />
       <div className="fx-eq-faders">
-        {EQ_BANDS.map((freq, i) => (
-          <div className="fx-eq-fader-col" key={freq}>
-            <span className="fx-eq-db">
-              {gains[i]! > 0 ? '+' : ''}
-              {gains[i]!.toFixed(1)}
-            </span>
-            <input
-              className="fx-eq-fader-v"
-              type="range"
-              min={-15}
-              max={15}
-              step={0.5}
-              value={gains[i]}
-              disabled={disabled}
-              onChange={(e) => onChange(EQ_BAND_KEYS[i]!, Number(e.target.value))}
-            />
-            <span className="fx-eq-freq-label">
-              {freq >= 1000 ? `${freq / 1000}k` : freq}
-            </span>
-          </div>
-        ))}
+        {EQ_BANDS.map((freq, i) => {
+          const meta = effectParamMeta('eq', EQ_BAND_KEYS[i]!)
+          return (
+            <div className="fx-eq-fader-col" key={freq}>
+              <span className="fx-eq-db">
+                {gains[i]! > 0 ? '+' : ''}
+                {gains[i]!.toFixed(1)}
+              </span>
+              <input
+                className="fx-eq-fader-v"
+                type="range"
+                min={meta.min}
+                max={meta.max}
+                step={meta.step}
+                value={gains[i]}
+                disabled={disabled}
+                onChange={(e) => onChange(EQ_BAND_KEYS[i]!, Number(e.target.value))}
+              />
+              <span className="fx-eq-freq-label">
+                {freq >= 1000 ? `${freq / 1000}k` : freq}
+              </span>
+            </div>
+          )
+        })}
       </div>
       <div className="fx-eq-output">
-        <Slider
-          label="输出增益"
+        <ParamSlider
+          type="eq"
+          param="output"
           value={p.output ?? 0}
-          min={-12}
-          max={12}
-          step={0.1}
-          display={db(p.output ?? 0)}
           disabled={disabled}
           onChange={(v) => onChange('output', v)}
         />
@@ -283,53 +300,37 @@ function CompressorPanel({
     <div className="fx-comp">
       <CompressorCurve threshold={p.threshold ?? -24} ratio={p.ratio ?? 4} />
       <div className="fx-comp-grid">
-        <Slider
-          label="阈值"
+        <ParamSlider
+          type="compressor"
+          param="threshold"
           value={p.threshold ?? -24}
-          min={-60}
-          max={0}
-          step={0.5}
-          display={db(p.threshold ?? -24)}
           disabled={disabled}
           onChange={(v) => onChange('threshold', v)}
         />
-        <Slider
-          label="压缩比"
+        <ParamSlider
+          type="compressor"
+          param="ratio"
           value={p.ratio ?? 4}
-          min={1}
-          max={20}
-          step={0.1}
-          display={ratio(p.ratio ?? 4)}
           disabled={disabled}
           onChange={(v) => onChange('ratio', v)}
         />
-        <Slider
-          label="启动"
+        <ParamSlider
+          type="compressor"
+          param="attack"
           value={p.attack ?? 0.003}
-          min={0}
-          max={1}
-          step={0.001}
-          display={ms(p.attack ?? 0.003)}
           disabled={disabled}
           onChange={(v) => onChange('attack', v)}
         />
-        <Slider
-          label="释放"
+        <ParamSlider
+          type="compressor"
+          param="release"
           value={p.release ?? 0.25}
-          min={0}
-          max={1}
-          step={0.01}
-          display={ms(p.release ?? 0.25)}
           disabled={disabled}
           onChange={(v) => onChange('release', v)}
         />
       </div>
     </div>
   )
-}
-
-function pct(value: number): string {
-  return `${Math.round(value * 100)}%`
 }
 
 function DelayPanel({
@@ -344,42 +345,29 @@ function DelayPanel({
   const p = normalizeDelayParams(instance.params)
   return (
     <div className={`fx-delay ${disabled ? 'disabled' : ''}`}>
-      <Slider
-        label="延迟时间"
+      <ParamSlider
+        type="delay"
+        param="delayTime"
         value={p.delayTime!}
-        min={0.02}
-        max={1}
-        step={0.01}
-        display={ms(p.delayTime!)}
         disabled={disabled}
         onChange={(v) => onChange('delayTime', v)}
       />
-      <Slider
-        label="反馈"
+      <ParamSlider
+        type="delay"
+        param="feedback"
         value={p.feedback!}
-        min={0}
-        max={0.85}
-        step={0.01}
-        display={pct(p.feedback!)}
         disabled={disabled}
         onChange={(v) => onChange('feedback', v)}
       />
-      <Slider
-        label="混合"
+      <ParamSlider
+        type="delay"
+        param="mix"
         value={p.mix!}
-        min={0}
-        max={1}
-        step={0.01}
-        display={pct(p.mix!)}
         disabled={disabled}
         onChange={(v) => onChange('mix', v)}
       />
     </div>
   )
-}
-
-function formatFreq(value: number): string {
-  return value >= 1000 ? `${(value / 1000).toFixed(2)} kHz` : `${Math.round(value)} Hz`
 }
 
 function FilterPanel({
@@ -395,33 +383,30 @@ function FilterPanel({
   return (
     <div className={`fx-filter ${disabled ? 'disabled' : ''}`}>
       <label className="fx-filter-mode">
-        <span>类型</span>
+        <span>{effectParamMeta('filter', 'mode').label}</span>
         <select
           value={String(p.mode ?? 0)}
           disabled={disabled}
           onChange={(e) => onChange('mode', Number(e.target.value))}
         >
-          <option value="0">低通 Low-pass</option>
-          <option value="1">高通 High-pass</option>
+          {(effectParamMeta('filter', 'mode').options ?? []).map((option) => (
+            <option key={option.value} value={String(option.value)}>
+              {option.label}
+            </option>
+          ))}
         </select>
       </label>
-      <Slider
-        label="截止频率"
+      <ParamSlider
+        type="filter"
+        param="frequency"
         value={p.frequency!}
-        min={20}
-        max={20000}
-        step={10}
-        display={formatFreq(p.frequency!)}
         disabled={disabled}
         onChange={(v) => onChange('frequency', v)}
       />
-      <Slider
-        label="Q / 共振"
+      <ParamSlider
+        type="filter"
+        param="resonance"
         value={p.resonance!}
-        min={0.1}
-        max={20}
-        step={0.1}
-        display={p.resonance!.toFixed(1)}
         disabled={disabled}
         onChange={(v) => onChange('resonance', v)}
       />
@@ -441,23 +426,17 @@ function ReverbPanel({
   const p = normalizeReverbParams(instance.params)
   return (
     <div className={`fx-reverb ${disabled ? 'disabled' : ''}`}>
-      <Slider
-        label="衰减时间"
+      <ParamSlider
+        type="reverb"
+        param="decay"
         value={p.decay!}
-        min={0.2}
-        max={5}
-        step={0.1}
-        display={`${p.decay!.toFixed(1)} s`}
         disabled={disabled}
         onChange={(v) => onChange('decay', v)}
       />
-      <Slider
-        label="混合"
+      <ParamSlider
+        type="reverb"
+        param="mix"
         value={p.mix!}
-        min={0}
-        max={1}
-        step={0.01}
-        display={pct(p.mix!)}
         disabled={disabled}
         onChange={(v) => onChange('mix', v)}
       />
@@ -477,33 +456,24 @@ function DistortionPanel({
   const p = normalizeDistortionParams(instance.params)
   return (
     <div className={`fx-distortion ${disabled ? 'disabled' : ''}`}>
-      <Slider
-        label="驱动"
+      <ParamSlider
+        type="distortion"
+        param="drive"
         value={p.drive!}
-        min={0.1}
-        max={50}
-        step={0.1}
-        display={`x${p.drive!.toFixed(1)}`}
         disabled={disabled}
         onChange={(v) => onChange('drive', v)}
       />
-      <Slider
-        label="混合"
+      <ParamSlider
+        type="distortion"
+        param="mix"
         value={p.mix!}
-        min={0}
-        max={1}
-        step={0.01}
-        display={pct(p.mix!)}
         disabled={disabled}
         onChange={(v) => onChange('mix', v)}
       />
-      <Slider
-        label="输出"
+      <ParamSlider
+        type="distortion"
+        param="level"
         value={p.level!}
-        min={0}
-        max={1}
-        step={0.01}
-        display={pct(p.level!)}
         disabled={disabled}
         onChange={(v) => onChange('level', v)}
       />
@@ -523,43 +493,31 @@ function ChorusPanel({
   const p = normalizeChorusParams(instance.params)
   return (
     <div className={`fx-chorus ${disabled ? 'disabled' : ''}`}>
-      <Slider
-        label="速率"
+      <ParamSlider
+        type="chorus"
+        param="rate"
         value={p.rate!}
-        min={0.05}
-        max={10}
-        step={0.01}
-        display={`${p.rate!.toFixed(2)} Hz`}
         disabled={disabled}
         onChange={(v) => onChange('rate', v)}
       />
-      <Slider
-        label="深度"
+      <ParamSlider
+        type="chorus"
+        param="depth"
         value={p.depth!}
-        min={0}
-        max={0.02}
-        step={0.001}
-        display={ms(p.depth!)}
         disabled={disabled}
         onChange={(v) => onChange('depth', v)}
       />
-      <Slider
-        label="基础延迟"
+      <ParamSlider
+        type="chorus"
+        param="baseDelay"
         value={p.baseDelay!}
-        min={0.002}
-        max={0.05}
-        step={0.001}
-        display={ms(p.baseDelay!)}
         disabled={disabled}
         onChange={(v) => onChange('baseDelay', v)}
       />
-      <Slider
-        label="混合"
+      <ParamSlider
+        type="chorus"
+        param="mix"
         value={p.mix!}
-        min={0}
-        max={1}
-        step={0.01}
-        display={pct(p.mix!)}
         disabled={disabled}
         onChange={(v) => onChange('mix', v)}
       />
@@ -579,53 +537,38 @@ function FlangerPanel({
   const p = normalizeFlangerParams(instance.params)
   return (
     <div className={`fx-flanger ${disabled ? 'disabled' : ''}`}>
-      <Slider
-        label="速率"
+      <ParamSlider
+        type="flanger"
+        param="rate"
         value={p.rate!}
-        min={0.05}
-        max={10}
-        step={0.01}
-        display={`${p.rate!.toFixed(2)} Hz`}
         disabled={disabled}
         onChange={(v) => onChange('rate', v)}
       />
-      <Slider
-        label="深度"
+      <ParamSlider
+        type="flanger"
+        param="depth"
         value={p.depth!}
-        min={0}
-        max={0.01}
-        step={0.001}
-        display={ms(p.depth!)}
         disabled={disabled}
         onChange={(v) => onChange('depth', v)}
       />
-      <Slider
-        label="基础延迟"
+      <ParamSlider
+        type="flanger"
+        param="baseDelay"
         value={p.baseDelay!}
-        min={0.001}
-        max={0.02}
-        step={0.001}
-        display={ms(p.baseDelay!)}
         disabled={disabled}
         onChange={(v) => onChange('baseDelay', v)}
       />
-      <Slider
-        label="反馈"
+      <ParamSlider
+        type="flanger"
+        param="feedback"
         value={p.feedback!}
-        min={0}
-        max={0.9}
-        step={0.01}
-        display={pct(p.feedback!)}
         disabled={disabled}
         onChange={(v) => onChange('feedback', v)}
       />
-      <Slider
-        label="混合"
+      <ParamSlider
+        type="flanger"
+        param="mix"
         value={p.mix!}
-        min={0}
-        max={1}
-        step={0.01}
-        display={pct(p.mix!)}
         disabled={disabled}
         onChange={(v) => onChange('mix', v)}
       />
@@ -645,43 +588,31 @@ function PhaserPanel({
   const p = normalizePhaserParams(instance.params)
   return (
     <div className={`fx-phaser ${disabled ? 'disabled' : ''}`}>
-      <Slider
-        label="速率"
+      <ParamSlider
+        type="phaser"
+        param="rate"
         value={p.rate!}
-        min={0.05}
-        max={10}
-        step={0.01}
-        display={`${p.rate!.toFixed(2)} Hz`}
         disabled={disabled}
         onChange={(v) => onChange('rate', v)}
       />
-      <Slider
-        label="中心频率"
+      <ParamSlider
+        type="phaser"
+        param="baseFreq"
         value={p.baseFreq!}
-        min={100}
-        max={8000}
-        step={10}
-        display={formatFreq(p.baseFreq!)}
         disabled={disabled}
         onChange={(v) => onChange('baseFreq', v)}
       />
-      <Slider
-        label="扫频深度"
+      <ParamSlider
+        type="phaser"
+        param="depth"
         value={p.depth!}
-        min={0}
-        max={3000}
-        step={10}
-        display={formatFreq(p.depth!)}
         disabled={disabled}
         onChange={(v) => onChange('depth', v)}
       />
-      <Slider
-        label="混合"
+      <ParamSlider
+        type="phaser"
+        param="mix"
         value={p.mix!}
-        min={0}
-        max={1}
-        step={0.01}
-        display={pct(p.mix!)}
         disabled={disabled}
         onChange={(v) => onChange('mix', v)}
       />
@@ -701,23 +632,17 @@ function LimiterPanel({
   const p = normalizeLimiterParams(instance.params)
   return (
     <div className={`fx-limiter ${disabled ? 'disabled' : ''}`}>
-      <Slider
-        label="天花板"
+      <ParamSlider
+        type="limiter"
+        param="ceiling"
         value={p.ceiling!}
-        min={-36}
-        max={0}
-        step={0.1}
-        display={db(p.ceiling!)}
         disabled={disabled}
         onChange={(v) => onChange('ceiling', v)}
       />
-      <Slider
-        label="混合"
+      <ParamSlider
+        type="limiter"
+        param="mix"
         value={p.mix!}
-        min={0}
-        max={1}
-        step={0.01}
-        display={pct(p.mix!)}
         disabled={disabled}
         onChange={(v) => onChange('mix', v)}
       />
@@ -737,23 +662,17 @@ function TremoloPanel({
   const p = normalizeTremoloParams(instance.params)
   return (
     <div className={`fx-tremolo ${disabled ? 'disabled' : ''}`}>
-      <Slider
-        label="速率"
+      <ParamSlider
+        type="tremolo"
+        param="rate"
         value={p.rate!}
-        min={0.1}
-        max={20}
-        step={0.01}
-        display={`${p.rate!.toFixed(2)} Hz`}
         disabled={disabled}
         onChange={(v) => onChange('rate', v)}
       />
-      <Slider
-        label="深度"
+      <ParamSlider
+        type="tremolo"
+        param="depth"
         value={p.depth!}
-        min={0}
-        max={1}
-        step={0.01}
-        display={pct(p.depth!)}
         disabled={disabled}
         onChange={(v) => onChange('depth', v)}
       />
@@ -773,43 +692,31 @@ function MultibandPanel({
   const p = normalizeMultibandParams(instance.params)
   return (
     <div className={`fx-multiband ${disabled ? 'disabled' : ''}`}>
-      <Slider
-        label="低频阈值"
+      <ParamSlider
+        type="multiband"
+        param="lowThreshold"
         value={p.lowThreshold!}
-        min={-60}
-        max={0}
-        step={0.5}
-        display={db(p.lowThreshold!)}
         disabled={disabled}
         onChange={(v) => onChange('lowThreshold', v)}
       />
-      <Slider
-        label="中频阈值"
+      <ParamSlider
+        type="multiband"
+        param="midThreshold"
         value={p.midThreshold!}
-        min={-60}
-        max={0}
-        step={0.5}
-        display={db(p.midThreshold!)}
         disabled={disabled}
         onChange={(v) => onChange('midThreshold', v)}
       />
-      <Slider
-        label="高频阈值"
+      <ParamSlider
+        type="multiband"
+        param="highThreshold"
         value={p.highThreshold!}
-        min={-60}
-        max={0}
-        step={0.5}
-        display={db(p.highThreshold!)}
         disabled={disabled}
         onChange={(v) => onChange('highThreshold', v)}
       />
-      <Slider
-        label="压缩比"
+      <ParamSlider
+        type="multiband"
+        param="ratio"
         value={p.ratio!}
-        min={1}
-        max={20}
-        step={0.1}
-        display={ratio(p.ratio!)}
         disabled={disabled}
         onChange={(v) => onChange('ratio', v)}
       />
@@ -829,23 +736,17 @@ function AutoPanPanel({
   const p = normalizeAutoPanParams(instance.params)
   return (
     <div className={`fx-autopan ${disabled ? 'disabled' : ''}`}>
-      <Slider
-        label="速率"
+      <ParamSlider
+        type="autopan"
+        param="rate"
         value={p.rate!}
-        min={0.1}
-        max={10}
-        step={0.01}
-        display={`${p.rate!.toFixed(2)} Hz`}
         disabled={disabled}
         onChange={(v) => onChange('rate', v)}
       />
-      <Slider
-        label="深度"
+      <ParamSlider
+        type="autopan"
+        param="depth"
         value={p.depth!}
-        min={0}
-        max={1}
-        step={0.01}
-        display={pct(p.depth!)}
         disabled={disabled}
         onChange={(v) => onChange('depth', v)}
       />
@@ -865,43 +766,31 @@ function NoiseGatePanel({
   const p = normalizeNoiseGateParams(instance.params)
   return (
     <div className={`fx-noisegate ${disabled ? 'disabled' : ''}`}>
-      <Slider
-        label="阈值"
+      <ParamSlider
+        type="noisegate"
+        param="threshold"
         value={p.threshold!}
-        min={-80}
-        max={0}
-        step={0.5}
-        display={db(p.threshold!)}
         disabled={disabled}
         onChange={(v) => onChange('threshold', v)}
       />
-      <Slider
-        label="启动"
+      <ParamSlider
+        type="noisegate"
+        param="attack"
         value={p.attack!}
-        min={0.0005}
-        max={0.1}
-        step={0.0005}
-        display={ms(p.attack!)}
         disabled={disabled}
         onChange={(v) => onChange('attack', v)}
       />
-      <Slider
-        label="释放"
+      <ParamSlider
+        type="noisegate"
+        param="release"
         value={p.release!}
-        min={0.01}
-        max={2}
-        step={0.01}
-        display={ms(p.release!)}
         disabled={disabled}
         onChange={(v) => onChange('release', v)}
       />
-      <Slider
-        label="衰减范围"
+      <ParamSlider
+        type="noisegate"
+        param="range"
         value={p.range!}
-        min={-90}
-        max={0}
-        step={1}
-        display={db(p.range!)}
         disabled={disabled}
         onChange={(v) => onChange('range', v)}
       />
@@ -921,13 +810,10 @@ function UtilityPanel({
   if (instance.type === 'gain') {
     const value = instance.params.gain ?? 1
     return (
-      <Slider
-        label="增益"
+      <ParamSlider
+        type="gain"
+        param="gain"
         value={value}
-        min={0}
-        max={2}
-        step={0.01}
-        display={gainDb(value)}
         disabled={disabled}
         onChange={(v) => onChange('gain', v)}
       />
@@ -936,13 +822,10 @@ function UtilityPanel({
   if (instance.type === 'pan') {
     const value = instance.params.pan ?? 0
     return (
-      <Slider
-        label="声像"
+      <ParamSlider
+        type="pan"
+        param="pan"
         value={value}
-        min={-1}
-        max={1}
-        step={0.01}
-        display={panLabel(value)}
         disabled={disabled}
         onChange={(v) => onChange('pan', v)}
       />

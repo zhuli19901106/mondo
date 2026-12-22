@@ -291,6 +291,10 @@ export function TransportBar() {
           useProjectStore.setState((s) => ({
             project: { ...s.project, clips: [...s.project.clips, ...createdClips] },
           }))
+          // R1-B：录音片段登记 SourceMedia 元数据/校验，撤销重做时按 mediaId 恢复缓冲
+          for (const clip of createdClips) {
+            if (clip.buffer) useProjectStore.getState().attachBufferToClip(clip.id, clip.buffer)
+          }
           useProjectStore.getState().selectClip(createdClips[0]!.id)
           useProjectStore.getState().commit('recording')
         }

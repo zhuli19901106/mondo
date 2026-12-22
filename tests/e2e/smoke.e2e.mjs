@@ -820,7 +820,7 @@ test('Provenance 持久化：重启应用后操作记录恢复', async () => {
 test('工程：保存/新建/打开经主进程对话框与 project.json 往返', async () => {
   await withMondo(async (mondo, env) => {
     const { page, app } = mondo
-    await page.locator('button[title*="新增音频轨"]').click()
+    await page.locator('button[data-command-id="multitrack:addAudio"]').click()
     await page.waitForSelector('.track-input-select')
     const select = page.locator('.track-input-select')
     const values = await select
@@ -849,7 +849,7 @@ test('工程：保存/新建/打开经主进程对话框与 project.json 往返'
     const projectJson = join(env.project, 'project.json')
     await waitFor(() => jsonReady(projectJson), 15000, 'saved project.json')
     const persisted = JSON.parse(readFileSync(projectJson, 'utf8'))
-    assert.equal(persisted.version, 10)
+    assert.equal(persisted.version, 11)
     assert.equal(persisted.tempo, 138)
     // R0-AJ：新工程默认采样率与引擎/Bounce/录音统一为 48kHz
     assert.equal(persisted.sampleRate, 48000)
@@ -888,7 +888,7 @@ test(
   async () => {
     await withMondo(async (mondo, env) => {
       const { page, app } = mondo
-      await page.locator('button[title*="新增音频轨"]').click()
+      await page.locator('button[data-command-id="multitrack:addAudio"]').click()
       await page.waitForSelector('.track-input-select')
       const select = page.locator('.track-input-select')
       assert.equal(await select.locator('option[value="windows-wasapi-loopback"]').count(), 1)
