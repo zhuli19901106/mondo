@@ -16,8 +16,19 @@ import {
   computeTrackGain,
 } from './graph'
 import { scheduleTrackAutomationOnParams } from './automation'
+import {
+  prepareAudioPlayback,
+  resolveAudioPlaybackWindow,
+} from './playback'
+import { averageSpeedOfClip } from '../video/speedCurve'
+import { collectVisualAudioClips } from '../video/precomps'
 import { ensureNoiseGateWorklet } from './noiseGateWorklet'
 import { encodeWavFromBuffer } from './wavEncoder'
+import {
+  buildDuckingEnvelope,
+  collectPrimaryIntervals,
+  scheduleDuckingEnvelope,
+} from '../video/ducking'
 
 export interface BounceOptions {
   startSec: number
@@ -27,6 +38,10 @@ export interface BounceOptions {
   includeMidi?: boolean
   reverbEnabled?: boolean
   reverbLevel?: number
+  /** R2-A：视频内嵌音频（mediaId → 已解码 AudioBuffer），由调用方按需提取缓存后传入 */
+  embeddedAudio?: Record<string, AudioBuffer>
+  /** R2-A：统一离线混音包含未静音视频片段的嵌入音频（默认 true） */
+  includeVisualAudio?: boolean
 }
 
 export async function bounceProject(
@@ -97,25 +112,21 @@ export async function bounceProject(
     if (!graph) continue
     const buf = clip.buffer ?? getAudioEngine().getBuffer(clip.filePath)
     if (!buf) continue
-    const clipEnd = clip.startTime + clip.duration
-    if (clipEnd <= from || clip.startTime >= to) continue
-
-    const playStart = Math.max(clip.startTime, from)
-    const playEnd = Math.min(clipEnd, to)
-    const duration = playEnd - playStart
+    const window = resolveAudioPlaybackWindow(clip, buf.duration, from, to)
+    if (!window) continue
+    const playStart = window.playStartSec
+    const duration = window.outputDurationSec
     if (duration <= 0) continue
-    const offset = clip.offset + (playStart - clip.startTime)
-    if (offset >= buf.duration) continue
-    const playDuration = Math.min(duration, buf.duration - offset)
-    if (playDuration <= 0) continue
+    const prepared = prepareAudioPlayback(offline, buf, window, clip.preservePitch === true)
 
     const src = offline.createBufferSource()
-    src.buffer = buf
+    src.buffer = prepared.buffer
+    src.playbackRate.value = prepared.playbackRate
     const clipGain = offline.createGain()
     applyClipFade(
       clipGain.gain,
       playStart - from,
-      playDuration,
+      duration,
       clip.gain,
       playStart - clip.startTime,
       clip.duration,
@@ -124,7 +135,11 @@ export async function bounceProject(
     )
     src.connect(clipGain)
     clipGain.connect(graph.input)
-    src.start(playStart - from, offset, playDuration)
+    src.start(
+      playStart - from,
+      prepared.bufferOffsetSec,
+      prepared.bufferDurationSec,
+    )
   }
 
   // MIDI clip
@@ -135,6 +150,85 @@ export async function bounceProject(
       const graph = trackGraphs.get(clip.trackId)
       if (!track || !graph) continue
       scheduleMidiClipOffline(offline, clip, track, graph.input, from, to)
+    }
+  }
+
+  // R2-A：视频内嵌音频（按 visualClips 时间线；默认静音/提取后不双声，复制模式保留原声并按实际混音）
+  if (options.includeVisualAudio !== false) {
+    for (const clip of collectVisualAudioClips(project)) {
+      if (clip.kind !== 'video') continue
+      const settings = clip.audio
+      if (settings?.muted === true) continue
+      const media = project.media?.[clip.mediaId]
+      if (media?.video?.hasAudio === false) continue
+      if (clip.freezeFrame === true) continue
+      const buf = options.embeddedAudio?.[clip.mediaId]
+      if (!buf) continue
+      const window = resolveAudioPlaybackWindow(
+        {
+          startTime: clip.startTime,
+          duration: clip.duration,
+          offset: Math.max(0, clip.sourceIn ?? 0),
+          playbackRate: averageSpeedOfClip(clip),
+          reverse: clip.reverse,
+        },
+        buf.duration,
+        from,
+        to,
+      )
+      if (!window) continue
+      const playStart = window.playStartSec
+      const duration = window.outputDurationSec
+      if (duration <= 0) continue
+      const prepared = prepareAudioPlayback(offline, buf, window, clip.preservePitch === true)
+      const gainRaw = typeof settings?.gain === 'number' && Number.isFinite(settings.gain)
+        ? Math.max(0, Math.min(8, settings.gain))
+        : 1
+      if (gainRaw <= 0) continue
+      const src = offline.createBufferSource()
+      src.buffer = prepared.buffer
+      src.playbackRate.value = prepared.playbackRate
+      const clipGain = offline.createGain()
+      applyClipFade(
+        clipGain.gain,
+        playStart - from,
+        duration,
+        gainRaw,
+        playStart - clip.startTime,
+        clip.duration,
+        settings?.fadeIn ?? 0,
+        settings?.fadeOut ?? 0,
+      )
+      src.connect(clipGain)
+      if (clip.audioDucking?.enabled === true) {
+        const duckGain = offline.createGain()
+        const envelope = buildDuckingEnvelope(
+          collectPrimaryIntervals(project, { excludeVisualClipId: clip.id }),
+          {
+            amountDb: clip.audioDucking.amountDb,
+            attackSec: clip.audioDucking.attackSec,
+            releaseSec: clip.audioDucking.releaseSec,
+            rangeStartSec: playStart,
+            rangeEndSec: playStart + duration,
+          },
+        )
+        scheduleDuckingEnvelope(
+          duckGain.gain,
+          envelope,
+          playStart,
+          playStart + duration,
+          (timelineSec) => timelineSec - from,
+        )
+        clipGain.connect(duckGain)
+        duckGain.connect(master.gain)
+      } else {
+        clipGain.connect(master.gain)
+      }
+      src.start(
+        playStart - from,
+        prepared.bufferOffsetSec,
+        prepared.bufferDurationSec,
+      )
     }
   }
 

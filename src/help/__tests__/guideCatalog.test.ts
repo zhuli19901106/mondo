@@ -5,7 +5,7 @@ import { HELP_GUIDES } from '../guideCatalog'
 
 describe('R0-BE help guide catalog', () => {
   it('defines unique anchored guides with non-empty steps and search terms', () => {
-    expect(HELP_GUIDES.length).toBeGreaterThanOrEqual(5)
+    expect(HELP_GUIDES.length).toBeGreaterThanOrEqual(6)
     const ids = new Set(HELP_GUIDES.map((guide) => guide.id))
     const anchors = new Set(HELP_GUIDES.map((guide) => guide.anchor))
     expect(ids.size).toBe(HELP_GUIDES.length)

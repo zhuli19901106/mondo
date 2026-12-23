@@ -14,8 +14,31 @@ import {
   setWindowStateSync,
 } from './userStore'
 import type { MondoWindowState, RecentProjectEntry, ProjectTreeEntry } from '../../src/api/mondoApi'
+import type {
+  AdoptExtractedAudioOptions,
+  ExtractEmbeddedAudioOptions,
+  ImportVisualMediaRequest,
+  MediaJobOperation,
+  MediaJobProgressEvent,
+  MediaProxyOptions,
+  MediaThumbnailOptions,
+  MediaToolchainInfo,
+  MediaCacheClearResult,
+  MediaCacheStats,
+  MediaCacheTarget,
+  ProjectMediaAsset,
+  ResolveProjectMediaResult,
+} from '../../src/api/mediaApi'
+import { getMediaToolVersions, resolveMediaToolPaths } from './mediaToolchain'
+import type { SourceMedia } from '../../src/video/model'
+import { createDefaultLegacyRootResolver, MediaProtocolRegistry } from './mediaProtocol'
+import { isAbortError, MediaLibraryService } from './mediaLibrary'
+import { cleanupStaleExportDirs, VideoExportManager } from './videoExport'
+import type { ExportFfmpegPlan } from '../../src/video/exportContract'
+import type { VideoExportStartRequest } from '../../src/api/videoExportApi'
 import { METRONOME_SOUNDS } from '../../src/audio/Metronome'
 import { registerAiIpc } from './aiIpc'
+import { registerSpeechIpc } from './speechIpc'
 import { registerMp3Ipc } from './mp3Encode'
 import { registerAiSessionsIpc } from './aiSessions'
 import { registerSkillsIpc } from './skills'
@@ -63,11 +86,18 @@ app.on('child-process-gone', (_event, details) => {
 protocol.registerSchemesAsPrivileged([
   {
     scheme: 'mondo-media',
-    privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true },
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      corsEnabled: true,
+      stream: true,
+    },
   },
 ])
 
 registerAiIpc()
+registerSpeechIpc()
 registerMp3Ipc()
 registerAiSessionsIpc()
 registerSkillsIpc()
@@ -79,7 +109,49 @@ let lastMenuSnapshot = ''
 let lastFavorites: string[] = []
 let lastRecent: RecentProjectEntry[] = []
 let midiInputEnabled = true
+let mediaProtocol: MediaProtocolRegistry | null = null
+let mediaLibrary: MediaLibraryService | null = null
+const videoExports = new VideoExportManager()
+const activeMediaJobs = new Map<string, AbortController>()
 const dirtyWindowIds = new Set<number>()
+
+function requireMediaLibrary(): MediaLibraryService {
+  if (!mediaLibrary) throw new Error('媒体服务尚未初始化')
+  return mediaLibrary
+}
+
+interface MediaJobSender {
+  isDestroyed(): boolean
+  send(channel: string, ...args: unknown[]): void
+}
+
+async function runMediaJob<T>(
+  sender: MediaJobSender,
+  jobId: string | undefined,
+  runner: (task: {
+    signal: AbortSignal
+    onProgress: (event: MediaJobProgressEvent) => void
+  }) => Promise<T>,
+): Promise<T> {
+  const controller = new AbortController()
+  if (jobId) {
+    const previous = activeMediaJobs.get(jobId)
+    if (previous) previous.abort()
+    activeMediaJobs.set(jobId, controller)
+  }
+  const onProgress = (event: MediaJobProgressEvent): void => {
+    if (sender.isDestroyed()) return
+    sender.send('media:jobProgress', jobId && !event.jobId ? { ...event, jobId } : event)
+  }
+  try {
+    return await runner({ signal: controller.signal, onProgress })
+  } catch (err) {
+    if (isAbortError(err)) throw new Error('操作已取消')
+    throw err
+  } finally {
+    if (jobId && activeMediaJobs.get(jobId) === controller) activeMediaJobs.delete(jobId)
+  }
+}
 
 function sendMenuAction(action: string, payload?: unknown): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -660,46 +732,36 @@ app.whenReady().then(async () => {
   installSystemAudioLoopbackPolicy()
   buildAppMenu()
 
-  protocol.handle('mondo-media', async (request) => {
-    try {
-      const url = new URL(request.url)
+  const registry = new MediaProtocolRegistry({
+    resolveLegacyRoot: createDefaultLegacyRootResolver(() => {
       const projectDir = getCurrentProjectDir()
-      const roots: Record<string, string> = {
-        renders: projectDir
+      return {
+        rendersRoot: projectDir
           ? path.join(projectDir, 'renders')
           : path.join(app.getPath('temp'), 'mondo-previews'),
-        temp: path.join(app.getPath('temp'), 'mondo-previews'),
+        tempRoot: path.join(app.getPath('temp'), 'mondo-previews'),
       }
-      const root = roots[url.host]
-      if (!root) return new Response('Not found', { status: 404 })
-      const rel = decodeURIComponent(url.pathname).replace(/^\/+/, '')
-      const rootPath = path.resolve(root)
-      const filePath = path.resolve(rootPath, rel)
-      if (filePath !== rootPath && !filePath.startsWith(rootPath + path.sep)) {
-        return new Response('Forbidden', { status: 403 })
-      }
-      const ext = path.extname(filePath).toLowerCase()
-      const mime =
-        ext === '.mp3' ? 'audio/mpeg'
-          : ext === '.wav' ? 'audio/wav'
-            : ext === '.ogg' ? 'audio/ogg'
-              : ext === '.m4a' ? 'audio/mp4'
-                : ext === '.png' ? 'image/png'
-                  : ext === '.jpg' || ext === '.jpeg' ? 'image/jpeg'
-                    : ext === '.webp' ? 'image/webp'
-                      : 'application/octet-stream'
-      const data = await fs.readFile(filePath)
-      return new Response(data, {
-        headers: {
-          'content-type': mime,
-          'content-length': String(data.byteLength),
-          'cache-control': 'no-store',
-        },
-      })
-    } catch {
-      return new Response('Not found', { status: 404 })
-    }
+    }),
   })
+  mediaProtocol = registry
+  mediaLibrary = new MediaLibraryService({
+    userDataDir: app.getPath('userData'),
+    getProjectDir: getCurrentProjectDir,
+    protocol: registry,
+    cacheLimitBytes:
+      (typeof userState.settings.mediaCacheLimitMb === 'number'
+        ? userState.settings.mediaCacheLimitMb
+        : 2048) *
+      1024 *
+      1024,
+  })
+  protocol.handle('mondo-media', async (request) => registry.handle(request))
+  void mediaLibrary
+    .cleanupStaleFiles()
+    .catch((err) => console.warn('[mondo] 清理过期媒体暂存失败:', err))
+  void cleanupStaleExportDirs().catch((err) =>
+    console.warn('[mondo] 清理过期导出临时目录失败:', err),
+  )
 
   mainWindow = createProjectWindow(userState.window)
 
@@ -797,6 +859,7 @@ ipcMain.handle(
     projectJson: string,
     mediaBuffers: MediaBufferPayload[],
     sf2Files: Sf2BufferPayload[] = [],
+    visualAssets: ProjectMediaAsset[] = [],
   ) => {
     const mediaDir = join(dirPath, 'media')
     await fs.mkdir(mediaDir, { recursive: true })
@@ -822,6 +885,11 @@ ipcMain.handle(
         await fs.rename(tmpSf2, target)
       }
     }
+    // R2-A：视觉媒体先复制到目标工程 media/（同目录跳过、链接媒体不复制），再写 project.json
+    const visualResult = await requireMediaLibrary().saveProjectVisualMedia(
+      dirPath,
+      Array.isArray(visualAssets) ? visualAssets : [],
+    )
     await fs.writeFile(tmpJson, projectJson, 'utf8')
     await fs.rename(tmpJson, finalJson)
     let displayName: string | undefined
@@ -831,7 +899,11 @@ ipcMain.handle(
       displayName = undefined
     }
     await rememberProject(dirPath, displayName)
-    return { ok: true, dirPath }
+    return {
+      ok: true,
+      dirPath,
+      missingVisualMedia: visualResult.missing,
+    }
   },
 )
 
@@ -1230,6 +1302,11 @@ ipcMain.handle('project:clearRecovery', async () => {
 
 app.on('before-quit', () => {
   try {
+    videoExports.disposeAllSync()
+  } catch {
+    /* 退出清理导出临时任务失败不阻止退出 */
+  }
+  try {
     rmSync(recoveryRootDir(), { recursive: true, force: true })
   } catch {
     /* 正常退出清理恢复快照失败不阻止退出 */
@@ -1362,6 +1439,82 @@ ipcMain.handle('dialog:openJson', async () => {
   return { filePath, fileName, content }
 })
 
+ipcMain.handle('dialog:openSubtitle', async () => {
+  const result = await dialog.showOpenDialog({
+    title: '导入字幕（SRT/VTT）',
+    properties: ['openFile'],
+    filters: [
+      { name: '字幕文件', extensions: ['srt', 'vtt'] },
+      { name: '所有文件', extensions: ['*'] },
+    ],
+  })
+  if (result.canceled || result.filePaths.length === 0) return null
+  const filePath = result.filePaths[0]!
+  const fileName = filePath.split(/[\\/]/).pop() ?? filePath
+  const content = await fs.readFile(filePath, 'utf8')
+  return { filePath, fileName, content }
+})
+
+ipcMain.handle('dialog:openLut', async () => {
+  const result = await dialog.showOpenDialog({
+    title: '导入 3D LUT（.cube）',
+    properties: ['openFile'],
+    filters: [
+      { name: '3D LUT (.cube)', extensions: ['cube'] },
+      { name: '所有文件', extensions: ['*'] },
+    ],
+  })
+  if (result.canceled || result.filePaths.length === 0) return null
+  const filePath = result.filePaths[0]!
+  const stat = await fs.stat(filePath)
+  if (stat.size > 5 * 1024 * 1024) {
+    throw new Error('LUT 文件过大（最多 5MB）')
+  }
+  const fileName = filePath.split(/[\\/]/).pop() ?? filePath
+  const content = await fs.readFile(filePath, 'utf8')
+  return { filePath, fileName, content }
+})
+
+ipcMain.handle('dialog:openFontFile', async () => {
+  const result = await dialog.showOpenDialog({
+    title: '选择本地字体文件',
+    properties: ['openFile'],
+    filters: [
+      { name: '字体文件', extensions: ['ttf', 'otf', 'woff', 'woff2'] },
+      { name: '所有文件', extensions: ['*'] },
+    ],
+  })
+  if (result.canceled || result.filePaths.length === 0) return null
+  const filePath = result.filePaths[0]!
+  const stat = await fs.stat(filePath)
+  if (!stat.isFile()) return null
+  if (stat.size > 20 * 1024 * 1024) {
+    throw new Error('字体文件过大（最大 20MB）')
+  }
+  const buf = await fs.readFile(filePath)
+  const bytes = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) as ArrayBuffer
+  const fileName = filePath.split(/[\\/]/).pop() ?? filePath
+  return { filePath, fileName, bytes }
+})
+
+ipcMain.handle('dialog:saveSubtitle', async (_event, defaultName: string, extension: string) => {
+  const ext = extension === 'vtt' ? 'vtt' : 'srt'
+  const base =
+    typeof defaultName === 'string' && defaultName.trim()
+      ? defaultName.trim().replace(/\.(srt|vtt)$/i, '')
+      : 'subtitles'
+  const result = await dialog.showSaveDialog({
+    title: ext === 'vtt' ? '导出 WebVTT 字幕' : '导出 SRT 字幕',
+    defaultPath: `${base}.${ext}`,
+    filters: [
+      { name: ext === 'vtt' ? 'WebVTT' : 'SubRip SRT', extensions: [ext] },
+      { name: '所有文件', extensions: ['*'] },
+    ],
+  })
+  if (result.canceled || !result.filePath) return null
+  return result.filePath
+})
+
 ipcMain.handle('dialog:openAudioFiles', async () => {
   const result = await dialog.showOpenDialog({
     title: '批量处理音频文件',
@@ -1393,6 +1546,288 @@ ipcMain.handle('dialog:openAudioFiles', async () => {
   }
   return files
 })
+
+// ===== R2-A：视觉媒体导入 / 协议 / 缩略图 / 代理 / 内嵌音频提取 =====
+
+ipcMain.handle('dialog:openVisualFiles', async (_event, kind: 'video' | 'image') => {
+  const isImage = kind === 'image'
+  const result = await dialog.showOpenDialog({
+    title: isImage ? '导入图片' : '导入视频',
+    properties: ['openFile', 'multiSelections'],
+    filters: isImage
+      ? [
+          { name: '图片文件', extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif'] },
+          { name: '所有文件', extensions: ['*'] },
+        ]
+      : [
+          { name: '视频文件', extensions: ['mp4', 'mov', 'm4v', 'webm', 'mkv', 'avi'] },
+          { name: '所有文件', extensions: ['*'] },
+        ],
+  })
+  if (result.canceled || result.filePaths.length === 0) return []
+  const files: Array<{
+    filePath: string
+    fileName: string
+    size: number
+    fileUrl: string
+  }> = []
+  for (const filePath of result.filePaths) {
+    let size = 0
+    try {
+      const stat = await fs.stat(filePath)
+      size = stat.size
+    } catch {
+      // 对话框选择后文件可能被移动/删除，保留路径交给媒体服务返回可读错误
+      size = 0
+    }
+    files.push({
+      filePath,
+      fileName: path.basename(filePath),
+      size,
+      fileUrl: pathToFileURL(filePath).toString(),
+    })
+  }
+  return files
+})
+
+ipcMain.handle('media:importVisual', async (event, request: ImportVisualMediaRequest) => {
+  const library = requireMediaLibrary()
+  return runMediaJob(event.sender, request?.jobId, (task) =>
+    library.importVisualMedia(request, task),
+  )
+})
+
+ipcMain.handle('media:cancelJob', (_event, jobId: unknown) => {
+  if (typeof jobId !== 'string' || !jobId) return false
+  const controller = activeMediaJobs.get(jobId)
+  if (!controller) return false
+  controller.abort()
+  return true
+})
+
+ipcMain.handle(
+  'media:resolveProjectMedia',
+  async (_event, dirPath: string | null, mediaList: SourceMedia[]): Promise<ResolveProjectMediaResult> => {
+    const safeDir =
+      typeof dirPath === 'string' && dirPath.trim() ? path.resolve(dirPath) : null
+    return requireMediaLibrary().resolveProjectMedia(safeDir, Array.isArray(mediaList) ? mediaList : [])
+  },
+)
+
+ipcMain.handle(
+  'media:cacheStats',
+  async (): Promise<MediaCacheStats> => requireMediaLibrary().cacheStats(),
+)
+
+ipcMain.handle(
+  'media:clearCache',
+  async (_event, targets: MediaCacheTarget[]): Promise<MediaCacheClearResult> =>
+    requireMediaLibrary().clearCache(Array.isArray(targets) ? targets : []),
+)
+
+ipcMain.handle(
+  'media:toolchainInfo',
+  async (): Promise<MediaToolchainInfo> => {
+    try {
+      const paths = resolveMediaToolPaths()
+      const versions = await getMediaToolVersions()
+      const byName = new Map(versions.map((item) => [item.name, item.version]))
+      const tools: NonNullable<MediaToolchainInfo['tools']> = []
+      for (const name of ['ffmpeg', 'ffprobe'] as const) {
+        const filePath = paths[name]
+        const source =
+          process.env[name === 'ffmpeg' ? 'MONDO_FFMPEG_PATH' : 'MONDO_FFPROBE_PATH'] &&
+          path.resolve(process.env[name === 'ffmpeg' ? 'MONDO_FFMPEG_PATH' : 'MONDO_FFPROBE_PATH']!) === path.resolve(filePath)
+            ? 'env'
+            : filePath.toLowerCase().includes(`${path.sep}resources${path.sep}`) ||
+                filePath.toLowerCase().includes(`${path.sep}media-tools${path.sep}`)
+              ? 'resources'
+              : 'node_modules'
+        tools.push({
+          name,
+          version: byName.get(name) ?? '未知',
+          path: filePath,
+          source,
+        })
+      }
+      return { ok: true, tools }
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) }
+    }
+  },
+)
+
+ipcMain.handle(
+  'media:setCacheLimit',
+  async (_event, limitMb: number) => {
+    const mb = Number.isFinite(limitMb) ? Math.max(32, Math.min(65536, Math.round(limitMb))) : 2048
+    const library = requireMediaLibrary()
+    library.setCacheLimitBytes(mb * 1024 * 1024)
+    await library.pruneCache()
+    return library.cacheStats()
+  },
+)
+
+// ===== R2-A：MP4 导出作业 IPC =====
+
+function exportBuffer(value: unknown): Buffer | null {
+  if (Buffer.isBuffer(value)) return value
+  if (value instanceof ArrayBuffer) return Buffer.from(new Uint8Array(value))
+  if (ArrayBuffer.isView(value)) {
+    return Buffer.from(value.buffer, value.byteOffset, value.byteLength)
+  }
+  return null
+}
+
+ipcMain.handle('dialog:saveVideo', async (_event, defaultName: string) => {
+  const name =
+    typeof defaultName === 'string' && defaultName.trim() ? defaultName.trim() : 'mondo.mp4'
+  const result = await dialog.showSaveDialog({
+    title: '导出 MP4 视频',
+    defaultPath: name.toLowerCase().endsWith('.mp4') ? name : `${name}.mp4`,
+    filters: [{ name: 'MP4 视频', extensions: ['mp4'] }],
+  })
+  if (result.canceled || !result.filePath) return null
+  return result.filePath
+})
+
+ipcMain.handle(
+  'video:exportStart',
+  async (
+    _event,
+    jobId: string,
+    plan: ExportFfmpegPlan,
+    request: VideoExportStartRequest,
+  ) => {
+    try {
+      const audioWav = request?.audioWav ? exportBuffer(request.audioWav) : null
+      await videoExports.start(jobId, plan, {
+        outputPath: request?.outputPath,
+        audioWav,
+      })
+      return { ok: true as const }
+    } catch (err) {
+      return {
+        ok: false as const,
+        error: err instanceof Error ? err.message : String(err),
+      }
+    }
+  },
+)
+
+ipcMain.handle('video:exportFrame', async (_event, jobId: string, frame: unknown) => {
+  try {
+    const bytes = exportBuffer(frame)
+    if (!bytes) throw new Error('帧数据格式无效')
+    await videoExports.pushFrame(jobId, bytes)
+    return { ok: true as const }
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err)
+    return {
+      ok: false as const,
+      error: message,
+      ...(err && typeof err === 'object' && (err as { code?: string }).code === 'EXPORT_CANCELLED'
+        ? { cancelled: true }
+        : {}),
+    }
+  }
+})
+
+ipcMain.handle('video:exportFinish', async (_event, jobId: string) => {
+  try {
+    const result = await videoExports.finish(jobId)
+    return { ok: true as const, outputPath: result.outputPath }
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err)
+    return {
+      ok: false as const,
+      error: message,
+      ...(err && typeof err === 'object' && (err as { code?: string }).code === 'EXPORT_CANCELLED'
+        ? { cancelled: true }
+        : {}),
+    }
+  }
+})
+
+ipcMain.handle('video:exportCancel', async (_event, jobId: string) => {
+  return videoExports.cancel(jobId)
+})
+
+ipcMain.handle(
+  'media:generateThumbnail',
+  async (
+    event,
+    media: SourceMedia,
+    runtimePath: string,
+    options: MediaThumbnailOptions = {},
+  ) => {
+    const opts = options ?? {}
+    return runMediaJob(event.sender, opts.jobId, (task) =>
+      requireMediaLibrary().generateThumbnail(media, runtimePath, {
+        ...opts,
+        signal: task.signal,
+        onProgress: task.onProgress,
+      }),
+    )
+  },
+)
+
+ipcMain.handle(
+  'media:generateProxy',
+  async (
+    event,
+    media: SourceMedia,
+    runtimePath: string,
+    options: MediaProxyOptions = {},
+  ) => {
+    const opts = options ?? {}
+    return runMediaJob(event.sender, opts.jobId, (task) =>
+      requireMediaLibrary().generateProxy(media, runtimePath, {
+        ...opts,
+        signal: task.signal,
+        onProgress: task.onProgress,
+      }),
+    )
+  },
+)
+
+ipcMain.handle(
+  'media:extractEmbeddedAudio',
+  async (
+    event,
+    media: SourceMedia,
+    runtimePath: string,
+    options: ExtractEmbeddedAudioOptions = {},
+  ) => {
+    const opts = options ?? {}
+    return runMediaJob(event.sender, opts.jobId, (task) =>
+      requireMediaLibrary().extractEmbeddedAudio(media, runtimePath, {
+        ...opts,
+        signal: task.signal,
+        onProgress: task.onProgress,
+      }),
+    )
+  },
+)
+
+ipcMain.handle(
+  'media:adoptExtractedAudio',
+  async (
+    event,
+    videoMedia: SourceMedia,
+    extracted: Parameters<MediaLibraryService['adoptExtractedAudio']>[1],
+    options: AdoptExtractedAudioOptions = {},
+  ) => {
+    const opts = options ?? {}
+    return runMediaJob(event.sender, opts.jobId, (task) =>
+      requireMediaLibrary().adoptExtractedAudio(videoMedia, extracted, {
+        ...opts,
+        signal: task.signal,
+        onProgress: task.onProgress,
+      }),
+    )
+  },
+)
 
 ipcMain.handle('dialog:pickOutputDirectory', async () => {
   const result = await dialog.showOpenDialog({
@@ -1548,6 +1983,23 @@ ipcMain.handle('user:setSettings', async (_event, patch: unknown) => {
   const state = await setUserSettings(safePatch)
   midiInputEnabled = state.settings.midiInputEnabled !== false
   if (midiInputEnabled !== before) notifyMidiPermissionChanged(midiInputEnabled)
+  if (
+    safePatch &&
+    typeof safePatch === 'object' &&
+    'mediaCacheLimitMb' in (safePatch as Record<string, unknown>)
+  ) {
+    const mb =
+      typeof state.settings.mediaCacheLimitMb === 'number'
+        ? Math.max(32, Math.min(65536, Math.round(state.settings.mediaCacheLimitMb)))
+        : 2048
+    const library = mediaLibrary
+    if (library) {
+      library.setCacheLimitBytes(mb * 1024 * 1024)
+      void library
+        .pruneCache()
+        .catch((err) => console.warn('[mondo] 按新上限清理媒体缓存失败:', err))
+    }
+  }
   return state
 })
 

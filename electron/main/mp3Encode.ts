@@ -2,8 +2,9 @@
 // 直接把官方 lame.all.js 放进当前 Node 上下文执行最稳。
 
 import { ipcMain } from 'electron'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { join } from 'node:path'
 import vm from 'node:vm'
 
 interface LameApi {
@@ -15,10 +16,19 @@ interface LameApi {
 
 let lame: LameApi | null = null
 
+function resolveLameFile(): string {
+  const resourcesPath = process.resourcesPath
+  if (resourcesPath) {
+    const packaged = join(resourcesPath, 'lamejs', 'lame.all.js')
+    if (existsSync(packaged)) return packaged
+  }
+  const require = createRequire(__filename)
+  return require.resolve('lamejs/lame.all.js')
+}
+
 function getLame(): LameApi {
   if (lame) return lame
-  const require = createRequire(__filename)
-  const file = require.resolve('lamejs/lame.all.js')
+  const file = resolveLameFile()
   vm.runInThisContext(readFileSync(file, 'utf8'), { filename: file })
   const api = (globalThis as { lamejs?: LameApi }).lamejs
   if (!api?.Mp3Encoder) throw new Error('无法加载 MP3 编码器')

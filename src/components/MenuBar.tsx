@@ -20,7 +20,7 @@ const MENUS: MenuDef[] = [
   { label: '文件', kind: 'prefix', prefixes: ['file:'] },
   { label: '编辑', kind: 'prefix', prefixes: ['edit:'] },
   { label: '多轨', kind: 'prefix', prefixes: ['multitrack:'] },
-  { label: '片段', kind: 'prefix', prefixes: ['clip:'] },
+  { label: '片段', kind: 'prefix', prefixes: ['clip:', 'video:'] },
   { label: '效果', kind: 'prefix', prefixes: ['effects:', 'reverbBus:'] },
   { label: '收藏', kind: 'favorites', prefixes: [] },
   { label: '视图', kind: 'view', prefixes: ['view:'] },
@@ -197,7 +197,12 @@ function buildMenuItems(prefixes: string[]): BuiltItem[] {
   for (const { cmd, summary } of entries) {
     // 用第一个 ':' 后面的动词分组
     const verb = cmd.id.split(':')[1] ?? cmd.id
-    const groupKey = cmd.id === 'reverbBus:toggle' ? 'fx-manage' : groupKeyFor(verb)
+    const groupKey =
+      cmd.id === 'reverbBus:toggle'
+        ? 'fx-manage'
+        : cmd.id.startsWith('video:')
+          ? 'video'
+          : groupKeyFor(verb)
     if (lastGroupKey && groupKey !== lastGroupKey) {
       items.push({ kind: 'separator' })
     }
@@ -344,6 +349,7 @@ function buildViewItems(): BuiltItem[] {
   push('view:switchDetail')
   push('view:switchScore')
   push('view:switchPerformance')
+  push('view:switchVideo')
   return items
 }
 
@@ -362,9 +368,12 @@ function orderOf(id: string): number {
     revert: 60,
     relinkMissingMedia: 65,
     importAudio: 70,
+    importVideo: 68,
+    importImage: 69,
     importMidi: 71,
     importMusicXml: 72,
     exportAudio: 79,
+    exportVideo: 82,
     exportSelectionWav: 80,
     exportMidiSmf: 81,
     exportMusicXml: 82,
@@ -437,6 +446,7 @@ function orderOf(id: string): number {
     trackHeightM: 931,
     trackHeightL: 932,
     switchArrange: 940,
+    switchVideo: 943,
     switchScore: 945,
     switchPerformance: 947,
     switchDetail: 950,
@@ -445,6 +455,21 @@ function orderOf(id: string): number {
     toggle: 1010,
     settings: 1020,
     clear: 1030,
+  }
+  if (id.startsWith('video:')) {
+    const videoOrder: Record<string, number> = {
+      addTrack: 650,
+      splitAtPlayhead: 660,
+      deleteSelected: 665,
+      rippleDeleteSelected: 666,
+      copySelected: 667,
+      pasteAtPlayhead: 668,
+      duplicateSelected: 669,
+      resetTransform: 670,
+      extractAudio: 675,
+      toggleSnap: 680,
+    }
+    return videoOrder[id.slice('video:'.length)] ?? 690
   }
   if (id.startsWith('view:')) return order[id.slice(5)] ?? 500
   if (id.startsWith('assistant:')) return order[id.slice('assistant:'.length)] ?? 1000

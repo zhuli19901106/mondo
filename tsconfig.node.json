@@ -17,6 +17,14 @@
     "src/api/**/*.ts",
     "src/audio/Metronome.ts",
     "src/audio/audioHardwareOptions.ts",
-    "src/project/recoveryOptions.ts"
+    "src/project/recoveryOptions.ts",
+    "src/video/mediaInfo.ts",
+    "src/video/exportContract.ts",
+    "src/video/editingModel.ts",
+    "src/video/textModel.ts",
+    "src/video/transcriptModel.ts",
+    "src/video/colorGrading.ts",
+    "src/audio/Clip.ts",
+    "src/video/model.ts"
   ]
 }

@@ -148,7 +148,7 @@ describe('project schema', () => {
     project.tracks.push(track)
     const persisted = toPersisted(project, {})
     expect(persisted.version).toBe(PROJECT_SCHEMA_VERSION)
-    expect(persisted.version).toBe(11)
+    expect(persisted.version).toBe(14)
     expect(persisted.tracks[0]!.automation).toEqual([
       {
         parameter: 'volume',
@@ -198,7 +198,7 @@ describe('project schema', () => {
     track.inputDeviceId = 'stereo-mix-device-id'
     project.tracks.push(track)
     const persisted = toPersisted(project, {})
-    expect(persisted.version).toBe(11)
+    expect(persisted.version).toBe(14)
     expect(persisted.version).toBe(PROJECT_SCHEMA_VERSION)
     expect(persisted.tracks[0]!.inputDeviceId).toBe('stereo-mix-device-id')
     expect(fromPersisted(persisted, {}).project.tracks[0]?.inputDeviceId).toBe(
@@ -222,6 +222,7 @@ describe('project schema', () => {
     project.media = {
       m1: {
         id: 'm1',
+        kind: 'audio',
         name: 'orig.wav',
         file: 'media/m1.wav',
         duration: 0.5,
@@ -232,6 +233,7 @@ describe('project schema', () => {
       },
       orphan: {
         id: 'orphan',
+        kind: 'audio',
         name: 'orphan.wav',
         file: 'media/orphan.wav',
         duration: 1,
@@ -252,7 +254,7 @@ describe('project schema', () => {
     const persisted = toPersisted(project, {
       m1: { mediaId: 'm1', name: 'original.wav', buffer: wav },
     })
-    expect(persisted.version).toBe(11)
+    expect(persisted.version).toBe(14)
     expect(persisted.media.m1).toMatchObject({
       id: 'm1',
       name: 'original.wav',

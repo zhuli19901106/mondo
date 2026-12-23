@@ -5,6 +5,45 @@ import type {
   AudioInputChannelMap,
   AudioLatencyMode,
 } from '../audio/audioHardwareOptions'
+import type {
+  VideoExportStartRequest,
+  VideoExportStartResult,
+  VideoExportFrameResult,
+  VideoExportFinishResult,
+} from './videoExportApi'
+import type { ExportFfmpegPlan } from '../video/exportContract'
+import type {
+  SpeechAsrRequest,
+  SpeechAsrResult,
+  SpeechProviderInput,
+  SpeechProviderPublic,
+  SpeechProviderTestResult,
+  SpeechTtsRequest,
+  SpeechTtsResult,
+  SpeechVoiceListResult,
+} from './speechApi'
+import type { SourceMedia } from '../video/model'
+import type {
+  AdoptExtractedAudioOptions,
+  AdoptExtractedAudioResult,
+  ExtractEmbeddedAudioOptions,
+  ExtractedAudioCacheResult,
+  MediaCacheClearResult,
+  MediaCacheStats,
+  MediaCacheTarget,
+  MediaToolchainInfo,
+  ImportVisualMediaRequest,
+  ImportVisualMediaResult,
+  MediaJobProgressEvent,
+  MediaProxyOptions,
+  MediaProxyResult,
+  MediaThumbnailOptions,
+  MediaThumbnailResult,
+  ProjectMediaAsset,
+  ResolveProjectMediaResult,
+  VisualImportKind,
+} from './mediaApi'
+import type { VideoExportFps, VideoExportHeight, VideoProxyHeight, VideoStoragePolicy } from './videoDefaults'
 
 export interface OpenFileResult {
   filePath: string
@@ -116,6 +155,29 @@ export interface MondoSettings {
   autoRecoveryEnabled?: boolean
   /** R1-C：恢复快照防抖间隔 ms（500..10000，默认 1200） */
   autoRecoveryIntervalMs?: number
+  /** R2-A：默认视频导出分辨率（高度 1080/720/540/360） */
+  videoExportHeight?: VideoExportHeight
+  /** R2-A：默认视频导出帧率（24/25/30/60） */
+  videoExportFps?: VideoExportFps
+  /** R2-A：默认视频导出 CRF（0..51，默认 18） */
+  videoExportCrf?: number
+  /** R2-A：图片片段默认时长（秒，0.5..60，默认 4） */
+  videoImageDurationSec?: number
+  /** R2-A：导入大于代理高度的视频时自动生成代理 */
+  videoProxyEnabled?: boolean
+  /** R2-A：代理输出高度（540/720，默认 720） */
+  videoProxyHeight?: VideoProxyHeight
+  /** R2-G：长素材自动代理阈值（秒，10..3600，默认 120） */
+  videoLongSourceThresholdSec?: number
+  /** R2-A：视觉媒体默认导入存储策略（managed/linked） */
+  videoStoragePolicy?: VideoStoragePolicy
+  /** R2-A：媒体缓存磁盘上限（MB，32..65536，默认 2048；超出按最旧访问时间清理） */
+  mediaCacheLimitMb?: number
+  /** R2-A：新工程默认画布宽/高（偶数 16..7680，默认 1920×1080） */
+  videoCanvasWidth?: number
+  videoCanvasHeight?: number
+  /** R2-A：新工程默认画布帧率（1..240，默认 30） */
+  videoCanvasFps?: number
 }
 
 export interface MidiPermissionState {
@@ -249,6 +311,34 @@ export interface MondoApi {
   openWav: () => Promise<OpenFileResult | null>
   /** R0-BO：批量处理多选音频文件 */
   openAudioFiles: () => Promise<OpenFileResult[]>
+  /** R2-A：选择并导入视频/图片文件（真实对话框，返回本机路径供主进程流式导入） */
+  openVisualFiles: (kind: VisualImportKind) => Promise<OpenFileResult[]>
+  /** R2-A：Electron webUtils 解析拖入 File 的本地路径（避免依赖已弃用的 File.path） */
+  getPathForFile: (file: File) => string
+  /** R2-A：主进程流式导入视觉媒体到 staging/工程 media（或 linked），进度/取消/查重复用 */
+  importVisualMedia: (request: ImportVisualMediaRequest) => Promise<ImportVisualMediaResult>
+  cancelMediaJob: (jobId: string) => Promise<boolean>
+  onMediaJobProgress: (cb: (event: MediaJobProgressEvent) => void) => () => void
+  generateMediaThumbnail: (
+    media: SourceMedia,
+    runtimePath: string,
+    options?: MediaThumbnailOptions,
+  ) => Promise<MediaThumbnailResult>
+  generateMediaProxy: (
+    media: SourceMedia,
+    runtimePath: string,
+    options?: MediaProxyOptions,
+  ) => Promise<MediaProxyResult>
+  extractEmbeddedAudio: (
+    media: SourceMedia,
+    runtimePath: string,
+    options?: ExtractEmbeddedAudioOptions,
+  ) => Promise<ExtractedAudioCacheResult>
+  adoptExtractedAudio: (
+    videoMedia: SourceMedia,
+    extracted: ExtractedAudioCacheResult,
+    options?: AdoptExtractedAudioOptions,
+  ) => Promise<AdoptExtractedAudioResult>
   /** R0-BO：选择批量处理输出目录 */
   pickOutputDirectory: () => Promise<string | null>
   readFile: (filePath: string) => Promise<ArrayBuffer>
@@ -258,7 +348,26 @@ export interface MondoApi {
     projectJson: string,
     mediaBuffers: MediaBufferPayload[],
     sf2Files?: Sf2BufferPayload[],
-  ) => Promise<{ ok: boolean; dirPath: string }>
+    visualAssets?: ProjectMediaAsset[],
+  ) => Promise<{ ok: boolean; dirPath: string; missingVisualMedia?: string[] }>
+  resolveProjectMedia: (
+    dirPath: string | null,
+    mediaList: SourceMedia[],
+  ) => Promise<ResolveProjectMediaResult>
+  getMediaCacheStats: () => Promise<MediaCacheStats>
+  clearMediaCache: (targets: MediaCacheTarget[]) => Promise<MediaCacheClearResult>
+  getMediaToolchainInfo: () => Promise<MediaToolchainInfo>
+  setMediaCacheLimit: (limitMb: number) => Promise<MediaCacheStats>
+  /** R2-A：视频导出（MP4 frame-pipe 作业） */
+  saveVideoDialog: (defaultName: string) => Promise<string | null>
+  exportVideoStart: (
+    jobId: string,
+    plan: ExportFfmpegPlan,
+    request: VideoExportStartRequest,
+  ) => Promise<VideoExportStartResult>
+  exportVideoFrame: (jobId: string, rgba: ArrayBuffer) => Promise<VideoExportFrameResult>
+  exportVideoFinish: (jobId: string) => Promise<VideoExportFinishResult>
+  exportVideoCancel: (jobId: string) => Promise<boolean>
   loadProject: (dirPath: string) => Promise<LoadResult>
   writeRecovery: (
     projectJson: string,
@@ -291,6 +400,10 @@ export interface MondoApi {
   saveMusicXmlDialog: (defaultName: string) => Promise<string | null>
   saveJsonDialog: (defaultName: string) => Promise<string | null>
   openJsonDialog: () => Promise<{ filePath: string; fileName: string; content: string } | null>
+  openSubtitleDialog: () => Promise<{ filePath: string; fileName: string; content: string } | null>
+  openLutDialog: () => Promise<{ filePath: string; fileName: string; content: string } | null>
+  openFontFile: () => Promise<{ filePath: string; fileName: string; bytes: ArrayBuffer } | null>
+  saveSubtitleDialog: (defaultName: string, extension: 'srt' | 'vtt') => Promise<string | null>
   writeFile: (filePath: string, contents: string | ArrayBuffer) => Promise<boolean>
   readFileBytes: (filePath: string) => Promise<ArrayBuffer>
 
@@ -319,6 +432,16 @@ export interface MondoApi {
   getMidiPermission: () => Promise<MidiPermissionState>
   setMidiInputEnabled: (enabled: boolean) => Promise<MondoUserState>
   onMidiPermissionChanged: (cb: (enabled: boolean) => void) => () => void
+
+  // R2-C2 语音服务（ASR/TTS；配置/密钥仅主进程管理，密钥不回传）
+  speechListProviders: () => Promise<SpeechProviderPublic[]>
+  speechSaveProvider: (input: SpeechProviderInput) => Promise<SpeechProviderPublic>
+  speechDeleteProvider: (id: string) => Promise<SpeechProviderPublic[]>
+  speechTestProvider: (id: string) => Promise<SpeechProviderTestResult>
+  speechListVoices: (providerId?: string) => Promise<SpeechVoiceListResult>
+  speechAsr: (request: SpeechAsrRequest) => Promise<SpeechAsrResult>
+  speechTts: (request: SpeechTtsRequest) => Promise<SpeechTtsResult>
+  speechCancel: (jobId: string) => Promise<boolean>
 
   // 内置 AI 助手
   aiGetConfig: () => Promise<AiPublicConfig>

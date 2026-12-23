@@ -4,6 +4,7 @@ import { ArrangeView } from './views/ArrangeView'
 import { DetailView } from './views/DetailView'
 import { ScoreWorkspace } from './components/score/ScoreWorkspace'
 import { PerformanceWorkspace } from './components/performance/PerformanceWorkspace'
+import { VideoWorkspace } from './views/VideoWorkspace'
 import { MediaBrowser } from './components/MediaBrowser'
 import { MenuBar } from './components/MenuBar'
 import { StatusBar } from './components/StatusBar'
@@ -21,6 +22,8 @@ import {
 import { TimeStretchDialog } from './components/TimeStretchDialog'
 import { AudioProcessDialog } from './components/AudioProcessDialog'
 import { ExportAudioDialog } from './components/ExportAudioDialog'
+import { ExportVideoDialog } from './components/ExportVideoDialog'
+import { BatchExportDialog } from './components/BatchExportDialog'
 import { MissingMediaDialog } from './components/MissingMediaDialog'
 import { RecoveryDialog } from './components/RecoveryDialog'
 import { BatchProcessDialog } from './components/BatchProcessDialog'
@@ -40,6 +43,7 @@ import { ConfirmDialog } from './components/ConfirmDialog'
 import { useProjectStore } from './state/projectStore'
 import { initAssistant } from './state/assistantStore'
 import { getAudioEngine } from './audio/AudioEngine'
+import { restoreLocalFontEntries } from './video/localFonts'
 import { commandBus } from './commands/bus'
 import { registerAllCommands } from './commands/registry'
 import { installShortcuts } from './commands/shortcut'
@@ -88,6 +92,15 @@ export default function App() {
 
   useEffect(() => {
     void useProjectStore.getState().restoreSession()
+  }, [])
+
+  // R2-G3：启动时恢复本地字体库（FontFace 按登记路径重新加载；失败不阻断）
+  useEffect(() => {
+    const api = window.mondo
+    if (!api?.readFileBytes) return
+    void restoreLocalFontEntries(api).catch((err) =>
+      console.warn('[mondo] 恢复本地字体失败:', err),
+    )
   }, [])
 
   // R1-C：读取/监听自动恢复偏好（应用级 state.json；首选项修改时广播）
@@ -260,6 +273,8 @@ export default function App() {
       <TimeStretchDialog />
       <AudioProcessDialog />
       <ExportAudioDialog />
+      <ExportVideoDialog />
+      <BatchExportDialog />
       <MissingMediaDialog />
       <RecoveryDialog />
       <BatchProcessDialog />
@@ -302,6 +317,13 @@ function ViewSwitch() {
     return (
       <div className="view-container">
         <DetailView />
+      </div>
+    )
+  }
+  if (view === 'video') {
+    return (
+      <div className="view-container video-view-container">
+        <VideoWorkspace />
       </div>
     )
   }

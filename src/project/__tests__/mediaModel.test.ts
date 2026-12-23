@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { createVisualClip } from '../../video/model'
 import {
   allocateSourceMediaId,
   applyRelinkToClips,
@@ -8,6 +9,7 @@ import {
   computeMediaChecksum,
   createSourceMediaEntry,
   findMissingMediaRefs,
+  findMissingVisualMediaRefs,
   findSourceMediaByChecksum,
   mediaDisplayName,
   normalizeSourceMediaEntry,
@@ -70,6 +72,68 @@ describe('R1-A media model pure helpers', () => {
     ).toEqual([{ mediaId: 'm1', name: 'Missing A', clipIds: ['a1', 'a2'] }])
     expect(findMissingMediaRefs(clips, () => true)).toEqual([])
     expect(findMissingMediaRefs([], () => false)).toEqual([])
+  })
+
+  it('finds missing visual media refs by metadata/runtime availability and aggregates clip ids', () => {
+    const videoClip = createVisualClip({
+      id: 'vc1',
+      trackId: 'vt1',
+      kind: 'video',
+      name: 'Video Clip',
+      mediaId: 'mv',
+      startTime: 0,
+      duration: 2,
+    })
+    const imageClip = createVisualClip({
+      id: 'vc2',
+      trackId: 'vt1',
+      kind: 'image',
+      name: 'Image Clip',
+      mediaId: 'mi',
+      startTime: 2,
+      duration: 2,
+    })
+    const unknownClip = createVisualClip({
+      id: 'vc3',
+      trackId: 'vt1',
+      kind: 'video',
+      name: 'Unknown Clip',
+      mediaId: 'mx',
+      startTime: 4,
+      duration: 1,
+    })
+    const table: Record<string, SourceMedia> = {
+      mv: {
+        id: 'mv',
+        name: 'v.mp4',
+        file: 'media/mv.mp4',
+        kind: 'video',
+        duration: 5,
+        sampleRate: 0,
+        channels: 0,
+        storage: 'managed',
+      },
+      mi: {
+        id: 'mi',
+        name: 'i.png',
+        file: 'media/mi.png',
+        kind: 'image',
+        duration: 0,
+        sampleRate: 0,
+        channels: 0,
+        storage: 'managed',
+      },
+    }
+    expect(findMissingVisualMediaRefs([videoClip, imageClip, unknownClip], table, () => true)).toEqual([
+      { mediaId: 'mx', name: 'Unknown Clip', clipIds: ['vc3'], kind: 'video' },
+    ])
+    expect(
+      findMissingVisualMediaRefs([videoClip, imageClip, unknownClip], table, (media) => media.id === 'mv'),
+    ).toEqual([
+      { mediaId: 'mi', name: 'i.png', clipIds: ['vc2'], kind: 'image' },
+      { mediaId: 'mx', name: 'Unknown Clip', clipIds: ['vc3'], kind: 'video' },
+    ])
+    expect(findMissingVisualMediaRefs([], table, () => false)).toEqual([])
   })
 
   it('applies relink buffer to every referencing clip, keeps offset and clamps duration', () => {
@@ -147,6 +211,8 @@ describe('R1-B SourceMedia model pure helpers', () => {
       sampleRate: 48000,
       channels: 2,
       bitDepth: 16,
+      kind: 'audio',
+      checksumAlgo: 'fnv1a32x2',
       checksum: '0000000000000001',
     })
     const table: Record<string, SourceMedia> = { m1: entry }
@@ -175,6 +241,8 @@ describe('R1-B SourceMedia model pure helpers', () => {
       sampleRate: 44100,
       channels: 1,
       bitDepth: 16,
+      kind: 'audio',
+      checksumAlgo: 'fnv1a32x2',
     })
     expect(
       normalizeSourceMediaEntry(
@@ -226,5 +294,113 @@ describe('R1-B SourceMedia model pure helpers', () => {
     ])
     expect(pruneUnreferencedMedia(undefined, clips)).toEqual({})
     expect(collectUnreferencedSourceMedia(undefined, clips)).toEqual([])
+  })
+
+  it('normalizes v12 video/image media metadata and preserves visual clip media references', () => {
+    const videoEntry = normalizeSourceMediaEntry(
+      {
+        id: 'm_video',
+        kind: 'video',
+        file: 'media/m_video.mp4',
+        name: 'clip.mp4',
+        checksum: 'abcdef0123456789',
+        checksumAlgo: 'sha256',
+        storage: 'managed',
+        origin: { kind: 'imported', provider: 'local', createdAt: 10 },
+        video: {
+          width: 1920,
+          height: 1080,
+          rotation: 90,
+          frameRate: 30,
+          container: 'mp4',
+          videoCodec: 'h264',
+          audioCodec: 'aac',
+          hasAudio: true,
+          durationSec: 5,
+          bitDepth: 8,
+        },
+      },
+      'm_video',
+      48000,
+    )
+    expect(videoEntry).toMatchObject({
+      id: 'm_video',
+      kind: 'video',
+      file: 'media/m_video.mp4',
+      name: 'clip.mp4',
+      duration: 5,
+      checksumAlgo: 'sha256',
+      storage: 'managed',
+      origin: { kind: 'imported', provider: 'local', createdAt: 10 },
+      video: {
+        width: 1920,
+        height: 1080,
+        rotation: 90,
+        frameRate: 30,
+        hasAudio: true,
+        durationSec: 5,
+        videoCodec: 'h264',
+        audioCodec: 'aac',
+      },
+    })
+    expect(videoEntry.sampleRate).toBe(0)
+    expect(videoEntry.channels).toBe(0)
+
+    const imageEntry = normalizeSourceMediaEntry(
+      {
+        kind: 'image',
+        file: 'media/pic.png',
+        checksum: '1234567890abcdef',
+        image: { width: 640, height: 480, format: 'png', hasAlpha: true },
+        storage: 'linked',
+        linkedPath: 'C:\\assets\\pic.png',
+      },
+      'm_image',
+      48000,
+    )
+    expect(imageEntry).toMatchObject({
+      id: 'm_image',
+      kind: 'image',
+      name: 'pic.png',
+      duration: 0,
+      sampleRate: 0,
+      channels: 0,
+      checksumAlgo: 'sha256',
+      storage: 'linked',
+      linkedPath: 'C:\\assets\\pic.png',
+      image: { width: 640, height: 480, format: 'png', hasAlpha: true },
+    })
+    const managedImage = normalizeSourceMediaEntry(
+      { ...imageEntry, storage: 'managed', linkedPath: 'C:\\assets\\pic.png' },
+      'm_image',
+      48000,
+    )
+    expect(managedImage.storage).toBe('managed')
+    expect(managedImage.linkedPath).toBeUndefined()
+
+    const visualClip = createVisualClip({
+      id: 'vc1',
+      trackId: 'vt1',
+      kind: 'video',
+      name: 'clip.mp4',
+      mediaId: 'm_video',
+      duration: 5,
+    })
+    const media: Record<string, SourceMedia> = {
+      m_video: videoEntry,
+      m_image: imageEntry,
+      unused: createSourceMediaEntry(
+        'unused',
+        'Unused',
+        { duration: 1, sampleRate: 48000, numberOfChannels: 2 } as AudioBuffer,
+      ),
+    }
+    expect(Array.from(collectReferencedMediaIds([], [], [visualClip]))).toEqual(['m_video'])
+    expect(
+      Object.keys(pruneUnreferencedMedia(media, [], [], [visualClip])).sort(),
+    ).toEqual(['m_video'])
+    expect(
+      collectUnreferencedSourceMedia(media, [], [], [visualClip]).map((entry) => entry.id).sort(),
+    ).toEqual(['m_image', 'unused'])
   })
 })

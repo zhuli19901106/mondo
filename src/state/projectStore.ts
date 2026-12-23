@@ -38,17 +38,25 @@ import {
   computeMediaChecksum,
   createSourceMediaEntry,
   findMissingMediaRefs,
+  findMissingVisualMediaRefs,
   findSourceMediaByChecksum,
   type MediaRefSummary,
 } from '../project/mediaModel'
 import { toPersisted, fromPersisted } from '../project/schema'
 import type {
   MediaBufferPayload,
+  MondoSettings,
   RecentProjectEntry,
   Sf2BufferPayload,
   RecoveryInfo,
   RecoverySnapshot,
 } from '../api/mondoApi'
+import {
+  normalizeVideoCanvasFps,
+  normalizeVideoCanvasHeight,
+  normalizeVideoCanvasWidth,
+} from '../api/videoDefaults'
+import type { ProjectMediaAsset, ResolvedProjectMediaEntry } from '../api/mediaApi'
 import { encodeWavFromBuffer } from '../audio/wavEncoder'
 import {
   projectForAudioExport,
@@ -88,6 +96,177 @@ import {
 } from '../audio/Metronome'
 import type { InstrumentPreset } from '../performance/events'
 import { builtInProgramForSource } from '../performance/presets'
+import {
+  cloneVisualClip,
+  createVisualClip,
+  createVisualTrack,
+  normalizeCanvasSettings,
+  type CanvasSettings,
+  type SourceMedia,
+} from '../video/model'
+import {
+  buildMulticamSegments,
+  normalizeMulticamSwitches,
+  type MulticamSource,
+  type MulticamSwitchPoint,
+} from '../video/multicam'
+import {
+  copyVisualClips,
+  importSubtitleCues,
+  pasteVisualClips,
+  type PasteVisualClipsOptions,
+  type VisualClipClipboard,
+  type VisualEditResult,
+  type VisualMediaLookup,
+  type VisualTimelineState,
+} from '../video/timelineOps'
+import type { SubtitleCue } from '../video/subtitles'
+import { normalizeColorLuts, type ColorLut3D } from '../video/colorGrading'
+import {
+  applyCutPlanToAudioClips,
+  applyCutPlanToVisualClips,
+  normalizeCutRanges,
+  type CutRange,
+} from '../video/transcriptEdit'
+import { createCompoundFromClips } from '../video/precomps'
+import {
+  cloneAudioClipsForSequence,
+  cloneAudioTracksForSequence,
+  createVisualSequence as createVisualSequenceProject,
+  deleteVisualSequence as deleteVisualSequenceProject,
+  duplicateVisualSequence as duplicateVisualSequenceProject,
+  renameVisualSequence as renameVisualSequenceProject,
+  switchVisualSequence as switchVisualSequenceProject,
+} from '../video/sequences'
+import {
+  normalizeTranscriptDocuments,
+  type TranscriptDocument,
+  type TranscriptSegment,
+} from '../video/transcriptModel'
+import {
+  buildExtractedAudioClip,
+  syncLinkedAudioAfterVisualEdit,
+} from '../video/linkedAudio'
+import {
+  buildDuckingEnvelope,
+  collectPrimaryIntervals,
+  mergeDuckingIntoAutomation,
+  type DuckingInterval,
+} from '../video/ducking'
+import {
+  addBeatMarker as addBeatMarkerToList,
+  clearBeatMarkers as clearBeatMarkerList,
+  removeBeatMarker as removeBeatMarkerFromList,
+} from '../audio/beatMarkers'
+
+export interface VisualSelection {
+  clipIds: string[]
+  currentClipId: string | null
+  trackId: string | null
+}
+
+/** 当前会话视觉媒体运行时解析信息（不写 schema；加载工程后由 B1-8.2 重新注册） */
+export interface VisualMediaRuntimeEntry {
+  runtimePath: string
+  url: string
+  thumbnailUrl?: string
+  thumbnailPath?: string
+  proxyUrl?: string
+  proxyPath?: string
+}
+
+export interface ExtractAudioFromVisualClipResult {
+  ok: boolean
+  error?: string
+  audioClipId?: string
+  trackId?: string
+  mediaId?: string
+  reusedMedia?: boolean
+  /** split-independent（默认）/audio-only 为 true：原视频内嵌音频已静音；linked-copy 保留原声为 false */
+  mutedOriginal?: boolean
+  /** R2-B：提取时按视频速度/倒放/定格映射产生的提示 */
+  warning?: string
+}
+
+function emptyVisualSelection(): VisualSelection {
+  return { clipIds: [], currentClipId: null, trackId: null }
+}
+
+function sanitizeVisualSelection(
+  selection: VisualSelection,
+  project: Project,
+): VisualSelection {
+  const clips = project.visualClips ?? []
+  const tracks = project.visualTracks ?? []
+  const clipIds = selection.clipIds.filter((id) => clips.some((clip) => clip.id === id))
+  const currentClipId =
+    selection.currentClipId && clipIds.includes(selection.currentClipId)
+      ? selection.currentClipId
+      : clipIds[0] ?? null
+  const trackId =
+    selection.trackId && tracks.some((track) => track.id === selection.trackId)
+      ? selection.trackId
+      : currentClipId
+        ? clips.find((clip) => clip.id === currentClipId)?.trackId ?? null
+        : null
+  return { clipIds, currentClipId, trackId }
+}
+
+function visualMediaLookup(media: Record<string, SourceMedia> | undefined): VisualMediaLookup {
+  const out: NonNullable<VisualMediaLookup> = {}
+  for (const [id, entry] of Object.entries(media ?? {})) {
+    if (!entry) continue
+    out[id] = { kind: entry.kind, duration: entry.duration, name: entry.name }
+  }
+  return out
+}
+
+function visualRuntimeFromResolved(
+  entries: ResolvedProjectMediaEntry[],
+): Record<string, VisualMediaRuntimeEntry> {
+  const runtime: Record<string, VisualMediaRuntimeEntry> = {}
+  for (const entry of entries) {
+    if (!entry?.ok || !entry.runtimePath || !entry.url) continue
+    runtime[entry.mediaId] = {
+      runtimePath: entry.runtimePath,
+      url: entry.url,
+      ...(entry.thumbnailPath ? { thumbnailPath: entry.thumbnailPath } : {}),
+      ...(entry.thumbnailUrl ? { thumbnailUrl: entry.thumbnailUrl } : {}),
+    }
+  }
+  return runtime
+}
+
+async function resolveProjectVisualRuntime(
+  dirPath: string | null,
+  media: Record<string, SourceMedia> | undefined,
+): Promise<{ runtime: Record<string, VisualMediaRuntimeEntry>; missingIds: string[] }> {
+  const list = Object.values(media ?? {}).filter(
+    (item) => item && (item.kind === 'video' || item.kind === 'image'),
+  )
+  if (list.length === 0) return { runtime: {}, missingIds: [] }
+  if (typeof window === 'undefined' || typeof window.mondo?.resolveProjectMedia !== 'function') {
+    return { runtime: {}, missingIds: [] }
+  }
+  const resolved = await window.mondo.resolveProjectMedia(dirPath, list)
+  const runtime = visualRuntimeFromResolved(resolved)
+  const okIds = new Set(resolved.filter((item) => item.ok).map((item) => item.mediaId))
+  const missingIds = list.filter((item) => !okIds.has(item.id)).map((item) => item.id)
+  return { runtime, missingIds }
+}
+
+function missingVisualNames(
+  media: Record<string, SourceMedia> | undefined,
+  missingIds: string[],
+  visualClips: readonly { mediaId: string; name: string }[],
+): string[] {
+  const names: string[] = []
+  for (const id of missingIds) {
+    const name = media?.[id]?.name || visualClips.find((clip) => clip.mediaId === id)?.name || id
+    if (!names.includes(name)) names.push(name)
+  }
+  return names
+}
 
 // ===== L6.5 View / Snapping / Favorites =====
 
@@ -105,8 +284,8 @@ export interface UiState {
   showMediaBrowser: boolean
   showLevelMeters: boolean
   trackHeight: TrackHeight
-  /** L7: 当前主视图 */
-  view: 'arrange' | 'detail' | 'score' | 'performance' | 'mixer'
+  /** L7: 当前主视图（R2-A 增加 video 视频剪辑工作区） */
+  view: 'arrange' | 'detail' | 'score' | 'performance' | 'mixer' | 'video'
   /** L7: Reverb Bus 总开关 */
   reverbBusEnabled: boolean
   /** L7: Reverb Bus 全局电平 */
@@ -198,6 +377,138 @@ interface ProjectState {
   // ===== L6 多选 =====
   selectedClipIds: string[]
   currentTrackId: string | null
+
+  // ===== R2-A schema v12 视觉域（独立于音频/MIDI 选择） =====
+  visualSelection: VisualSelection
+  visualClipboard: VisualClipClipboard | null
+  selectVisualClips: (ids: string[], mode?: 'replace' | 'add' | 'toggle') => void
+  selectVisualClip: (clipId: string | null, mode?: 'replace' | 'add' | 'toggle') => void
+  selectVisualTrack: (trackId: string | null) => void
+  clearVisualSelection: () => void
+  copyVisualSelection: () => string[]
+  pasteVisualClipboard: (options?: PasteVisualClipsOptions) => VisualEditResult
+  /** 在统一 store/撤销历史上执行视觉时间线纯函数操作（失败不提交；成功后清理失效选择） */
+  runVisualTimelineOp: (
+    operation: (timeline: VisualTimelineState, media: VisualMediaLookup) => VisualEditResult,
+    options?: { selectCreated?: boolean; coalesceKey?: string },
+  ) => VisualEditResult
+  setVisualCanvas: (patch: Partial<CanvasSettings>) => boolean
+  /** 将主进程导入的视觉媒体登记到 Project.media（可撤销；已存在则返回 false 不新增提交） */
+  registerVisualMedia: (media: SourceMedia, runtime?: VisualMediaRuntimeEntry) => boolean
+  /** R2-A：从工程移除视觉媒体（同事务删除引用片段；不删除源文件/缓存）；可撤销 */
+  removeVisualMedia: (mediaId: string) => { ok: boolean; error?: string; removedClipIds?: string[] }
+  visualMediaRuntime: Record<string, VisualMediaRuntimeEntry>
+  setVisualMediaRuntime: (mediaId: string, runtime: VisualMediaRuntimeEntry | null) => void
+  /**
+   * R2-A 视频→音频桥：从含音频视频片段提取真实 AudioClip（默认 split-independent：新音频轨 + 原视频内嵌音频静音；
+   * linkedCopy=true 保留原视频声音并警告可能双声），单事务可撤销，并切到音频选择域。
+   */
+  extractAudioFromVisualClip: (
+    clipId: string,
+    options?: {
+      linkedCopy?: boolean
+      mode?: 'split-independent' | 'linked-copy' | 'audio-only'
+      targetTrackId?: string | null
+      linkedAudioGroupId?: string
+      jobId?: string
+      signal?: AbortSignal
+      onStage?: (stage: 'extracting' | 'decoding' | 'adopting' | 'committing') => void
+    },
+  ) => Promise<ExtractAudioFromVisualClipResult>
+  /** R2-B4：按主/语音区间为音频片段所在轨生成 ducking 音量自动化（单事务可撤销） */
+  applyDuckingToAudioClip: (
+    clipId: string,
+    options?: {
+      amountDb?: number
+      attackSec?: number
+      releaseSec?: number
+      primaryIntervals?: DuckingInterval[]
+    },
+  ) => { ok: boolean; error?: string; trackId?: string; points?: number }
+  /** R2-B4：手动/基础节拍标记（工程秒；单事务可撤销） */
+  addBeatMarker: (timeSec: number) => boolean
+  addBeatMarkers: (timesSec: readonly number[]) => { added: number; total: number }
+  removeBeatMarker: (timeSec: number, toleranceSec?: number) => boolean
+  clearBeatMarkers: () => boolean
+  /** R2-C3：接受语音识别结果（单事务写入字幕轨 + TranscriptDocument；可撤销） */
+  acceptSpeechTranscript: (input: {
+    cues: readonly SubtitleCue[]
+    transcript: {
+      mediaId: string
+      sourceClipId?: string
+      sourceName?: string
+      language?: string
+      provider?: string
+      model?: string
+      startOffsetSec?: number
+      segments: readonly TranscriptSegment[]
+    }
+    startOffsetSec?: number
+    trackName?: string
+    trackId?: string
+  }) => {
+    ok: boolean
+    error?: string
+    clipIds?: string[]
+    trackId?: string
+    transcriptId?: string
+  }
+  /** R2-C4：接受 TTS 配音（解码 WAV 后单事务写入音频轨/片段/生成来源记录；可撤销） */
+  acceptSpeechTts: (input: {
+    wav: ArrayBuffer
+    name?: string
+    startTime?: number
+    provider?: string
+    model?: string
+    voice?: string
+    textClipId?: string
+  }) => Promise<{
+    ok: boolean
+    error?: string
+    clipId?: string
+    trackId?: string
+    mediaId?: string
+    durationSec?: number
+  }>
+  /** R2-C5：接受字幕校对 CutPlan（单事务波纹删除/裁剪视觉与音频片段；可撤销） */
+  acceptCutPlan: (cuts: readonly CutRange[]) => {
+    ok: boolean
+    error?: string
+    removedDurationSec?: number
+    affectedClipIds?: string[]
+  }
+  /** R2-D：登记工程级 3D LUT（.cube 解析结果；可撤销） */
+  registerColorLut: (lut: Omit<ColorLut3D, 'id'> & { id?: string }) => ColorLut3D | null
+  /** R2-D：将选中视觉片段打包为复合片段/预合成（单事务可撤销） */
+  createCompoundFromSelection: (input?: {
+    clipIds?: string[]
+    name?: string
+  }) => { ok: boolean; error?: string; clipId?: string }
+  /** R2-D：在复合片段内部时间线上执行现有视觉片段操作（单事务可撤销） */
+  runPrecompTimelineOp: (
+    precompId: string,
+    operation: (timeline: VisualTimelineState, media: VisualMediaLookup) => VisualEditResult,
+    options?: { coalesceKey?: string },
+  ) => VisualEditResult
+  /** R2-D：重命名复合片段/预合成 */
+  renamePrecomp: (precompId: string, name: string) => boolean
+  /** R2-D: multi visual sequences */
+  createVisualSequence: (input?: {
+    name?: string
+    copyCurrent?: boolean
+  }) => { ok: boolean; error?: string; sequenceId?: string }
+  switchVisualSequence: (sequenceId: string) => { ok: boolean; error?: string }
+  renameVisualSequence: (sequenceId: string, name: string) => { ok: boolean; error?: string }
+  duplicateVisualSequence: (
+    sequenceId?: string,
+  ) => { ok: boolean; error?: string; sequenceId?: string }
+  deleteVisualSequence: (sequenceId: string) => { ok: boolean; error?: string }
+  /** R2-D3：基础多机位手动切换输出（新机位切换轨，单事务可撤销） */
+  applyMulticamSwitch: (input: {
+    sources: readonly MulticamSource[]
+    switches: readonly MulticamSwitchPoint[]
+    trackName?: string
+  }) => { ok: boolean; error?: string; trackId?: string; clipIds?: string[] }
   selectTrack: (trackId: string | null) => void
   /** 片段剪贴板（相对 anchor 的起点） */
   clipClipboard: { clips: AnyClip[]; anchor: number } | null
@@ -225,7 +536,9 @@ interface ProjectState {
   scaleHighlightEnabled: boolean
 
   toggleUi: (key: keyof Omit<UiState, 'trackHeight' | 'view' | 'reverbBusEnabled' | 'reverbBusLevel'>) => void
-  setView: (v: 'arrange' | 'detail' | 'score' | 'performance' | 'mixer') => void
+  /** R2-A：同步用户视频偏好（新工程默认画布/帧率） */
+  applyVideoSettingsDefaults: (settings: Pick<MondoSettings, 'videoCanvasWidth' | 'videoCanvasHeight' | 'videoCanvasFps'>) => void
+  setView: (v: 'arrange' | 'detail' | 'score' | 'performance' | 'mixer' | 'video') => void
   setReverbBusEnabled: (enabled: boolean) => void
   setReverbBusLevel: (level: number) => void
   setMasterGain: (value: number) => void
@@ -465,7 +778,7 @@ interface ProjectState {
     dirPath?: string,
   ) => Promise<{ ok: boolean; dirPath: string | null; error?: string }>
   loadProject: (dirPath: string, opts?: { silent?: boolean }) => Promise<boolean>
-  newProject: () => void
+  newProject: () => Promise<void>
 
   // ===== L4 single-file editor actions =====
   setSelection: (clipId: string, startLocal: number, endLocal: number) => void
@@ -673,15 +986,38 @@ function readLegacyRecentProjects(): string[] {
   }
 }
 
-/** 撤销快照不携带 AudioBuffer：音频始终由 engine 缓存持有。 */
+/** 撤销快照不携带 AudioBuffer：音频始终由 engine 缓存持有；视觉数组独立克隆避免泄漏引用。 */
 function snapshotProject(project: Project): Project {
+  const visualTracks = (project.visualTracks ?? []).map((track) => ({ ...track }))
+  const visualClips = (project.visualClips ?? []).map((clip) => cloneVisualClip(clip))
   return {
     ...project,
+    canvas: { ...project.canvas },
+    visualTracks,
+    visualClips,
+    ...(project.precomps
+      ? { precomps: structuredClone(project.precomps) }
+      : {}),
+    ...(project.visualSequences
+      ? {
+          visualSequences: project.visualSequences.map((sequence) => ({
+            id: sequence.id,
+            name: sequence.name,
+            canvas: { ...sequence.canvas },
+            tracks: sequence.tracks.map((track) => ({ ...track })),
+            clips: sequence.clips.map((clip) => cloneVisualClip(clip)),
+            audioTracks: cloneAudioTracksForSequence(sequence.audioTracks ?? []),
+            audioClips: cloneAudioClipsForSequence(sequence.audioClips ?? []),
+          })),
+        }
+      : {}),
     clips: project.clips.map((c) =>
       isAudioClip(c) && c.buffer ? { ...c, buffer: undefined } : c,
     ),
   }
 }
+
+let visualCommitCounter = 0
 
 // 保存时同一段 AudioBuffer 只编码一次，避免自动保存反复编码几十 MB 的 WAV。
 const encodedWavCache = new WeakMap<AudioBuffer, ArrayBuffer>()
@@ -720,6 +1056,17 @@ function isSafeMediaId(value: string): boolean {
 }
 
 const initialProject = createProject()
+let newProjectCanvasDefaults: Partial<CanvasSettings> = {}
+
+function applyCanvasDefaultsFromSettings(
+  settings: Pick<MondoSettings, 'videoCanvasWidth' | 'videoCanvasHeight' | 'videoCanvasFps'>,
+): void {
+  newProjectCanvasDefaults = {
+    width: normalizeVideoCanvasWidth(settings.videoCanvasWidth),
+    height: normalizeVideoCanvasHeight(settings.videoCanvasHeight),
+    frameRate: normalizeVideoCanvasFps(settings.videoCanvasFps),
+  }
+}
 
 export const useProjectStore = create<ProjectState>((set, get) => {
   // 最近一次已提交到历史的工程快照。commit 在 mutation 之后调用，
@@ -798,6 +1145,7 @@ export const useProjectStore = create<ProjectState>((set, get) => {
     projectJson: string
     mediaBuffers: MediaBufferPayload[]
     sf2Files: Sf2BufferPayload[]
+    visualAssets: ProjectMediaAsset[]
   } => {
     const engine = getAudioEngine()
     const mediaMap: Record<string, MediaBufferEntry> = {}
@@ -867,7 +1215,29 @@ export const useProjectStore = create<ProjectState>((set, get) => {
       seenSf2.add(source)
       sf2Files.push({ name, buffer: bytes })
     }
-    return { projectJson: JSON.stringify(persisted), mediaBuffers, sf2Files }
+    const visualAssets: ProjectMediaAsset[] = []
+    for (const media of Object.values(state.project.media ?? {})) {
+      if (!media || (media.kind !== 'video' && media.kind !== 'image')) continue
+      const runtime = state.visualMediaRuntime[media.id]
+      const storage = media.storage === 'linked' ? 'linked' : 'managed'
+      const sourcePath =
+        storage === 'linked'
+          ? media.linkedPath || runtime?.runtimePath
+          : runtime?.runtimePath
+      visualAssets.push({
+        mediaId: media.id,
+        file: media.file,
+        kind: media.kind,
+        storage,
+        ...(sourcePath ? { sourcePath } : {}),
+      })
+    }
+    return {
+      projectJson: JSON.stringify(persisted),
+      mediaBuffers,
+      sf2Files,
+      visualAssets,
+    }
   }
 
   return {
@@ -902,6 +1272,9 @@ export const useProjectStore = create<ProjectState>((set, get) => {
 
     selectedClipIds: [],
     currentTrackId: null,
+    visualSelection: emptyVisualSelection(),
+    visualClipboard: null,
+    visualMediaRuntime: {},
     clipClipboard: null,
     effectRackOpen: false,
 
@@ -949,6 +1322,889 @@ export const useProjectStore = create<ProjectState>((set, get) => {
         const arr = Array.from(cur)
         return { selectedClipIds: arr, currentClipId: arr[0] ?? null }
       }),
+    selectVisualClips: (ids, mode = 'replace') => {
+      set((s) => {
+        const validIds = ids.filter((id) =>
+          s.project.visualClips.some((clip) => clip.id === id),
+        )
+        const cur = s.visualSelection
+        let nextIds: string[]
+        if (mode === 'replace') {
+          nextIds = Array.from(new Set(validIds))
+        } else if (mode === 'add') {
+          nextIds = Array.from(new Set([...cur.clipIds, ...validIds]))
+        } else {
+          const nextSet = new Set(cur.clipIds)
+          for (const id of validIds) {
+            if (nextSet.has(id)) nextSet.delete(id)
+            else nextSet.add(id)
+          }
+          nextIds = Array.from(nextSet)
+        }
+        const currentClipId = nextIds[0] ?? null
+        const currentClip = currentClipId
+          ? s.project.visualClips.find((clip) => clip.id === currentClipId)
+          : undefined
+        return {
+          visualSelection: {
+            clipIds: nextIds,
+            currentClipId,
+            trackId: currentClip?.trackId ?? cur.trackId,
+          },
+        }
+      })
+    },
+    selectVisualClip: (clipId, mode = 'replace') => {
+      if (!clipId) {
+        get().clearVisualSelection()
+        return
+      }
+      get().selectVisualClips([clipId], mode)
+    },
+    selectVisualTrack: (trackId) =>
+      set((s) => ({
+        visualSelection: {
+          ...s.visualSelection,
+          trackId:
+            trackId && s.project.visualTracks.some((track) => track.id === trackId)
+              ? trackId
+              : null,
+        },
+      })),
+    clearVisualSelection: () => set({ visualSelection: emptyVisualSelection() }),
+    copyVisualSelection: () => {
+      const state = get()
+      const ids =
+        state.visualSelection.clipIds.length > 0
+          ? state.visualSelection.clipIds
+          : state.visualSelection.currentClipId
+            ? [state.visualSelection.currentClipId]
+            : []
+      const timeline: VisualTimelineState = {
+        canvas: state.project.canvas,
+        tracks: state.project.visualTracks ?? [],
+        clips: state.project.visualClips ?? [],
+      }
+      const result = copyVisualClips(timeline, ids)
+      if (!result.clipboard) return []
+      set({ visualClipboard: result.clipboard })
+      return result.clipIds
+    },
+    pasteVisualClipboard: (options) => {
+      const state = get()
+      const clipboard = state.visualClipboard
+      return state.runVisualTimelineOp(
+        (timeline) => pasteVisualClips(timeline, clipboard, options),
+        { selectCreated: true },
+      )
+    },
+    runVisualTimelineOp: (operation, options) => {
+      const state = get()
+      const timeline: VisualTimelineState = {
+        canvas: state.project.canvas,
+        tracks: state.project.visualTracks ?? [],
+        clips: state.project.visualClips ?? [],
+      }
+      let result = operation(timeline, visualMediaLookup(state.project.media))
+      if (!result.changed) return result
+      const linkedSync = syncLinkedAudioAfterVisualEdit(
+        state.project.visualClips ?? [],
+        result.state.clips,
+        state.project.clips,
+        result.linkedAudioSplit,
+      )
+      if (linkedSync.synced) {
+        result = {
+          ...result,
+          state: { ...result.state, clips: linkedSync.visualClips },
+          linkedAudioSynced: true,
+        }
+      }
+      const nextProject: Project = {
+        ...state.project,
+        canvas: result.state.canvas,
+        visualTracks: result.state.tracks,
+        visualClips: result.state.clips,
+        clips: linkedSync.clips,
+      }
+      let nextSelection = sanitizeVisualSelection(state.visualSelection, nextProject)
+      if (options?.selectCreated && result.createdClipIds && result.createdClipIds.length > 0) {
+        const createdIds = result.createdClipIds.filter((id) =>
+          nextProject.visualClips.some((clip) => clip.id === id),
+        )
+        const firstClip = createdIds[0]
+          ? nextProject.visualClips.find((clip) => clip.id === createdIds[0])
+          : undefined
+        nextSelection = {
+          clipIds: createdIds,
+          currentClipId: createdIds[0] ?? null,
+          trackId: firstClip?.trackId ?? nextSelection.trackId,
+        }
+      }
+      set({ project: nextProject, visualSelection: nextSelection })
+      commit(options?.coalesceKey ?? `${result.label}#${++visualCommitCounter}`)
+      return result
+    },
+    setVisualCanvas: (patch) => {
+      const state = get()
+      const next = normalizeCanvasSettings({ ...state.project.canvas, ...patch })
+      if (JSON.stringify(next) === JSON.stringify(state.project.canvas)) return false
+      set({ project: { ...state.project, canvas: next } })
+      commit(`修改画布设置#${++visualCommitCounter}`)
+      return true
+    },
+    registerVisualMedia: (media, runtime) => {
+      const state = get()
+      if (!media || !media.id) return false
+      if (runtime) {
+        set((s) => ({
+          visualMediaRuntime: { ...s.visualMediaRuntime, [media.id]: runtime },
+        }))
+      }
+      const existing = state.project.media?.[media.id]
+      if (existing) return false
+      set({
+        project: {
+          ...state.project,
+          media: { ...(state.project.media ?? {}), [media.id]: media },
+        },
+      })
+      commit(`导入媒体#${++visualCommitCounter}`)
+      return true
+    },
+    removeVisualMedia: (mediaId) => {
+      const state = get()
+      const media = mediaId ? state.project.media?.[mediaId] : undefined
+      if (!media) return { ok: false, error: '未找到要移除的媒体' }
+      const clipIds = state.project.visualClips
+        .filter((clip) => clip.mediaId === mediaId)
+        .map((clip) => clip.id)
+      updateProject('移除视觉媒体', (p) => {
+        const mediaTable = { ...(p.media ?? {}) }
+        delete mediaTable[mediaId]
+        return {
+          ...p,
+          media: mediaTable,
+          visualClips: p.visualClips.filter((clip) => clip.mediaId !== mediaId),
+        }
+      })
+      // 保留运行时映射以便撤销后立即恢复预览 URL/token；工程媒体表已移除，后续保存不会持久化该媒体
+      set((s) => ({
+        visualSelection: sanitizeVisualSelection(s.visualSelection, s.project),
+      }))
+      return { ok: true, removedClipIds: clipIds }
+    },
+    setVisualMediaRuntime: (mediaId, runtime) => {
+      if (!mediaId) return
+      set((s) => {
+        const next = { ...s.visualMediaRuntime }
+        if (runtime) next[mediaId] = runtime
+        else delete next[mediaId]
+        return { visualMediaRuntime: next }
+      })
+    },
+    extractAudioFromVisualClip: async (clipId, options = {}) => {
+      const state = get()
+      const canceled = (): ExtractAudioFromVisualClipResult => ({
+        ok: false,
+        error: '提取已取消',
+      })
+      const isCanceled = (): boolean => options.signal?.aborted === true
+      if (isCanceled()) return canceled()
+      const clip = state.project.visualClips.find((item) => item.id === clipId)
+      if (!clip) return { ok: false, error: '未找到视频片段' }
+      if (clip.kind !== 'video') return { ok: false, error: '只有视频片段可以提取音频' }
+      const visualTrack = state.project.visualTracks.find((item) => item.id === clip.trackId)
+      if (clip.locked === true || visualTrack?.locked === true) {
+        return { ok: false, error: '片段或所在轨道已锁定' }
+      }
+      const videoMedia = state.project.media?.[clip.mediaId]
+      if (!videoMedia || videoMedia.kind !== 'video') {
+        return { ok: false, error: '视频片段缺少关联的媒体元数据' }
+      }
+      if (videoMedia.video?.hasAudio === false) {
+        return { ok: false, error: '该视频没有内嵌音频' }
+      }
+      if (
+        clip.linkedAudioClipId &&
+        state.project.clips.some((item) => item.id === clip.linkedAudioClipId)
+      ) {
+        return { ok: false, error: '该视频片段已提取音频，可在音频工作区编辑' }
+      }
+      const runtime = state.visualMediaRuntime[clip.mediaId]
+      if (!runtime?.runtimePath) {
+        return { ok: false, error: '媒体运行时路径不可用，请重新导入或加载工程' }
+      }
+      if (options.targetTrackId) {
+        const target = state.project.tracks.find((track) => track.id === options.targetTrackId)
+        if (!target || target.kind !== 'audio') {
+          return { ok: false, error: '目标音频轨不存在' }
+        }
+      }
+      const api = typeof window !== 'undefined' && window.mondo ? window.mondo : null
+      if (
+        !api ||
+        typeof api.extractEmbeddedAudio !== 'function' ||
+        typeof api.adoptExtractedAudio !== 'function' ||
+        typeof api.readFile !== 'function'
+      ) {
+        return { ok: false, error: '媒体服务不可用' }
+      }
+      const jobId = options.jobId ?? `extract_${clip.id}_${Date.now().toString(36)}`
+      let extracted: Awaited<ReturnType<typeof api.extractEmbeddedAudio>>
+      options.onStage?.('extracting')
+      try {
+        extracted = await api.extractEmbeddedAudio(videoMedia, runtime.runtimePath, { jobId })
+      } catch (err) {
+        if (isCanceled() || /取消/.test(formatErrorMessage(err))) return canceled()
+        return { ok: false, error: formatErrorMessage(err) }
+      }
+      if (isCanceled()) return canceled()
+      if (!get().project.visualClips.some((item) => item.id === clipId)) {
+        return { ok: false, error: '视频片段已不存在，提取已取消' }
+      }
+      options.onStage?.('decoding')
+      try {
+        const bytes = await api.readFile(extracted.path)
+        if (isCanceled()) return canceled()
+        const engine = getAudioEngine()
+        const ctx = engine.ensureContext()
+        const buffer = await ctx.decodeAudioData(bytes.slice(0))
+        if (isCanceled()) return canceled()
+        if (!get().project.visualClips.some((item) => item.id === clipId)) {
+          return { ok: false, error: '视频片段已不存在，提取已取消' }
+        }
+        options.onStage?.('adopting')
+        const adopted = await api.adoptExtractedAudio(videoMedia, extracted, { jobId })
+        if (isCanceled()) return canceled()
+        if (!get().project.visualClips.some((item) => item.id === clipId)) {
+          return { ok: false, error: '视频片段已不存在，提取已取消' }
+        }
+        options.onStage?.('committing')
+        const result = await get().runProjectTransaction('提取音频', () => {
+          const current = get()
+          const targetClip = current.project.visualClips.find((item) => item.id === clipId)
+          if (!targetClip) {
+            return { ok: false, error: '视频片段已不存在，提取已取消' } satisfies ExtractAudioFromVisualClipResult
+          }
+          if (
+            targetClip.linkedAudioClipId &&
+            current.project.clips.some((item) => item.id === targetClip.linkedAudioClipId)
+          ) {
+            return { ok: false, error: '该视频片段已提取音频，可在音频工作区编辑' } satisfies ExtractAudioFromVisualClipResult
+          }
+          let track: AudioTrack
+          let tracks: AudioTrack[]
+          const targetTrackId = options.targetTrackId
+          if (targetTrackId) {
+            const existing = current.project.tracks.find((item) => item.id === targetTrackId)
+            if (!existing || existing.kind !== 'audio') {
+              return { ok: false, error: '目标音频轨不存在' } satisfies ExtractAudioFromVisualClipResult
+            }
+            track = existing
+            tracks = current.project.tracks
+          } else {
+            track = createTrack(current.project.tracks.length, 'audio', `${targetClip.name} 音频`)
+            tracks = [...current.project.tracks, track]
+          }
+          let nextTracks = tracks
+          const duckCfg = targetClip.audioDucking
+          if (duckCfg?.enabled === true) {
+            const intervals = collectPrimaryIntervals(current.project, {
+              excludeVisualClipId: clipId,
+            })
+            const rangeStart = targetClip.startTime
+            const rangeEnd = targetClip.startTime + targetClip.duration
+            const overlaps = intervals.some(
+              (item) => item.startSec < rangeEnd - 1e-6 && item.endSec > rangeStart + 1e-6,
+            )
+            if (overlaps) {
+              const envelope = buildDuckingEnvelope(intervals, {
+                amountDb: duckCfg.amountDb,
+                attackSec: duckCfg.attackSec,
+                releaseSec: duckCfg.releaseSec,
+                rangeStartSec: rangeStart,
+                rangeEndSec: rangeEnd,
+              })
+              nextTracks = tracks.map((item) =>
+                item.id === track.id
+                  ? {
+                      ...item,
+                      automation: mergeDuckingIntoAutomation(item.automation, envelope),
+                    }
+                  : item,
+              )
+            }
+          }
+          const audioSettings = targetClip.audio ?? { muted: false, gain: 1 }
+          const extracted = buildExtractedAudioClip({
+            id: genId('clip'),
+            trackId: track.id,
+            name: adopted.media.name,
+            filePath: adopted.media.id,
+            buffer,
+            visualClip: targetClip,
+            audioSettings,
+          })
+          const audioClip = extracted.clip
+          const extractMode = options.mode ?? (options.linkedCopy === true ? 'linked-copy' : 'split-independent')
+          const linkedCopy = extractMode === 'linked-copy'
+          const audioOnly = extractMode === 'audio-only'
+          const nextVisualClips = current.project.visualClips.map((item) =>
+            item.id === clipId
+              ? {
+                  ...item,
+                  audio: { ...audioSettings, muted: linkedCopy ? false : true },
+                  ...(audioOnly ? {} : { linkedAudioClipId: audioClip.id }),
+                  ...(options.linkedAudioGroupId
+                    ? { linkedAudioGroupId: options.linkedAudioGroupId }
+                    : {}),
+                }
+              : item,
+          )
+          set({
+            project: {
+              ...current.project,
+              tracks: nextTracks,
+              clips: [...current.project.clips, audioClip],
+              media: { ...(current.project.media ?? {}), [adopted.media.id]: adopted.media },
+              visualClips: nextVisualClips,
+            },
+          })
+          return {
+            ok: true,
+            audioClipId: audioClip.id,
+            trackId: track.id,
+            mediaId: adopted.media.id,
+            reusedMedia: adopted.reused,
+            mutedOriginal: !linkedCopy,
+            ...(extracted.warning ? { warning: extracted.warning } : {}),
+          } satisfies ExtractAudioFromVisualClipResult
+        })
+        if (!result.ok) return result
+        engine.setBuffer(adopted.media.id, buffer, adopted.media.name)
+        set({
+          selectedClipIds: [result.audioClipId!],
+          currentClipId: result.audioClipId!,
+          currentTrackId: result.trackId!,
+        })
+        return result
+      } catch (err) {
+        if (isCanceled()) return canceled()
+        return { ok: false, error: formatErrorMessage(err) }
+      }
+    },
+    acceptSpeechTranscript: (input) => {
+      const state = get()
+      const offset =
+        typeof input.startOffsetSec === 'number' && Number.isFinite(input.startOffsetSec)
+          ? Math.max(0, input.startOffsetSec)
+          : typeof input.transcript.startOffsetSec === 'number' &&
+              Number.isFinite(input.transcript.startOffsetSec)
+            ? Math.max(0, input.transcript.startOffsetSec)
+            : 0
+      const shiftedCues: SubtitleCue[] = input.cues.map((cue) => ({
+        startSec: Math.max(0, cue.startSec) + offset,
+        endSec: Math.max(0, cue.endSec) + offset,
+        text: cue.text,
+      }))
+      if (shiftedCues.length === 0) return { ok: false, error: '没有可接受的字幕条目' }
+      const timeline: VisualTimelineState = {
+        canvas: state.project.canvas,
+        tracks: state.project.visualTracks ?? [],
+        clips: state.project.visualClips ?? [],
+      }
+      const result = importSubtitleCues(timeline, shiftedCues, {
+        trackId: input.trackId,
+        trackName: input.trackName,
+      })
+      if (!result.changed) {
+        return { ok: false, error: result.warning ?? '无法写入字幕轨' }
+      }
+      const current = get()
+      const now = Date.now()
+      const transcript: TranscriptDocument = {
+        id: genId('tr'),
+        mediaId: input.transcript.mediaId,
+        ...(input.transcript.sourceClipId ? { sourceClipId: input.transcript.sourceClipId } : {}),
+        ...(input.transcript.sourceName ? { sourceName: input.transcript.sourceName } : {}),
+        ...(input.transcript.language ? { language: input.transcript.language } : {}),
+        ...(input.transcript.provider ? { provider: input.transcript.provider } : {}),
+        ...(input.transcript.model ? { model: input.transcript.model } : {}),
+        ...(offset > 0 ? { startOffsetSec: offset } : {}),
+        createdAt: now,
+        segments: input.transcript.segments.map((segment) => ({ ...segment })),
+      }
+      const transcripts = normalizeTranscriptDocuments([...(current.project.transcripts ?? []), transcript])
+      const createdIds = result.createdClipIds ?? []
+      set({
+        project: {
+          ...current.project,
+          visualTracks: result.state.tracks,
+          visualClips: result.state.clips,
+          transcripts,
+        },
+        visualSelection: {
+          clipIds: createdIds,
+          currentClipId: createdIds[0] ?? null,
+          trackId: result.createdTrackId ?? result.affectedTrackIds[0] ?? current.visualSelection.trackId,
+        },
+      })
+      commit('接受语音转写')
+      return {
+        ok: true,
+        clipIds: createdIds,
+        trackId: result.createdTrackId ?? result.affectedTrackIds[0],
+        transcriptId: transcript.id,
+      }
+    },
+    acceptSpeechTts: async (input) => {
+      if (!(input.wav instanceof ArrayBuffer) || input.wav.byteLength < 44) {
+        return { ok: false, error: 'TTS 音频数据无效' }
+      }
+      let buffer: AudioBuffer
+      try {
+        const engine = getAudioEngine()
+        const ctx = engine.ensureContext()
+        buffer = await ctx.decodeAudioData(input.wav.slice(0))
+      } catch (err) {
+        return { ok: false, error: `解码 TTS 音频失败：${formatErrorMessage(err)}` }
+      }
+      if (!buffer || !(buffer.duration > 0)) return { ok: false, error: 'TTS 音频时长无效' }
+      const bytes = encodeWavCached(buffer)
+      const checksum = computeMediaChecksum(bytes)
+      const state = get()
+      const existing = state.project.media ?? {}
+      const mediaId = allocateSourceMediaId(
+        `tts_${input.provider ?? 'speech'}`,
+        Object.keys(existing),
+        checksum,
+      )
+      const name =
+        input.name?.trim() ||
+        `配音 · ${input.provider ?? 'TTS'}${input.voice ? ` / ${input.voice}` : ''}`
+      const startTime =
+        typeof input.startTime === 'number' && Number.isFinite(input.startTime)
+          ? Math.max(0, input.startTime)
+          : get().currentTime
+      return get().runProjectTransaction(
+        '生成 TTS 配音',
+        () => {
+          const current = get()
+          const track = createTrack(
+            current.project.tracks.length,
+            'audio',
+            `配音 · ${input.provider ?? 'TTS'}`,
+          )
+          const clip = createClip(track.id, name, mediaId, buffer.duration, startTime)
+          const mediaEntry = {
+            ...createSourceMediaEntry(mediaId, name, buffer, checksum, 16),
+            origin: {
+              kind: 'generated' as const,
+              provider: input.provider,
+              model: input.model,
+              createdAt: Date.now(),
+            },
+          }
+          set({
+            project: {
+              ...current.project,
+              tracks: [...current.project.tracks, track],
+              clips: [...current.project.clips, clip],
+              media: { ...(current.project.media ?? {}), [mediaId]: mediaEntry },
+            },
+            selectedClipIds: [clip.id],
+            currentClipId: clip.id,
+            currentTrackId: track.id,
+          })
+          getAudioEngine().setBuffer(mediaId, buffer, name)
+          return {
+            ok: true,
+            clipId: clip.id,
+            trackId: track.id,
+            mediaId,
+            durationSec: buffer.duration,
+          }
+        },
+        (result) => result.ok,
+      )
+    },
+    registerColorLut: (lut) => {
+      const state = get()
+      const existing = normalizeColorLuts(state.project.colorLuts)
+      const duplicate = existing.find(
+        (item) =>
+          item.name === lut.name &&
+          item.size === lut.size &&
+          item.data.length === lut.data.length &&
+          item.data.every((value, index) => value === lut.data[index]),
+      )
+      if (duplicate) return duplicate
+      const id =
+        lut.id?.trim() ||
+        `lut_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
+      const normalized = normalizeColorLuts([{ ...lut, id }])[0]
+      if (!normalized) return null
+      set({
+        project: {
+          ...state.project,
+          colorLuts: [...existing, normalized],
+        },
+      })
+      commit('导入 LUT')
+      return normalized
+    },
+    acceptCutPlan: (cuts) => {
+      const normalized = normalizeCutRanges(cuts)
+      if (normalized.length === 0) return { ok: false, error: '没有可应用的删减区间' }
+      const state = get()
+      const visual = applyCutPlanToVisualClips(state.project.visualClips ?? [], normalized)
+      const audio = applyCutPlanToAudioClips(state.project.clips, normalized)
+      if (!visual.changed && !audio.changed) {
+        return { ok: false, error: '删减区间未覆盖任何时间线片段' }
+      }
+      const affectedClipIds = [...visual.affectedIds, ...audio.affectedIds]
+      const nextVisualIds = new Set(visual.items.map((clip) => clip.id))
+      set({
+        project: {
+          ...state.project,
+          visualClips: visual.items,
+          clips: audio.items,
+        },
+        visualSelection: {
+          clipIds: state.visualSelection.clipIds.filter((id) => nextVisualIds.has(id)),
+          currentClipId:
+            state.visualSelection.currentClipId &&
+            nextVisualIds.has(state.visualSelection.currentClipId)
+              ? state.visualSelection.currentClipId
+              : null,
+          trackId: state.visualSelection.trackId,
+        },
+        selectedClipIds: state.selectedClipIds.filter((id) =>
+          audio.items.some((clip) => clip.id === id),
+        ),
+        currentClipId:
+          state.currentClipId && audio.items.some((clip) => clip.id === state.currentClipId)
+            ? state.currentClipId
+            : null,
+      })
+      commit('应用字幕校对 CutPlan')
+      return {
+        ok: true,
+        removedDurationSec: normalized.reduce(
+          (sum, cut) => sum + (cut.endSec - cut.startSec),
+          0,
+        ),
+        affectedClipIds,
+      }
+    },
+    createVisualSequence: (input) => {
+      const state = get()
+      const result = createVisualSequenceProject(state.project, input)
+      if (!result.ok || !result.project) return { ok: false, error: result.error ?? '新建序列失败' }
+      getAudioEngine().resetTracks()
+      set({
+        project: rehydrateProject(result.project),
+        visualSelection: emptyVisualSelection(),
+        visualClipboard: null,
+        selectedClipIds: [],
+        currentClipId: null,
+        currentTrackId: null,
+        selection: null,
+        viewport: null,
+        currentTime: 0,
+        arrangeTime: 0,
+        playStartMarker: null,
+        isPlaying: false,
+        isPaused: false,
+        loopStart: null,
+        loopEnd: null,
+      })
+      commit('新建序列')
+      get().refreshMissingMedia()
+      return { ok: true, sequenceId: result.sequenceId }
+    },
+    switchVisualSequence: (sequenceId) => {
+      const state = get()
+      const result = switchVisualSequenceProject(state.project, sequenceId)
+      if (!result.ok || !result.project) return { ok: false, error: result.error ?? '切换序列失败' }
+      if (result.project === state.project) return { ok: true }
+      getAudioEngine().resetTracks()
+      set({
+        project: rehydrateProject(result.project),
+        visualSelection: emptyVisualSelection(),
+        visualClipboard: null,
+        selectedClipIds: [],
+        currentClipId: null,
+        currentTrackId: null,
+        selection: null,
+        viewport: null,
+        currentTime: 0,
+        arrangeTime: 0,
+        playStartMarker: null,
+        isPlaying: false,
+        isPaused: false,
+        loopStart: null,
+        loopEnd: null,
+      })
+      commit('切换序列')
+      get().refreshMissingMedia()
+      return { ok: true }
+    },
+    renameVisualSequence: (sequenceId, name) => {
+      const state = get()
+      const result = renameVisualSequenceProject(state.project, sequenceId, name)
+      if (!result.ok || !result.project) return { ok: false, error: result.error }
+      set({ project: result.project })
+      commit('重命名视觉序列')
+      return { ok: true }
+    },
+    duplicateVisualSequence: (sequenceId) => {
+      const state = get()
+      const result = duplicateVisualSequenceProject(state.project, sequenceId)
+      if (!result.ok || !result.project) return { ok: false, error: result.error }
+      set({ project: result.project })
+      commit('复制视觉序列')
+      return { ok: true, sequenceId: result.sequenceId }
+    },
+    deleteVisualSequence: (sequenceId) => {
+      const state = get()
+      const result = deleteVisualSequenceProject(state.project, sequenceId)
+      if (!result.ok || !result.project) return { ok: false, error: result.error }
+      set({ project: result.project })
+      commit('删除视觉序列')
+      return { ok: true }
+    },
+    createCompoundFromSelection: (input) => {
+      const state = get()
+      const ids =
+        input?.clipIds && input.clipIds.length > 0
+          ? input.clipIds
+          : state.visualSelection.clipIds.length > 0
+            ? state.visualSelection.clipIds
+            : state.visualSelection.currentClipId
+              ? [state.visualSelection.currentClipId]
+              : []
+      const timeline = {
+        canvas: state.project.canvas,
+        tracks: state.project.visualTracks ?? [],
+        clips: state.project.visualClips ?? [],
+        precomps: state.project.precomps ?? [],
+      }
+      const result = createCompoundFromClips(timeline, ids, input?.name)
+      if (!result.ok || !result.state || !result.clipId) {
+        return { ok: false, error: result.error ?? '创建复合片段失败' }
+      }
+      const nextClip = result.state.clips.find((clip) => clip.id === result.clipId)
+      set({
+        project: {
+          ...state.project,
+          visualClips: result.state.clips,
+          precomps: result.state.precomps,
+        },
+        visualSelection: {
+          clipIds: [result.clipId],
+          currentClipId: result.clipId,
+          trackId: nextClip?.trackId ?? state.visualSelection.trackId,
+        },
+      })
+      commit('创建复合片段')
+      return { ok: true, clipId: result.clipId }
+    },
+    runPrecompTimelineOp: (precompId, operation, options) => {
+      const state = get()
+      const precomps = state.project.precomps ?? []
+      const index = precomps.findIndex((item) => item.id === precompId)
+      if (index < 0) {
+        return {
+          changed: false,
+          label: '编辑复合片段',
+          state: {
+            canvas: state.project.canvas,
+            tracks: state.project.visualTracks ?? [],
+            clips: state.project.visualClips ?? [],
+          },
+          affectedClipIds: [],
+          affectedTrackIds: [],
+          warning: '复合片段不存在',
+        }
+      }
+      const precomp = precomps[index]!
+      const timeline: VisualTimelineState = {
+        canvas: precomp.canvas,
+        tracks: precomp.tracks,
+        clips: precomp.clips,
+      }
+      const result = operation(timeline, visualMediaLookup(state.project.media))
+      if (!result.changed) return result
+      const nextPrecomps = precomps.map((item) =>
+        item.id === precompId
+          ? {
+              ...item,
+              canvas: result.state.canvas,
+              tracks: result.state.tracks,
+              clips: result.state.clips,
+            }
+          : item,
+      )
+      set({
+        project: {
+          ...state.project,
+          precomps: nextPrecomps,
+        },
+      })
+      commit(options?.coalesceKey ?? `${result.label}#${++visualCommitCounter}`)
+      return result
+    },
+    renamePrecomp: (precompId, name) => {
+      const trimmed = name.trim().slice(0, 80)
+      if (!trimmed) return false
+      const state = get()
+      const precomps = state.project.precomps ?? []
+      const index = precomps.findIndex((item) => item.id === precompId)
+      if (index < 0) return false
+      if (precomps[index]!.name === trimmed) return false
+      const nextPrecomps = precomps.map((item) =>
+        item.id === precompId ? { ...item, name: trimmed } : item,
+      )
+      set({ project: { ...state.project, precomps: nextPrecomps } })
+      commit('重命名复合片段')
+      return true
+    },
+    applyMulticamSwitch: (input) => {
+      const state = get()
+      if (input.sources.length < 2) {
+        return { ok: false, error: '至少需要两个机位源片段' }
+      }
+      const maxDuration = input.sources.reduce(
+        (max, item) => Math.max(max, item.durationSec),
+        0,
+      )
+      if (!(maxDuration > 0)) return { ok: false, error: '多机位源时长无效' }
+      const switches = normalizeMulticamSwitches(
+        input.switches,
+        input.sources.length,
+        maxDuration,
+      )
+      const segments = buildMulticamSegments(input.sources, switches)
+      if (segments.length === 0) return { ok: false, error: '没有可生成的多机位片段' }
+      const track = createVisualTrack(0, input.trackName?.trim() || '多机位切换', 'video')
+      const clips = segments.map((segment) =>
+        createVisualClip({
+          trackId: track.id,
+          kind: 'video',
+          name: `机位${segment.sourceIndex + 1} · ${segment.sourceName}`,
+          mediaId: segment.mediaId,
+          startTime: segment.startSec,
+          duration: segment.durationSec,
+          sourceIn: segment.sourceInSec,
+        }),
+      )
+      set({
+        project: {
+          ...state.project,
+          visualTracks: [track, ...(state.project.visualTracks ?? [])],
+          visualClips: [...(state.project.visualClips ?? []), ...clips],
+        },
+        visualSelection: {
+          clipIds: clips.map((clip) => clip.id),
+          currentClipId: clips[0]?.id ?? null,
+          trackId: track.id,
+        },
+      })
+      commit('生成多机位切换')
+      return { ok: true, trackId: track.id, clipIds: clips.map((clip) => clip.id) }
+    },
+    applyDuckingToAudioClip: (clipId, options = {}) => {
+      const state = get()
+      const clip = state.project.clips.find((item) => item.id === clipId)
+      if (!clip || clip.kind !== 'audio') return { ok: false, error: '未找到要应用自动闪避的音频片段' }
+      if (clip.locked === true) return { ok: false, error: '音频片段已锁定' }
+      const track = state.project.tracks.find((item) => item.id === clip.trackId)
+      if (!track || track.kind !== 'audio') return { ok: false, error: '音频片段所在轨道不存在' }
+      const linkedVisual = state.project.visualClips.find((item) => item.linkedAudioClipId === clipId)
+      const cfg = {
+        amountDb: options.amountDb ?? linkedVisual?.audioDucking?.amountDb ?? -12,
+        attackSec: options.attackSec ?? linkedVisual?.audioDucking?.attackSec ?? 0.08,
+        releaseSec: options.releaseSec ?? linkedVisual?.audioDucking?.releaseSec ?? 0.25,
+      }
+      const intervals =
+        options.primaryIntervals ??
+        collectPrimaryIntervals(state.project, {
+          excludeAudioClipId: clipId,
+          excludeVisualClipId: linkedVisual?.id,
+        })
+      const rangeStart = clip.startTime
+      const rangeEnd = clip.startTime + clip.duration
+      const overlaps = intervals.some(
+        (item) => item.startSec < rangeEnd - 1e-6 && item.endSec > rangeStart + 1e-6,
+      )
+      if (!overlaps) {
+        return { ok: false, error: '所选范围内没有可触发闪避的主音频/MIDI 片段' }
+      }
+      const envelope = buildDuckingEnvelope(intervals, {
+        ...cfg,
+        rangeStartSec: rangeStart,
+        rangeEndSec: rangeEnd,
+      })
+      const nextAutomation = mergeDuckingIntoAutomation(track.automation, envelope)
+      if (JSON.stringify(nextAutomation) === JSON.stringify(normalizeTrackAutomation(track.automation))) {
+        return { ok: false, error: '自动闪避结果未变化' }
+      }
+      set({
+        project: {
+          ...state.project,
+          tracks: state.project.tracks.map((item) =>
+            item.id === track.id ? { ...item, automation: nextAutomation } : item,
+          ),
+        },
+      })
+      commit('应用自动闪避')
+      const points = nextAutomation.find((lane) => lane.parameter === 'volume')?.points.length ?? 0
+      return { ok: true, trackId: track.id, points }
+    },
+    addBeatMarker: (timeSec) => {
+      if (!Number.isFinite(timeSec) || timeSec < 0) return false
+      const state = get()
+      const current = state.project.beatMarkers ?? []
+      const next = addBeatMarkerToList(current, timeSec)
+      if (next.length === current.length) return false
+      set({ project: { ...state.project, beatMarkers: next } })
+      commit('添加节拍点')
+      return true
+    },
+    addBeatMarkers: (timesSec) => {
+      const state = get()
+      const current = state.project.beatMarkers ?? []
+      let next = current
+      for (const timeSec of timesSec) next = addBeatMarkerToList(next, timeSec)
+      const added = next.length - current.length
+      if (added <= 0) return { added: 0, total: current.length }
+      set({ project: { ...state.project, beatMarkers: next } })
+      commit('添加节拍点')
+      return { added, total: next.length }
+    },
+    removeBeatMarker: (timeSec, toleranceSec) => {
+      const state = get()
+      const current = state.project.beatMarkers ?? []
+      const next = removeBeatMarkerFromList(current, timeSec, toleranceSec)
+      if (next.length === current.length) return false
+      set({
+        project: {
+          ...state.project,
+          ...(next.length > 0 ? { beatMarkers: next } : { beatMarkers: undefined }),
+        },
+      })
+      commit('删除节拍点')
+      return true
+    },
+    clearBeatMarkers: () => {
+      const state = get()
+      if (!state.project.beatMarkers || state.project.beatMarkers.length === 0) return false
+      set({ project: { ...state.project, beatMarkers: undefined } })
+      commit('清空节拍点')
+      return true
+    },
     setCurrentTime: (t) => set({ currentTime: Math.max(0, t) }),
     setPlayStartMarker: (t) => set({ playStartMarker: t === null ? null : Math.max(0, t) }),
     clearPlayStartMarker: () => set({ playStartMarker: null }),
@@ -2117,18 +3373,66 @@ export const useProjectStore = create<ProjectState>((set, get) => {
 
     refreshMissingMedia: () => {
       const engine = getAudioEngine()
-      set({
-        missingMedia: findMissingMediaRefs(
-          get().project.clips,
-          (clip) => !!clip.buffer || !!engine.getBuffer(clip.filePath),
-        ),
-      })
+      const state = get()
+      const audioMissing = findMissingMediaRefs(
+        state.project.clips,
+        (clip) => !!clip.buffer || !!engine.getBuffer(clip.filePath),
+      )
+      const visualMissing = findMissingVisualMediaRefs(
+        state.project.visualClips,
+        state.project.media,
+        (media) => !!state.visualMediaRuntime[media.id]?.url,
+      )
+      set({ missingMedia: [...audioMissing, ...visualMissing] })
     },
 
     relinkMissingMedia: async (mediaId, filePath, fileName) => {
       const entry = get().missingMedia.find((item) => item.mediaId === mediaId)
       if (!entry) return { ok: false, error: '未找到缺失媒体条目' }
       try {
+        if (entry.kind === 'video' || entry.kind === 'image') {
+          const state = get()
+          const referencedIds = state.project.visualClips
+            .filter((clip) => clip.mediaId === mediaId)
+            .map((clip) => clip.id)
+          if (referencedIds.length === 0) {
+            return { ok: false, error: '没有视觉片段引用该媒体' }
+          }
+          const imported = await window.mondo.importVisualMedia({
+            filePath,
+            kindHint: entry.kind,
+            existingMedia: state.project.media,
+            generateThumbnail: true,
+          })
+          if (imported.media.kind !== entry.kind) {
+            return { ok: false, error: '选择的文件类型与原视觉媒体不一致' }
+          }
+          updateProject('relinkMissingMedia', (p) => {
+            const mediaTable = { ...(p.media ?? {}) }
+            delete mediaTable[mediaId]
+            mediaTable[imported.media.id] = imported.media
+            return {
+              ...p,
+              media: mediaTable,
+              visualClips: p.visualClips.map((clip) =>
+                clip.mediaId === mediaId ? { ...clip, mediaId: imported.media.id } : clip,
+              ),
+            }
+          })
+          set((s) => {
+            const nextRuntime = { ...s.visualMediaRuntime }
+            delete nextRuntime[mediaId]
+            nextRuntime[imported.media.id] = {
+              runtimePath: imported.runtimePath,
+              url: imported.url,
+              ...(imported.thumbnail?.url ? { thumbnailUrl: imported.thumbnail.url } : {}),
+              ...(imported.thumbnail?.path ? { thumbnailPath: imported.thumbnail.path } : {}),
+            }
+            return { visualMediaRuntime: nextRuntime }
+          })
+          get().refreshMissingMedia()
+          return { ok: true, clipIds: referencedIds }
+        }
         const bytes = await window.mondo.readFileBytes(filePath)
         const engine = getAudioEngine()
         const name = fileName?.trim() || basenameOf(filePath)
@@ -2197,10 +3501,26 @@ export const useProjectStore = create<ProjectState>((set, get) => {
           mediaBuffers[m.mediaId] = buf
         }
         const loaded = fromPersisted(snapshot.projectJson as PersistedProject, mediaBuffers)
-        const missingMedia = findMissingMediaRefs(
-          loaded.project.clips,
-          (clip) => !!clip.buffer || !!engine.getBuffer(clip.filePath),
-        )
+        let visualRuntime: Record<string, VisualMediaRuntimeEntry> = {}
+        let missingVisualIds: string[] = []
+        try {
+          const resolved = await resolveProjectVisualRuntime(snapshot.sourceDir, loaded.project.media)
+          visualRuntime = resolved.runtime
+          missingVisualIds = resolved.missingIds
+        } catch {
+          // 恢复时媒体协议解析失败不阻止恢复音频/时间线数据
+        }
+        const missingMedia = [
+          ...findMissingMediaRefs(
+            loaded.project.clips,
+            (clip) => !!clip.buffer || !!engine.getBuffer(clip.filePath),
+          ),
+          ...findMissingVisualMediaRefs(
+            loaded.project.visualClips,
+            loaded.project.media,
+            (media) => !!visualRuntime[media.id],
+          ),
+        ]
         engine.resetTracks()
         set({
           project: loaded.project,
@@ -2236,6 +3556,9 @@ export const useProjectStore = create<ProjectState>((set, get) => {
           isPaused: false,
           loopStart: null,
           loopEnd: null,
+          visualSelection: emptyVisualSelection(),
+          visualClipboard: null,
+          visualMediaRuntime: visualRuntime,
         })
         lastCommittedProject = snapshotProject(loaded.project)
         engine.setReverbBusEnabled(loaded.ui.reverbBusEnabled ?? true)
@@ -2251,6 +3574,17 @@ export const useProjectStore = create<ProjectState>((set, get) => {
         notifySuccess('已恢复未保存工程', snapshot.sourceDir ?? snapshot.savedAt)
         if (sf2Errors.length > 0) {
           notifyWarning('部分恢复 SF2 音色文件载入失败', sf2Errors.slice(0, 8).join('\n'))
+        }
+        if (missingVisualIds.length > 0) {
+          const names = missingVisualNames(
+            loaded.project.media,
+            missingVisualIds,
+            loaded.project.visualClips,
+          )
+          notifyWarning(
+            '恢复的工程中部分视觉媒体文件缺失（可重新链接）',
+            names.slice(0, 8).join('\n'),
+          )
         }
         return true
       } catch (err) {
@@ -2273,10 +3607,14 @@ export const useProjectStore = create<ProjectState>((set, get) => {
       const state = get()
       if (state.past.length === 0) return null
       const previous = rehydrateProject(state.past[state.past.length - 1]!)
+      if (previous.tracks !== state.project.tracks || previous.clips !== state.project.clips) {
+        getAudioEngine().resetTracks()
+      }
       set({
         past: state.past.slice(0, -1),
         future: [...state.future, structuredClone(snapshotProject(state.project))],
         project: previous,
+        visualSelection: sanitizeVisualSelection(state.visualSelection, previous),
         isDirty: true,
         _lastLabel: null,
       })
@@ -2288,10 +3626,14 @@ export const useProjectStore = create<ProjectState>((set, get) => {
       const state = get()
       if (state.future.length === 0) return null
       const next = rehydrateProject(state.future[state.future.length - 1]!)
+      if (next.tracks !== state.project.tracks || next.clips !== state.project.clips) {
+        getAudioEngine().resetTracks()
+      }
       set({
         future: state.future.slice(0, -1),
         past: [...state.past, structuredClone(snapshotProject(state.project))],
         project: next,
+        visualSelection: sanitizeVisualSelection(state.visualSelection, next),
         isDirty: true,
         _lastLabel: null,
       })
@@ -2303,6 +3645,9 @@ export const useProjectStore = create<ProjectState>((set, get) => {
     canRedo: () => get().future.length > 0,
     applyProjectTransaction: (project, label) => {
       updateProject(label, () => rehydrateProject(project))
+      set((s) => ({
+        visualSelection: sanitizeVisualSelection(s.visualSelection, s.project),
+      }))
       syncMetronomeToEngine()
     },
     runProjectTransaction: async <T>(
@@ -2442,6 +3787,7 @@ export const useProjectStore = create<ProjectState>((set, get) => {
         const user = await window.mondo.getUserState()
         // R0-AL/AM：同步音频硬件偏好；被禁用的已保存输出不应用
         useAudioHardwareStore.getState().applySettings(user.settings)
+        get().applyVideoSettingsDefaults(user.settings)
         const hwPrefs = useAudioHardwareStore.getState()
         const preferredOutput =
           hwPrefs.outputDeviceId && !hwPrefs.disabledOutputIds.includes(hwPrefs.outputDeviceId)
@@ -2487,6 +3833,23 @@ export const useProjectStore = create<ProjectState>((set, get) => {
             await window.mondo.setLastProject(null)
           }
         }
+        // 新建空白启动会话时应用默认画布/帧率（不触碰已加载工程或已有编辑）
+        const blank = get()
+        if (
+          !blank.isDirty &&
+          !blank.projectPath &&
+          blank.project.tracks.length === 0 &&
+          blank.project.clips.length === 0 &&
+          blank.project.visualTracks.length === 0 &&
+          blank.project.visualClips.length === 0
+        ) {
+          const nextProject = createProject(newProjectCanvasDefaults)
+          if (JSON.stringify(nextProject.canvas) !== JSON.stringify(blank.project.canvas)) {
+            const updated = { ...blank.project, canvas: nextProject.canvas }
+            set({ project: updated })
+            lastCommittedProject = snapshotProject(updated)
+          }
+        }
       } catch (err) {
         console.warn('[mondo] 恢复上次工程失败:', err)
       } finally {
@@ -2525,14 +3888,34 @@ export const useProjectStore = create<ProjectState>((set, get) => {
           payload.projectJson,
           payload.mediaBuffers,
           payload.sf2Files,
+          payload.visualAssets,
         )
         if (result.ok) {
+          let visualMediaRuntime = state.visualMediaRuntime
+          let missingVisualIds: string[] = []
+          try {
+            const resolved = await resolveProjectVisualRuntime(target, state.project.media)
+            visualMediaRuntime = { ...state.visualMediaRuntime, ...resolved.runtime }
+            missingVisualIds = resolved.missingIds
+          } catch {
+            // 保存已成功；运行时路径刷新失败不影响落盘
+          }
           set({
             isDirty: false,
             projectPath: result.dirPath,
+            visualMediaRuntime,
           })
           void window.mondo.clearRecovery()
           get().pushRecent(result.dirPath)
+          const missingIds = result.missingVisualMedia ?? missingVisualIds
+          if (missingIds.length > 0) {
+            const names = missingVisualNames(state.project.media, missingIds, state.project.visualClips)
+            notifyWarning(
+              '部分视觉媒体未写入工程目录（仍为缺失/链接状态）',
+              names.slice(0, 8).join('\n') +
+                (names.length > 8 ? `\n等 ${names.length} 个` : ''),
+            )
+          }
         }
         return { ok: result.ok, dirPath: result.dirPath }
       } catch (err) {
@@ -2565,10 +3948,26 @@ export const useProjectStore = create<ProjectState>((set, get) => {
           mediaBuffers[m.mediaId] = buf
         }
         const loaded = fromPersisted(result.projectJson as PersistedProject, mediaBuffers)
-        const missingMedia = findMissingMediaRefs(
-          loaded.project.clips,
-          (clip) => !!clip.buffer || !!engine.getBuffer(clip.filePath),
-        )
+        let visualRuntime: Record<string, VisualMediaRuntimeEntry> = {}
+        let missingVisualIds: string[] = []
+        try {
+          const resolved = await resolveProjectVisualRuntime(dirPath, loaded.project.media)
+          visualRuntime = resolved.runtime
+          missingVisualIds = resolved.missingIds
+        } catch {
+          // 媒体协议解析失败不阻止工程打开；视觉片段将显示为缺失占位
+        }
+        const missingMedia = [
+          ...findMissingMediaRefs(
+            loaded.project.clips,
+            (clip) => !!clip.buffer || !!engine.getBuffer(clip.filePath),
+          ),
+          ...findMissingVisualMediaRefs(
+            loaded.project.visualClips,
+            loaded.project.media,
+            (media) => !!visualRuntime[media.id],
+          ),
+        ]
         engine.resetTracks()
         set({
           project: loaded.project,
@@ -2601,6 +4000,9 @@ export const useProjectStore = create<ProjectState>((set, get) => {
           isPaused: false,
           loopStart: null,
           loopEnd: null,
+          visualSelection: emptyVisualSelection(),
+          visualClipboard: null,
+          visualMediaRuntime: visualRuntime,
         })
         lastCommittedProject = snapshotProject(loaded.project)
         // L7: 还原后同步 Reverb Bus 状态到 engine
@@ -2619,6 +4021,18 @@ export const useProjectStore = create<ProjectState>((set, get) => {
             '以下媒体文件缺失，相关 clip 将没有声音',
             names.join('\n') +
               (missing.length > names.length ? `\n… 共 ${missing.length} 个` : ''),
+          )
+        }
+        if (missingVisualIds.length > 0) {
+          const names = missingVisualNames(
+            loaded.project.media,
+            missingVisualIds,
+            loaded.project.visualClips,
+          )
+          notifyWarning(
+            '以下视觉媒体文件缺失，预览/导出将显示占位（可用“重新链接缺失媒体”修复）',
+            names.slice(0, 8).join('\n') +
+              (names.length > 8 ? `\n… 共 ${names.length} 个` : ''),
           )
         }
         const missingSf2 = loaded.project.tracks.filter(
@@ -2655,11 +4069,22 @@ export const useProjectStore = create<ProjectState>((set, get) => {
       }
     },
 
-    newProject: () => {
-      if (typeof window.mondo.setProjectDir === 'function') {
+    applyVideoSettingsDefaults: (settings) => {
+      applyCanvasDefaultsFromSettings(settings)
+    },
+    newProject: async () => {
+      if (typeof window !== 'undefined' && typeof window.mondo?.getUserState === 'function') {
+        try {
+          const user = await window.mondo.getUserState()
+          applyCanvasDefaultsFromSettings(user.settings)
+        } catch (err) {
+          console.warn('[mondo] 读取新工程默认画布偏好失败，使用缓存/默认值:', err)
+        }
+      }
+      if (typeof window !== 'undefined' && typeof window.mondo.setProjectDir === 'function') {
         void window.mondo.setProjectDir(null)
       }
-      const fresh = createProject()
+      const fresh = createProject(newProjectCanvasDefaults)
       set({
         project: fresh,
         isDirty: false,
@@ -2680,6 +4105,9 @@ export const useProjectStore = create<ProjectState>((set, get) => {
         clipboard: null,
         selectedClipIds: [],
         currentTrackId: null,
+        visualSelection: emptyVisualSelection(),
+        visualClipboard: null,
+        visualMediaRuntime: {},
         effectRackOpen: false,
         ui: { ...DEFAULT_UI },
         snapping: { ...DEFAULT_SNAPPING },
@@ -3408,11 +4836,19 @@ export const useProjectStore = create<ProjectState>((set, get) => {
       set({ isBouncing: true, bounceProgress: 0 })
       try {
         const { bounceToWav } = await import('../audio/Bounce')
+        const { resolveEmbeddedAudioForProject } = await import('../video/exportAudio')
         const s = get()
+        const embeddedAudio = await resolveEmbeddedAudioForProject(s.project, s.visualMediaRuntime, {
+          startSec: opts.startSec,
+          endSec: opts.endSec,
+          jobIdPrefix: 'bounce-wav',
+        })
         const wav = await bounceToWav(s.project, {
           ...opts,
           reverbEnabled: opts.reverbEnabled ?? s.ui.reverbBusEnabled,
           reverbLevel: opts.reverbLevel ?? s.ui.reverbBusLevel,
+          embeddedAudio,
+          includeVisualAudio: true,
         })
         set({ isBouncing: false, bounceProgress: 1 })
         return wav
@@ -3426,7 +4862,13 @@ export const useProjectStore = create<ProjectState>((set, get) => {
       set({ isBouncing: true, bounceProgress: 0 })
       try {
         const { bounceToWav } = await import('../audio/Bounce')
+        const { resolveEmbeddedAudioForProject } = await import('../video/exportAudio')
         const s = get()
+        const embeddedAudio = await resolveEmbeddedAudioForProject(s.project, s.visualMediaRuntime, {
+          startSec: opts.startSec,
+          endSec: opts.endSec,
+          jobIdPrefix: 'bounce-mp3',
+        })
         const wav = await bounceToWav(s.project, {
           startSec: opts.startSec,
           endSec: opts.endSec,
@@ -3435,6 +4877,8 @@ export const useProjectStore = create<ProjectState>((set, get) => {
           includeMidi: true,
           reverbEnabled: opts.reverbEnabled ?? s.ui.reverbBusEnabled,
           reverbLevel: opts.reverbLevel ?? s.ui.reverbBusLevel,
+          embeddedAudio,
+          includeVisualAudio: true,
         })
         const mp3 = await window.mondo.encodeMp3(wav, opts.bitrate ?? 192)
         set({ isBouncing: false, bounceProgress: 1 })
@@ -3451,6 +4895,16 @@ export const useProjectStore = create<ProjectState>((set, get) => {
         const s = get()
         const scoped = projectForAudioExport(s.project, plan, options.onlyTrackId ?? null)
         const { bounceProject } = await import('../audio/Bounce')
+        const includeVisualAudio = !options.onlyTrackId
+        const embeddedAudio = includeVisualAudio
+          ? await (
+              await import('../video/exportAudio')
+            ).resolveEmbeddedAudioForProject(scoped, s.visualMediaRuntime, {
+              startSec: plan.startSec,
+              endSec: plan.endSec,
+              jobIdPrefix: 'audio-export',
+            })
+          : {}
         const buffer = await bounceProject(scoped, {
           startSec: plan.startSec,
           endSec: plan.endSec,
@@ -3459,6 +4913,8 @@ export const useProjectStore = create<ProjectState>((set, get) => {
           includeMidi: true,
           reverbEnabled: s.ui.reverbBusEnabled,
           reverbLevel: s.ui.reverbBusLevel,
+          embeddedAudio,
+          includeVisualAudio,
         })
         let bytes: ArrayBuffer
         if (options.format === 'mp3') {

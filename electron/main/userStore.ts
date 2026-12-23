@@ -17,6 +17,24 @@ import {
   normalizeAudioLatencyMode,
 } from '../../src/audio/audioHardwareOptions'
 import {
+  normalizeMediaCacheLimitMb,
+  normalizeVideoCanvasFps,
+  normalizeVideoCanvasHeight,
+  normalizeVideoCanvasWidth,
+  normalizeVideoExportCrf,
+  normalizeVideoExportFps,
+  normalizeVideoExportHeight,
+  normalizeVideoImageDuration,
+  normalizeVideoLongSourceThresholdSec,
+  normalizeVideoProxyEnabled,
+  normalizeVideoProxyHeight,
+  normalizeVideoStoragePolicy,
+  type VideoExportFps,
+  type VideoExportHeight,
+  type VideoProxyHeight,
+  type VideoStoragePolicy,
+} from '../../src/api/videoDefaults'
+import {
   normalizeAutoRecoveryEnabled,
   normalizeAutoRecoveryIntervalMs,
   DEFAULT_AUTO_RECOVERY_INTERVAL_MS,
@@ -36,6 +54,18 @@ const DEFAULT_SETTINGS: MondoSettings = {
   audioInputChannelMap: 'auto',
   autoRecoveryEnabled: true,
   autoRecoveryIntervalMs: DEFAULT_AUTO_RECOVERY_INTERVAL_MS,
+  videoExportHeight: 1080,
+  videoExportFps: 30,
+  videoExportCrf: 18,
+  videoImageDurationSec: 4,
+  videoProxyEnabled: true,
+  videoProxyHeight: 720,
+  videoLongSourceThresholdSec: 120,
+  videoStoragePolicy: 'managed',
+  mediaCacheLimitMb: 2048,
+  videoCanvasWidth: 1920,
+  videoCanvasHeight: 1080,
+  videoCanvasFps: 30,
 }
 
 export function mondoHomeDir(): string {
@@ -139,6 +169,20 @@ function cleanSettings(value: unknown): MondoSettings {
     audioInputChannelMap: normalizeAudioInputChannelMap(record['audioInputChannelMap']),
     autoRecoveryEnabled: normalizeAutoRecoveryEnabled(record['autoRecoveryEnabled']),
     autoRecoveryIntervalMs: normalizeAutoRecoveryIntervalMs(record['autoRecoveryIntervalMs']),
+    videoExportHeight: normalizeVideoExportHeight(record['videoExportHeight']),
+    videoExportFps: normalizeVideoExportFps(record['videoExportFps']),
+    videoExportCrf: normalizeVideoExportCrf(record['videoExportCrf']),
+    videoImageDurationSec: normalizeVideoImageDuration(record['videoImageDurationSec']),
+    videoProxyEnabled: normalizeVideoProxyEnabled(record['videoProxyEnabled']),
+    videoProxyHeight: normalizeVideoProxyHeight(record['videoProxyHeight']),
+    videoLongSourceThresholdSec: normalizeVideoLongSourceThresholdSec(
+      record['videoLongSourceThresholdSec'],
+    ),
+    videoStoragePolicy: normalizeVideoStoragePolicy(record['videoStoragePolicy']),
+    mediaCacheLimitMb: normalizeMediaCacheLimitMb(record['mediaCacheLimitMb']),
+    videoCanvasWidth: normalizeVideoCanvasWidth(record['videoCanvasWidth']),
+    videoCanvasHeight: normalizeVideoCanvasHeight(record['videoCanvasHeight']),
+    videoCanvasFps: normalizeVideoCanvasFps(record['videoCanvasFps']),
   }
 }
 

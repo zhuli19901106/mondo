@@ -40,6 +40,10 @@ import {
 import { metronomeClicks, transportPosition } from './transportMath'
 import { scheduleTrackAutomationOnParams } from './automation'
 import {
+  prepareAudioPlayback,
+  resolveAudioPlaybackWindow,
+} from './playback'
+import {
   defaultMetronomePattern,
   metronomeBeatsPerBar,
   METRONOME_SOUND_SPECS,
@@ -778,13 +782,15 @@ class AudioEngine {
       if (!track || computeTrackGain(track, tracks) <= 0) continue
       const buffer = clip.buffer ?? this.getBuffer(clip.filePath)
       if (!buffer) continue
-      const offset = clip.offset + (time - clip.startTime)
-      if (offset < 0 || offset >= buffer.duration) continue
-      const playDuration = Math.min(durationSec, buffer.duration - offset)
+      const window = resolveAudioPlaybackWindow(clip, buffer.duration, time, time + durationSec)
+      if (!window) continue
+      const playDuration = window.outputDurationSec
       if (playDuration <= 0.002) continue
+      const prepared = prepareAudioPlayback(ctx, buffer, window, clip.preservePitch === true)
 
       const source = ctx.createBufferSource()
-      source.buffer = buffer
+      source.buffer = prepared.buffer
+      source.playbackRate.value = prepared.playbackRate
       const gain = ctx.createGain()
       source.connect(gain)
       gain.connect(this.master?.gain ?? ctx.destination)
@@ -794,7 +800,11 @@ class AudioEngine {
       gain.gain.linearRampToValueAtTime(level, now + 0.004)
       gain.gain.setValueAtTime(level, now + Math.max(0.005, playDuration - 0.006))
       gain.gain.linearRampToValueAtTime(0, now + playDuration)
-      source.start(now, offset, playDuration)
+      source.start(
+        now,
+        prepared.bufferOffsetSec,
+        prepared.bufferDurationSec,
+      )
       source.onended = () => {
         try {
           source.disconnect()
@@ -1189,24 +1199,22 @@ class AudioEngine {
     if (!this.ctx) return
     const buffer = clip.buffer ?? this.getBuffer(clip.filePath)
     if (!buffer) return
+    const window = resolveAudioPlaybackWindow(clip, buffer.duration, from, to)
+    if (!window) return
 
-    const playStart = Math.max(clip.startTime, from)
-    const playEnd = Math.min(clip.startTime + clip.duration, to)
-    const duration = playEnd - playStart
+    const playStart = window.playStartSec
+    const duration = window.outputDurationSec
     if (duration <= 0) return
-
-    const offset = clip.offset + (playStart - clip.startTime)
-    if (offset >= buffer.duration) return
-    const playDuration = Math.min(duration, buffer.duration - offset)
-    if (playDuration <= 0) return
+    const prepared = prepareAudioPlayback(this.ctx, buffer, window, clip.preservePitch === true)
 
     const source = this.ctx.createBufferSource()
-    source.buffer = buffer
+    source.buffer = prepared.buffer
+    source.playbackRate.value = prepared.playbackRate
     const clipGain = this.ctx.createGain()
     applyClipFade(
       clipGain.gain,
       ctxStart + (playStart - from),
-      playDuration,
+      duration,
       clip.gain,
       playStart - clip.startTime,
       clip.duration,
@@ -1217,7 +1225,11 @@ class AudioEngine {
     clipGain.connect(graph.input)
 
     const when = ctxStart + (playStart - from)
-    source.start(when, offset, playDuration)
+    source.start(
+      when,
+      prepared.bufferOffsetSec,
+      prepared.bufferDurationSec,
+    )
     source.onended = () => {
       try {
         source.disconnect()

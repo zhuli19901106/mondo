@@ -1,0 +1,31 @@
+Mondo bundled media tools — license notice
+=========================================
+
+Mondo includes the following unmodified executable files under
+resources/media-tools/win32-x64/ for offline media probing, thumbnail/proxy
+generation, embedded-audio extraction, and MP4 export:
+
+1) ffmpeg.exe
+   Source package: @ffmpeg-installer/ffmpeg@1.1.0 (win32-x64)
+   Reported version: ffmpeg version N-92722-gf22fcd4483 (2018-12-01)
+   Build configuration includes --enable-gpl --enable-version3 --enable-libx264
+   --enable-libmp3lame, so this binary is a GPLv3 build.
+   Project: https://ffmpeg.org/  Source: https://git.ffmpeg.org/ffmpeg.git
+
+2) ffprobe.exe
+   Source package: @ffprobe-installer/ffprobe@2.1.2 (win32-x64)
+   Reported version: ffprobe version 2023-02-13-git-2296078397-essentials_build-www.gyan.dev
+   Project/build: https://www.gyan.dev/ffmpeg/builds/  Source: https://ffmpeg.org/
+
+These programs are free software: you can redistribute them and/or modify them
+under the terms of the GNU General Public License as published by the Free
+Software Foundation, either version 3 of the License, or (at your option) any
+later version. They are distributed WITHOUT ANY WARRANTY; without even the
+implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+
+A copy of the GNU General Public License version 3 is included alongside this
+notice as COPYING-GPL-3.0.txt and is also available at
+https://www.gnu.org/licenses/gpl-3.0.txt . Corresponding source code for the
+bundled FFmpeg/ffprobe versions can be obtained from the upstream project and
+build sources listed above. Users may replace these binaries by configuring
+MONDO_FFMPEG_PATH and MONDO_FFPROBE_PATH environment variables.

@@ -1,3 +1,15 @@
+import type {
+  CanvasSettings,
+  PrecompDefinition,
+  SourceMedia,
+  VisualClip,
+  VisualSequence,
+  VisualTrack,
+} from '../video/model'
+export type { MediaProviderKind, SourceMedia } from '../video/model'
+import type { TranscriptDocument } from '../video/transcriptModel'
+import type { ColorLut3D } from '../video/colorGrading'
+import { createDefaultCanvas, normalizeCanvasSettings } from '../video/model'
 import type { MetronomeAccent, MetronomeSoundId } from './Metronome'
 
 // 基础 ID 生成
@@ -29,6 +41,12 @@ export interface AudioClip {
   /** M1: 淡入 / 淡出（秒） */
   fadeIn?: number
   fadeOut?: number
+  /** R2-B schema v13：提取/映射音频的播放速率（缺省 1；0.25..4） */
+  playbackRate?: number
+  /** R2-B schema v13：倒放基础（从源区间末端向起点播放） */
+  reverse?: boolean
+  /** R2-B：变速保持音调策略（基础 WSOLA 时间伸缩；提取音频/内嵌音频调度共用） */
+  preservePitch?: boolean
 }
 
 // MidiNote —— 最小可用集合
@@ -186,24 +204,6 @@ export interface TrackAutomationLane {
   points: TrackAutomationPoint[]
 }
 
-export interface SourceMedia {
-  id: string
-  /** 原始文件名/媒体显示名（不随 clip 重命名改变） */
-  name: string
-  /** 工程内相对媒体路径（v11：media/<id>.wav） */
-  file: string
-  /** 媒体时长（秒） */
-  duration: number
-  /** 实际采样率（Hz） */
-  sampleRate: number
-  /** 声道数 */
-  channels: number
-  /** 位深（PCM） */
-  bitDepth?: number
-  /** 内容校验摘要（可用于查重） */
-  checksum?: string
-}
-
 export interface Project {
   name: string
   sampleRate: number
@@ -219,6 +219,12 @@ export interface Project {
   clips: AnyClip[]
   /** R1-B：工程媒体表（mediaId → SourceMedia）；音频 clip 通过 filePath=mediaId 引用 */
   media?: Record<string, SourceMedia>
+  /** R2-A schema v12：视频画布/序列设置（默认 1920×1080@30 / sRGB / 48k） */
+  canvas: CanvasSettings
+  /** R2-A schema v12：视觉轨元数据/层级顺序（索引 0 最上层；视觉片段在 visualClips） */
+  visualTracks: VisualTrack[]
+  /** R2-A schema v12：视觉片段扁平规范源（视频/图片；独立于旧音频/MIDI tracks/clips） */
+  visualClips: VisualClip[]
   /** L6: clip 分组 */
   groups?: ClipGroup[]
   /** 创作工作流：草稿/种子卡 */
@@ -235,6 +241,18 @@ export interface Project {
   metronomeSound?: MetronomeSoundId
   /** 节拍器音量（0~1.5） */
   metronomeGain?: number
+  /** R2-B schema v13：手动/基础节拍标记（工程时间线秒，升序） */
+  beatMarkers?: number[]
+  /** R2-C schema v14：ASR 转写文档（工程内可选保存；离线可重开/搜索） */
+  transcripts?: TranscriptDocument[]
+  /** R2-D：工程级 3D LUT 库（.cube 解析结果；clip 仅引用 lutId） */
+  colorLuts?: ColorLut3D[]
+  /** R2-D：复合片段/预合成定义（clip.kind='compound' 引用；可选） */
+  precomps?: PrecompDefinition[]
+  /** R2-D：非当前视觉序列（多序列/多时间线；当前序列始终使用上方 canvas/visualTracks/visualClips） */
+  visualSequences?: VisualSequence[]
+  activeSequenceId?: string
+  activeSequenceName?: string
 }
 
 export const TRACK_COLORS = [
@@ -251,7 +269,7 @@ export const TRACK_COLORS = [
 /** R0-AJ：工程/引擎/离线 Bounce/录音统一默认采样率 48000Hz。 */
 export const DEFAULT_SAMPLE_RATE = 48000
 
-export function createProject(): Project {
+export function createProject(canvasOverrides?: Partial<CanvasSettings>): Project {
   return {
     name: '未命名',
     sampleRate: DEFAULT_SAMPLE_RATE,
@@ -261,6 +279,11 @@ export function createProject(): Project {
     key: { root: 'C', mode: 'major' },
     tracks: [],
     clips: [],
+    canvas: canvasOverrides
+      ? normalizeCanvasSettings({ ...createDefaultCanvas(), ...canvasOverrides })
+      : createDefaultCanvas(),
+    visualTracks: [],
+    visualClips: [],
     groups: [],
     seeds: [],
     chords: [],

@@ -35,14 +35,47 @@ import {
   normalizeAutoRecoveryEnabled,
   normalizeAutoRecoveryIntervalMs,
 } from '../project/recoveryOptions'
+import {
+  VIDEO_CANVAS_FPS_OPTIONS,
+  VIDEO_EXPORT_FPS_OPTIONS,
+  VIDEO_EXPORT_HEIGHTS,
+  VIDEO_PROXY_HEIGHTS,
+  VIDEO_STORAGE_POLICIES,
+  normalizeMediaCacheLimitMb,
+  normalizeVideoCanvasFps,
+  normalizeVideoCanvasHeight,
+  normalizeVideoCanvasWidth,
+  normalizeVideoExportCrf,
+  normalizeVideoExportFps,
+  normalizeVideoExportHeight,
+  normalizeVideoImageDuration,
+  normalizeVideoLongSourceThresholdSec,
+  normalizeVideoProxyEnabled,
+  normalizeVideoProxyHeight,
+  normalizeVideoStoragePolicy,
+} from '../api/videoDefaults'
+import type {
+  MediaCacheStats,
+  MediaCacheTarget,
+  MediaToolchainInfo,
+} from '../api/mediaApi'
+import type {
+  VideoExportFps,
+  VideoExportHeight,
+  VideoProxyHeight,
+  VideoStoragePolicy,
+} from '../api/videoDefaults'
+import { SpeechServicePanel } from './SpeechServicePanel'
 import { useEscapeKey } from './useEscapeKey'
 import { useModalFocus } from './useModalFocus'
 
-type PrefCategory = 'startup' | 'hardware' | 'storage' | 'midi' | 'ai'
+type PrefCategory = 'startup' | 'hardware' | 'video' | 'speech' | 'storage' | 'midi' | 'ai'
 
 const CATEGORIES: Array<{ id: PrefCategory; label: string; hint: string }> = [
   { id: 'startup', label: '启动', hint: '启动时恢复上次工程' },
   { id: 'hardware', label: '音频硬件', hint: '设备检测/采样率/延迟/测试' },
+  { id: 'video', label: '视频', hint: '导出默认/图片时长/媒体缓存' },
+  { id: 'speech', label: '语音服务', hint: 'ASR/TTS 配置与测试' },
   { id: 'storage', label: '配置与元信息', hint: '~/.mondo 与最近工程' },
   { id: 'midi', label: 'MIDI 输入', hint: '外接 MIDI 设备权限' },
   { id: 'ai', label: 'AI 助手', hint: '模型 API 与安全存储' },
@@ -85,6 +118,10 @@ export function PreferencesDialog() {
   const [hwTesting, setHwTesting] = useState(false)
   const [hwChecks, setHwChecks] = useState<HardwareCheckItem[] | null>(null)
   const [recentMissing, setRecentMissing] = useState<Record<string, boolean>>({})
+  const [videoMessage, setVideoMessage] = useState<string | null>(null)
+  const [cacheStats, setCacheStats] = useState<MediaCacheStats | null>(null)
+  const [cacheMessage, setCacheMessage] = useState<string | null>(null)
+  const [toolchainInfo, setToolchainInfo] = useState<MediaToolchainInfo | null>(null)
   const inputDevices = useAudioInputDevices()
   const hwPrefs = useAudioHardwareStore()
   const clearRecentProjects = useProjectStore((s) => s.clearRecentProjects)
@@ -155,6 +192,25 @@ export function PreferencesDialog() {
       cancelled = true
     }
   }, [open, category, state])
+
+  useEffect(() => {
+    if (!open || category !== 'video') return
+    setVideoMessage(null)
+    setToolchainInfo(null)
+    void window.mondo
+      .getMediaCacheStats()
+      .then((stats) => setCacheStats(stats))
+      .catch((err) => setCacheMessage(`读取媒体缓存占用失败：${err instanceof Error ? err.message : String(err)}`))
+    void window.mondo
+      .getMediaToolchainInfo()
+      .then((info) => setToolchainInfo(info))
+      .catch((err) =>
+        setToolchainInfo({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      )
+  }, [open, category])
 
   useEscapeKey(open, () => setOpen(false))
   useModalFocus(open, modalRef)
@@ -425,6 +481,32 @@ export function PreferencesDialog() {
     setState(updated)
   }
 
+  const saveVideoSetting = async (patch: Partial<MondoSettings>, message: string) => {
+    try {
+      const updated = await window.mondo.setUserSettings(patch)
+      setState(updated)
+      useProjectStore.getState().applyVideoSettingsDefaults(updated.settings)
+      setVideoMessage(message)
+    } catch (err) {
+      setVideoMessage(`保存视频偏好失败：${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+
+  const clearMediaCache = async (targets: MediaCacheTarget[], label: string) => {
+    try {
+      const result = await window.mondo.clearMediaCache(targets)
+      setCacheStats(result.stats)
+      setCacheMessage(
+        `已清理${label}：${result.removedFiles} 个文件，释放 ${(
+          result.removedBytes /
+          (1024 * 1024)
+        ).toFixed(2)} MB`,
+      )
+    } catch (err) {
+      setCacheMessage(`清理媒体缓存失败：${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+
   const openAssistantSettings = () => {
     const assistant = useAssistantStore.getState()
     assistant.setOpen(true)
@@ -446,6 +528,7 @@ export function PreferencesDialog() {
             {CATEGORIES.map((item) => (
               <button
                 key={item.id}
+                data-pref-cat={item.id}
                 className={`pref-nav-item ${category === item.id ? 'active' : ''}`}
                 onClick={() => setCategory(item.id)}
               >
@@ -499,6 +582,336 @@ export function PreferencesDialog() {
                 <p className="pref-hint">
                   快照保存在用户数据目录的 recovery 目录（不写入目标工程目录）；异常退出重启后可恢复为未保存工程，正常退出/成功保存/丢弃后自动清理。
                 </p>
+              </>
+            )}
+
+            {category === 'video' && (
+              <>
+                <div className="pref-section-title">视频与导出默认</div>
+                <label>
+                  默认导出分辨率
+                  <select
+                    data-pref-video-export-height
+                    disabled={!state}
+                    value={String(normalizeVideoExportHeight(state?.settings.videoExportHeight))}
+                    onChange={(e) =>
+                      void saveVideoSetting(
+                        {
+                          videoExportHeight: normalizeVideoExportHeight(e.target.value) as VideoExportHeight,
+                        },
+                        '已保存默认导出分辨率',
+                      )
+                    }
+                  >
+                    {VIDEO_EXPORT_HEIGHTS.map((height) => (
+                      <option key={height} value={height}>
+                        {height}p
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  默认导出帧率
+                  <select
+                    data-pref-video-export-fps
+                    disabled={!state}
+                    value={String(normalizeVideoExportFps(state?.settings.videoExportFps))}
+                    onChange={(e) =>
+                      void saveVideoSetting(
+                        {
+                          videoExportFps: normalizeVideoExportFps(e.target.value) as VideoExportFps,
+                        },
+                        '已保存默认导出帧率',
+                      )
+                    }
+                  >
+                    {VIDEO_EXPORT_FPS_OPTIONS.map((fps) => (
+                      <option key={fps} value={fps}>
+                        {fps} fps
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  默认导出 CRF（0–51，越小越清晰）
+                  <input
+                    type="number"
+                    data-pref-video-export-crf
+                    min={0}
+                    max={51}
+                    step={1}
+                    disabled={!state}
+                    value={normalizeVideoExportCrf(state?.settings.videoExportCrf)}
+                    onChange={(e) =>
+                      void saveVideoSetting(
+                        { videoExportCrf: normalizeVideoExportCrf(e.target.value) },
+                        '已保存默认导出 CRF',
+                      )
+                    }
+                  />
+                </label>
+                <label>
+                  图片片段默认时长（秒，0.5–60）
+                  <input
+                    type="number"
+                    data-pref-video-image-duration
+                    min={0.5}
+                    max={60}
+                    step={0.5}
+                    disabled={!state}
+                    value={normalizeVideoImageDuration(state?.settings.videoImageDurationSec)}
+                    onChange={(e) =>
+                      void saveVideoSetting(
+                        { videoImageDurationSec: normalizeVideoImageDuration(e.target.value) },
+                        '已保存图片片段默认时长',
+                      )
+                    }
+                  />
+                </label>
+                <p className="pref-hint">
+                  导出对话框打开时读取这里的默认值；偏好保存在 <code>~/.mondo/state.json</code>，不写入工程文件。
+                </p>
+
+                <div className="pref-section-title">新工程默认画布</div>
+                <label>
+                  画布宽度（偶数 16–7680）
+                  <input
+                    type="number"
+                    data-pref-video-canvas-width
+                    min={16}
+                    max={7680}
+                    step={2}
+                    disabled={!state}
+                    value={normalizeVideoCanvasWidth(state?.settings.videoCanvasWidth)}
+                    onChange={(e) =>
+                      void saveVideoSetting(
+                        { videoCanvasWidth: normalizeVideoCanvasWidth(e.target.value) },
+                        '已保存新工程默认画布宽度',
+                      )
+                    }
+                  />
+                </label>
+                <label>
+                  画布高度（偶数 16–7680）
+                  <input
+                    type="number"
+                    data-pref-video-canvas-height
+                    min={16}
+                    max={7680}
+                    step={2}
+                    disabled={!state}
+                    value={normalizeVideoCanvasHeight(state?.settings.videoCanvasHeight)}
+                    onChange={(e) =>
+                      void saveVideoSetting(
+                        { videoCanvasHeight: normalizeVideoCanvasHeight(e.target.value) },
+                        '已保存新工程默认画布高度',
+                      )
+                    }
+                  />
+                </label>
+                <label>
+                  画布帧率（新建工程/默认导出）
+                  <select
+                    data-pref-video-canvas-fps
+                    disabled={!state}
+                    value={String(normalizeVideoCanvasFps(state?.settings.videoCanvasFps))}
+                    onChange={(e) =>
+                      void saveVideoSetting(
+                        { videoCanvasFps: normalizeVideoCanvasFps(e.target.value) },
+                        '已保存新工程默认画布帧率',
+                      )
+                    }
+                  >
+                    {VIDEO_CANVAS_FPS_OPTIONS.map((fps) => (
+                      <option key={fps} value={fps}>
+                        {fps} fps
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <p className="pref-hint">
+                  应用于下一个新建工程（文件 → 新建）；已打开/已保存工程保持其 project.json 中的画布设置。
+                </p>
+
+                <div className="pref-section-title">代理与媒体存储</div>
+                <label className="pref-check">
+                  <input
+                    type="checkbox"
+                    data-pref-video-proxy-enabled
+                    disabled={!state}
+                    checked={normalizeVideoProxyEnabled(state?.settings.videoProxyEnabled)}
+                    onChange={(e) =>
+                      void saveVideoSetting(
+                        { videoProxyEnabled: e.target.checked },
+                        e.target.checked ? '已开启自动代理' : '已关闭自动代理',
+                      )
+                    }
+                  />
+                  <span>导入高于阈值的视频时自动生成代理（预览用代理，导出始终用原媒体）</span>
+                </label>
+                <label>
+                  代理高度
+                  <select
+                    data-pref-video-proxy-height
+                    disabled={!state}
+                    value={String(normalizeVideoProxyHeight(state?.settings.videoProxyHeight))}
+                    onChange={(e) =>
+                      void saveVideoSetting(
+                        {
+                          videoProxyHeight: normalizeVideoProxyHeight(e.target.value) as VideoProxyHeight,
+                        },
+                        '已保存代理高度',
+                      )
+                    }
+                  >
+                    {VIDEO_PROXY_HEIGHTS.map((height) => (
+                      <option key={height} value={height}>
+                        {height}p
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  长素材自动代理阈值（秒，10..3600）
+                  <input
+                    type="number"
+                    data-pref-video-long-source-threshold
+                    min={10}
+                    max={3600}
+                    step={10}
+                    disabled={!state}
+                    value={normalizeVideoLongSourceThresholdSec(
+                      state?.settings.videoLongSourceThresholdSec,
+                    )}
+                    onChange={(e) =>
+                      void saveVideoSetting(
+                        {
+                          videoLongSourceThresholdSec: normalizeVideoLongSourceThresholdSec(
+                            e.target.value,
+                          ),
+                        },
+                        '已保存长素材自动代理阈值',
+                      )
+                    }
+                  />
+                </label>
+                <label>
+                  视觉媒体默认存储方式
+                  <select
+                    data-pref-video-storage
+                    disabled={!state}
+                    value={normalizeVideoStoragePolicy(state?.settings.videoStoragePolicy)}
+                    onChange={(e) =>
+                      void saveVideoSetting(
+                        {
+                          videoStoragePolicy: normalizeVideoStoragePolicy(
+                            e.target.value,
+                          ) as VideoStoragePolicy,
+                        },
+                        '已保存默认媒体存储方式',
+                      )
+                    }
+                  >
+                    {VIDEO_STORAGE_POLICIES.map((policy) => (
+                      <option key={policy} value={policy}>
+                        {policy === 'managed' ? '受管（复制进工程，推荐）' : '链接（记录源路径，源移动会缺失）'}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <p className="pref-hint">
+                  链接媒体不会复制文件；源文件被移动/删除后需要重新链接。默认推荐受管以保持工程自包含。
+                </p>
+                {videoMessage && (
+                  <p className="pref-hint" data-pref-video-message role="status">
+                    {videoMessage}
+                  </p>
+                )}
+
+                <div className="pref-section-title">媒体工具链</div>
+                <div className="pref-hint" data-pref-toolchain>
+                  {toolchainInfo === null
+                    ? '正在检查 FFmpeg/ffprobe…'
+                    : toolchainInfo.ok && toolchainInfo.tools
+                      ? toolchainInfo.tools.map((tool) => (
+                          <div key={tool.name} data-pref-tool={tool.name}>
+                            <strong>{tool.name}</strong>：{tool.version} · 来源 {tool.source}
+                            <div>
+                              <code>{tool.path}</code>
+                            </div>
+                          </div>
+                        ))
+                      : `工具链不可用：${toolchainInfo.error ?? '未知错误'}`}
+                </div>
+                <p className="pref-hint">
+                  FFmpeg/ffprobe 为随包 GPLv3 构建侧车（详见安装目录 <code>resources/media-tools/LICENSE-NOTICE.txt</code>）；可通过环境变量{' '}
+                  <code>MONDO_FFMPEG_PATH</code>/<code>MONDO_FFPROBE_PATH</code> 替换为外部二进制。无工具链时导入/导出会给出可读错误而不是静默失败。
+                </p>
+
+                <div className="pref-section-title">媒体缓存</div>
+                <p className="pref-hint">
+                  缓存位于用户数据目录 <code>cache/</code>（缩略图、代理视频、内嵌音频提取 WAV）；清理不会删除工程 <code>media/</code>、暂存媒体或源文件。导出始终使用原媒体或工程媒体，不使用代理。
+                </p>
+                <div className="pref-hint" data-pref-cache-stats>
+                  {cacheStats
+                    ? `缩略图 ${cacheStats.thumbs.files} 个 / ${(cacheStats.thumbs.bytes / 1024).toFixed(1)} KB · 代理 ${cacheStats.proxies.files} 个 / ${(cacheStats.proxies.bytes / (1024 * 1024)).toFixed(2)} MB · 提取音频 ${cacheStats.audioExtract.files} 个 / ${(cacheStats.audioExtract.bytes / (1024 * 1024)).toFixed(2)} MB`
+                    : '正在读取缓存占用…'}
+                </div>
+                <label>
+                  缓存磁盘上限（MB，32–65536；超出按最旧访问时间清理）
+                  <input
+                    type="number"
+                    data-pref-media-cache-limit
+                    min={32}
+                    max={65536}
+                    step={64}
+                    disabled={!state}
+                    value={normalizeMediaCacheLimitMb(state?.settings.mediaCacheLimitMb)}
+                    onChange={(e) =>
+                      void saveVideoSetting(
+                        { mediaCacheLimitMb: normalizeMediaCacheLimitMb(e.target.value) },
+                        '已保存媒体缓存上限',
+                      )
+                    }
+                  />
+                </label>
+                <div className="pref-actions">
+                  <button
+                    type="button"
+                    data-pref-clear-media-cache="thumbs"
+                    onClick={() => void clearMediaCache(['thumbs'], '缩略图缓存')}
+                  >
+                    清理缩略图
+                  </button>
+                  <button
+                    type="button"
+                    data-pref-clear-media-cache="proxies"
+                    onClick={() => void clearMediaCache(['proxies'], '代理缓存')}
+                  >
+                    清理代理
+                  </button>
+                  <button
+                    type="button"
+                    data-pref-clear-media-cache="audioExtract"
+                    onClick={() => void clearMediaCache(['audioExtract'], '提取音频缓存')}
+                  >
+                    清理提取音频
+                  </button>
+                  <button
+                    type="button"
+                    data-pref-clear-media-cache="all"
+                    onClick={() =>
+                      void clearMediaCache(['thumbs', 'proxies', 'audioExtract'], '全部媒体缓存')
+                    }
+                  >
+                    清理全部缓存
+                  </button>
+                </div>
+                {cacheMessage && (
+                  <p className="pref-hint" data-pref-cache-message role="status">
+                    {cacheMessage}
+                  </p>
+                )}
               </>
             )}
 
@@ -853,6 +1266,7 @@ export function PreferencesDialog() {
               </>
             )}
 
+            {category === 'speech' && <SpeechServicePanel />}
             {category === 'ai' && (
               <>
                 <div className="pref-section-title">AI 助手</div>

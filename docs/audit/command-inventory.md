@@ -5,10 +5,10 @@
 
 ## 统计
 
-- 已注册命令：174
-- 运行期统一能力（capabilityRuntime）：203（命令 174 + AI 工具 29）
-- CMD 常量：165；未注册（允许清单外）：0
-- 命令分类：14
+- 已注册命令：198
+- 运行期统一能力（capabilityRuntime）：227（命令 198 + AI 工具 29）
+- CMD 常量：189；未注册（允许清单外）：0
+- 命令分类：15
 - AI 工具：29
 
 ## 已注册命令（按分类）
@@ -93,7 +93,7 @@
 | `effects:removeAll` | 全部移除 | Remove All | — | 否 | disabled | `command:effects:removeAll` |
 | `effects:toggleRack` | 显示 / 隐藏效果器架 | Toggle Effect Rack | — | 是 | disabled | `command:effects:toggleRack` |
 
-### 文件（`file`，22）
+### 文件（`file`，25）
 
 | id | 中文标签 | 英文标签 | 快捷键 | 当前启用 | Agent | 文档锚点 |
 |---|---|---|---|---|---|---|
@@ -107,9 +107,12 @@
 | `file:exportMidiSmf` | 导出 MIDI… | Export MIDI as SMF... | — | 否 | disabled | `command:file:exportMidiSmf` |
 | `file:exportMusicXml` | 导出 MusicXML… | Export as MusicXML... | — | 否 | disabled | `command:file:exportMusicXml` |
 | `file:exportSelectionWav` | 导出选区为 WAV… | Export Selection as WAV... | — | 否 | disabled | `command:file:exportSelectionWav` |
+| `file:exportVideo` | Export Video MP4... | Export Video MP4... | — | 否 | disabled | `guide/video-editing` |
 | `file:importAudio` | 导入音频… | Import Audio File... | — | 是 | disabled | `command:file:importAudio` |
+| `file:importImage` | Import Image... | Import Image... | — | 是 | disabled | `guide/video-editing` |
 | `file:importMidi` | 导入 MIDI… | Import MIDI... | — | 是 | disabled | `command:file:importMidi` |
 | `file:importMusicXml` | 导入 MusicXML… | Import MusicXML... | — | 是 | disabled | `command:file:importMusicXml` |
+| `file:importVideo` | Import Video... | Import Video... | — | 是 | disabled | `guide/video-editing` |
 | `file:new` | 新建 | New | Ctrl+N | 是 | disabled | `command:file:new` |
 | `file:open` | 打开… | Open... | Ctrl+O | 是 | disabled | `command:file:open` |
 | `file:openPath` | 打开路径 | Open Path | — | 是 | disabled | `command:file:openPath` |
@@ -224,7 +227,32 @@
 | `transport:toggleMetronome` | 开关节拍器 | Toggle Metronome | Shift+M | 是 | disabled | `command:transport:toggleMetronome` |
 | `transport:toggleMetronomeMute` | 静音节拍器 | 静音节拍器 | M | 否 | disabled | `command:transport:toggleMetronomeMute` |
 
-### 视图（`view`，19）
+### video（`video`，20）
+
+| id | 中文标签 | 英文标签 | 快捷键 | 当前启用 | Agent | 文档锚点 |
+|---|---|---|---|---|---|---|
+| `video:addBeatMarker` | Video · Add Beat Marker at Playhead | Video · Add Beat Marker at Playhead | — | 是 | disabled | `guide/video-editing` |
+| `video:addKeyframe` | Video · Add Opacity Keyframe at Playhead | Video · Add Opacity Keyframe at Playhead | — | 否 | disabled | `guide/video-editing` |
+| `video:addSubtitleTrack` | Video · Add Subtitle Track | Video · Add Subtitle Track | — | 是 | disabled | `guide/video-editing` |
+| `video:addTextClip` | Video · Add Text Clip at Playhead | Video · Add Text Clip at Playhead | — | 是 | disabled | `guide/video-editing` |
+| `video:addTrack` | Video · Add Video Track | Video · Add Video Track | — | 是 | disabled | `guide/video-editing` |
+| `video:applyDucking` | Video · Apply Ducking to Extracted Audio | Video · Apply Ducking to Extracted Audio | — | 否 | disabled | `guide/video-editing` |
+| `video:copySelected` | Video · Copy Selected Clips | Video · Copy Selected Clips | — | 否 | disabled | `guide/video-editing` |
+| `video:deleteSelected` | Video · Delete Selected Clips | Video · Delete Selected Clips | — | 否 | disabled | `guide/video-editing` |
+| `video:duplicateSelected` | Video · Duplicate Selected Clips | Video · Duplicate Selected Clips | — | 否 | disabled | `guide/video-editing` |
+| `video:exportSubtitleSrt` | Video · Export Subtitles as SRT | Video · Export Subtitles as SRT | — | 否 | disabled | `guide/video-editing` |
+| `video:exportSubtitleVtt` | Video · Export Subtitles as WebVTT | Video · Export Subtitles as WebVTT | — | 否 | disabled | `guide/video-editing` |
+| `video:extractAudio` | Video · Extract Embedded Audio | Video · Extract Embedded Audio | — | 否 | disabled | `guide/video-editing` |
+| `video:importSubtitle` | Video · Import SRT/VTT Subtitle | Video · Import SRT/VTT Subtitle | — | 是 | disabled | `guide/video-editing` |
+| `video:pasteAtPlayhead` | Video · Paste Clips at Playhead | Video · Paste Clips at Playhead | — | 否 | disabled | `guide/video-editing` |
+| `video:removeKeyframe` | Video · Remove Nearest Opacity Keyframe | Video · Remove Nearest Opacity Keyframe | — | 否 | disabled | `guide/video-editing` |
+| `video:resetTransform` | Video · Reset Selected Clip Transform | Video · Reset Selected Clip Transform | — | 否 | disabled | `guide/video-editing` |
+| `video:rippleDeleteSelected` | Video · Ripple Delete Selected Clips | Video · Ripple Delete Selected Clips | — | 否 | disabled | `guide/video-editing` |
+| `video:splitAtPlayhead` | Video · Split at Playhead | Video · Split at Playhead | — | 否 | disabled | `guide/video-editing` |
+| `video:toggleDucking` | Video · Toggle Audio Ducking | Video · Toggle Audio Ducking | — | 否 | disabled | `guide/video-editing` |
+| `video:toggleSnap` | Video · Toggle Timeline Snap | Video · Toggle Timeline Snap | — | 是 | disabled | `guide/video-editing` |
+
+### 视图（`view`，20）
 
 | id | 中文标签 | 英文标签 | 快捷键 | 当前启用 | Agent | 文档锚点 |
 |---|---|---|---|---|---|---|
@@ -240,6 +268,7 @@
 | `view:switchDetail` | 视图 · 编辑器 | View · Detail | — | 是 | disabled | `command:view:switchDetail` |
 | `view:switchPerformance` | 视图 · 演奏台 | View · Performance | — | 是 | disabled | `command:view:switchPerformance` |
 | `view:switchScore` | 视图 · 乐谱 | View · Score | — | 是 | disabled | `command:view:switchScore` |
+| `view:switchVideo` | View · Video | View · Video | — | 是 | disabled | `guide/video-editing` |
 | `view:trackHeightL` | 大 | Large | — | 是 | disabled | `command:view:trackHeightL` |
 | `view:trackHeightM` | 中 | Medium | — | 是 | disabled | `command:view:trackHeightM` |
 | `view:trackHeightS` | 小 | Small | — | 是 | disabled | `command:view:trackHeightS` |
