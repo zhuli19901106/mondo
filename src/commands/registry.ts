@@ -31,6 +31,23 @@ import {
 } from '../state/notificationStore'
 import { requestConfirm } from '../state/confirmStore'
 import { exportTransactionHistoryToFile } from '../state/transactionExport'
+import { useVisualAudioExtractionStore } from '../state/visualAudioExtractionStore'
+import { getVisualAudioExtractability } from '../video/audioExtractEligibility'
+import {
+  addSubtitleClip,
+  addVisualTrack,
+  deleteVisualClips,
+  duplicateVisualClips,
+  pasteVisualClips,
+  removeVisualKeyframe,
+  resetVisualClipTransform,
+  setVisualClipAudioDucking,
+  splitVisualClip,
+  upsertVisualKeyframe,
+} from '../video/timelineOps'
+import { resolveVisualClipAtTime } from '../video/animation'
+import { exportSubtitleFile, importSubtitleDialog } from '../video/subtitleActions'
+import { clipFrameSpan, frameOf } from '../video/timebase'
 
 function parentDir(projectPath: string): string {
   const sep = projectPath.includes('\\') ? '\\' : '/'
@@ -57,7 +74,7 @@ export function registerFileCommands(): void {
         })
         if (!ok) return
       }
-      useProjectStore.getState().newProject()
+      await useProjectStore.getState().newProject()
     },
   })
 
@@ -132,7 +149,7 @@ export function registerFileCommands(): void {
         })
         if (!ok) return
       }
-      useProjectStore.getState().newProject()
+      await useProjectStore.getState().newProject()
     },
   })
 
@@ -213,8 +230,8 @@ export function registerFileCommands(): void {
   commandBus.register({
     id: CMD.FILE_RELINK_MISSING_MEDIA,
     label: 'Relink Missing Media...',
-    description: '列出当前工程缺失的音频媒体，并选择替换音频文件重新链接到引用片段',
-    keywords: ['relink', 'missing', 'media', '重链', '缺失', '媒体', '音频'],
+    description: '列出当前工程缺失的音频/视频/图片媒体，并选择替换文件重新链接到引用片段',
+    keywords: ['relink', 'missing', 'media', '重链', '缺失', '媒体', '音频', '视频', '图片'],
     enabled: () => useProjectStore.getState().missingMedia.length > 0,
     disabledReason: () => '当前工程没有缺失媒体',
     run: () => {
@@ -360,6 +377,50 @@ export function registerFileCommands(): void {
     disabledReason: () => '当前工程为空，无可导出的内容',
     run: () => {
       window.dispatchEvent(new CustomEvent('mondo:openExportAudio'))
+    },
+  })
+
+  commandBus.register({
+    id: CMD.FILE_IMPORT_VIDEO,
+    label: 'Import Video...',
+    description: '切换到视频剪辑工作区并从本地导入视频（流式复制受管/链接、缩略图/可选代理）',
+    keywords: ['import', 'video', 'mp4', '导入', '视频', '媒体'],
+    docsAnchor: 'guide/video-editing',
+    run: async () => {
+      const store = useProjectStore.getState()
+      if (store.ui.view !== 'video') store.setView('video')
+      const { importVisualFilesToProject } = await import('../video/workspaceActions')
+      await importVisualFilesToProject('video')
+    },
+  })
+
+  commandBus.register({
+    id: CMD.FILE_IMPORT_IMAGE,
+    label: 'Import Image...',
+    description: '切换到视频剪辑工作区并从本地导入图片（默认 4 秒片段时长，可在首选项调整）',
+    keywords: ['import', 'image', 'picture', 'png', '导入', '图片', '媒体'],
+    docsAnchor: 'guide/video-editing',
+    run: async () => {
+      const store = useProjectStore.getState()
+      if (store.ui.view !== 'video') store.setView('video')
+      const { importVisualFilesToProject } = await import('../video/workspaceActions')
+      await importVisualFilesToProject('image')
+    },
+  })
+
+  commandBus.register({
+    id: CMD.FILE_EXPORT_VIDEO,
+    label: 'Export Video MP4...',
+    description: '打开视频导出对话框：整序列/从播放头范围、分辨率/帧率/CRF/码率/音频，离线渲染并编码为 MP4',
+    keywords: ['export', 'video', 'mp4', 'h264', 'aac', '导出', '视频', '剪辑'],
+    docsAnchor: 'guide/video-editing',
+    enabled: () => {
+      const project = useProjectStore.getState().project
+      return project.visualClips.length > 0 || project.clips.length > 0
+    },
+    disabledReason: () => '当前工程为空，无可导出的内容',
+    run: () => {
+      window.dispatchEvent(new CustomEvent('mondo:openExportVideo'))
     },
   })
 
@@ -1939,6 +2000,449 @@ export function registerViewSwitchCommands(): void {
     id: CMD.VIEW_SWITCH_PERFORMANCE,
     label: 'View · Performance',
     run: () => useProjectStore.getState().setView('performance'),
+  })
+  commandBus.register({
+    id: CMD.VIEW_SWITCH_VIDEO,
+    label: 'View · Video',
+    description: '切换到视频剪辑工作区（视频/图片媒体库、预览画布、视觉时间线与检查器）',
+    keywords: ['video', 'video editing', '视频', '剪辑'],
+    docsAnchor: 'guide/video-editing',
+    run: () => useProjectStore.getState().setView('video'),
+  })
+  commandBus.register({
+    id: CMD.VIDEO_ADD_TRACK,
+    label: 'Video · Add Video Track',
+    description: '新增一条视频轨（可撤销）',
+    keywords: ['video', 'track', '视频', '轨道', '新增'],
+    docsAnchor: 'guide/video-editing',
+    run: () => {
+      const store = useProjectStore.getState()
+      if (store.ui.view !== 'video') store.setView('video')
+      const result = store.runVisualTimelineOp((timeline) => addVisualTrack(timeline))
+      if (result.changed) notifySuccess('已新增视频轨')
+      else if (result.warning) notifyWarning('无法新增视频轨', result.warning)
+    },
+  })
+  commandBus.register({
+    id: CMD.VIDEO_ADD_SUBTITLE_TRACK,
+    label: 'Video · Add Subtitle Track',
+    description: '新增字幕/文本轨（顶部图层；可撤销）',
+    keywords: ['video', 'subtitle', 'text', '字幕', '文本', '轨道'],
+    docsAnchor: 'guide/video-editing',
+    run: () => {
+      const store = useProjectStore.getState()
+      if (store.ui.view !== 'video') store.setView('video')
+      const result = store.runVisualTimelineOp((timeline) =>
+        addVisualTrack(timeline, { kind: 'subtitle', index: 0 }),
+      )
+      if (result.changed) notifySuccess('已新增字幕轨')
+      else if (result.warning) notifyWarning('无法新增字幕轨', result.warning)
+    },
+  })
+  commandBus.register({
+    id: CMD.VIDEO_ADD_TEXT_CLIP,
+    label: 'Video · Add Text Clip at Playhead',
+    description: '在播放头处添加文本/字幕片段（自动创建字幕轨；可撤销）',
+    keywords: ['video', 'text', 'subtitle', '字幕', '文本', '片段'],
+    docsAnchor: 'guide/video-editing',
+    run: () => {
+      const store = useProjectStore.getState()
+      if (store.ui.view !== 'video') store.setView('video')
+      const fps = store.project.canvas.frameRate || 30
+      const result = store.runVisualTimelineOp(
+        (timeline) =>
+          addSubtitleClip(timeline, {
+            startFrame: frameOf(store.currentTime, fps),
+          }),
+        { selectCreated: true },
+      )
+      if (result.changed) notifySuccess('已添加文本片段')
+      else if (result.warning) notifyWarning('无法添加文本片段', result.warning)
+    },
+  })
+  commandBus.register({
+    id: CMD.VIDEO_IMPORT_SUBTITLE,
+    label: 'Video · Import SRT/VTT Subtitle',
+    description: '从本地 SRT/VTT 文件导入字幕为时间线文本片段（离线）',
+    keywords: ['video', 'subtitle', 'srt', 'vtt', '字幕', '导入'],
+    docsAnchor: 'guide/video-editing',
+    run: async () => {
+      await importSubtitleDialog()
+    },
+  })
+  const hasTextClip = (): boolean => {
+    const state = useProjectStore.getState()
+    return state.project.visualClips.some((clip) => clip.kind === 'text')
+  }
+  commandBus.register({
+    id: CMD.VIDEO_EXPORT_SUBTITLE_SRT,
+    label: 'Video · Export Subtitles as SRT',
+    description: '将时间线文本/字幕片段导出为 SRT 文件',
+    keywords: ['video', 'subtitle', 'srt', '字幕', '导出'],
+    docsAnchor: 'guide/video-editing',
+    enabled: hasTextClip,
+    disabledReason: () => '当前工程没有文本/字幕片段可导出',
+    run: async () => {
+      await exportSubtitleFile('srt')
+    },
+  })
+  commandBus.register({
+    id: CMD.VIDEO_EXPORT_SUBTITLE_VTT,
+    label: 'Video · Export Subtitles as WebVTT',
+    description: '将时间线文本/字幕片段导出为 WebVTT 文件',
+    keywords: ['video', 'subtitle', 'vtt', '字幕', '导出'],
+    docsAnchor: 'guide/video-editing',
+    enabled: hasTextClip,
+    disabledReason: () => '当前工程没有文本/字幕片段可导出',
+    run: async () => {
+      await exportSubtitleFile('vtt')
+    },
+  })
+  commandBus.register({
+    id: CMD.VIDEO_SPLIT_AT_PLAYHEAD,
+    label: 'Video · Split at Playhead',
+    description: '在播放头处分割选中的视频/图片片段',
+    keywords: ['video', 'split', '视频', '分割', '拆分'],
+    docsAnchor: 'guide/video-editing',
+    enabled: () => useProjectStore.getState().visualSelection.clipIds.length > 0,
+    disabledReason: () => '请先选择一个视觉片段',
+    run: () => {
+      const store = useProjectStore.getState()
+      const clipId =
+        store.visualSelection.currentClipId ?? store.visualSelection.clipIds[0] ?? null
+      const clip = clipId
+        ? store.project.visualClips.find((item) => item.id === clipId)
+        : undefined
+      if (!clip) {
+        notifyWarning('无法分割：未找到选中片段')
+        return
+      }
+      const fps = store.project.canvas.frameRate || 30
+      const span = clipFrameSpan(clip, fps)
+      const atFrame = frameOf(store.currentTime, fps)
+      const result = store.runVisualTimelineOp((timeline) =>
+        splitVisualClip(timeline, clip.id, atFrame),
+      )
+      if (!result.changed) {
+        notifyWarning('无法分割片段', result.warning ?? '播放头不在片段内部')
+      } else if (result.linkedAudioSplit) {
+        notifyWarning('已分割视频片段', '关联的提取音频片段需在音频工作区手动处理')
+      } else {
+        notifySuccess('已分割视觉片段', clip.name)
+      }
+    },
+  })
+  commandBus.register({
+    id: CMD.VIDEO_DELETE_SELECTED,
+    label: 'Video · Delete Selected Clips',
+    description: '删除选中的视觉片段（保留空位，可撤销）',
+    keywords: ['video', 'delete', 'remove', '视频', '删除', '片段'],
+    docsAnchor: 'guide/video-editing',
+    enabled: () => useProjectStore.getState().visualSelection.clipIds.length > 0,
+    disabledReason: () => '请先选择视觉片段',
+    run: () => {
+      const store = useProjectStore.getState()
+      const ids = store.visualSelection.clipIds
+      if (ids.length === 0) return
+      const result = store.runVisualTimelineOp((timeline) =>
+        deleteVisualClips(timeline, ids, 'delete'),
+      )
+      if (result.changed) notifySuccess(`已删除 ${ids.length} 个视觉片段`)
+      else if (result.warning) notifyWarning('无法删除片段', result.warning)
+    },
+  })
+  commandBus.register({
+    id: CMD.VIDEO_RIPPLE_DELETE_SELECTED,
+    label: 'Video · Ripple Delete Selected Clips',
+    description: '波纹删除选中的视觉片段（同轨后续片段左移，可撤销）',
+    keywords: ['video', 'ripple', 'delete', '视频', '波纹删除', '删除', '片段'],
+    docsAnchor: 'guide/video-editing',
+    enabled: () => useProjectStore.getState().visualSelection.clipIds.length > 0,
+    disabledReason: () => '请先选择视觉片段',
+    run: () => {
+      const store = useProjectStore.getState()
+      const ids = store.visualSelection.clipIds
+      if (ids.length === 0) return
+      const result = store.runVisualTimelineOp((timeline) =>
+        deleteVisualClips(timeline, ids, 'ripple'),
+      )
+      if (result.changed) notifySuccess(`已波纹删除 ${ids.length} 个视觉片段`)
+      else if (result.warning) notifyWarning('无法波纹删除片段', result.warning)
+    },
+  })
+  commandBus.register({
+    id: CMD.VIDEO_COPY_SELECTED,
+    label: 'Video · Copy Selected Clips',
+    description: '复制选中的视觉片段到视觉剪贴板',
+    keywords: ['video', 'copy', 'clipboard', '视频', '复制', '片段'],
+    docsAnchor: 'guide/video-editing',
+    enabled: () => useProjectStore.getState().visualSelection.clipIds.length > 0,
+    disabledReason: () => '请先选择视觉片段',
+    run: () => {
+      const copied = useProjectStore.getState().copyVisualSelection()
+      if (copied.length > 0) notifySuccess(`已复制 ${copied.length} 个视觉片段`)
+      else notifyWarning('没有可复制的视觉片段')
+    },
+  })
+  commandBus.register({
+    id: CMD.VIDEO_PASTE_AT_PLAYHEAD,
+    label: 'Video · Paste Clips at Playhead',
+    description: '将视觉剪贴板片段粘贴到当前播放头位置（可撤销）',
+    keywords: ['video', 'paste', 'clipboard', 'playhead', '视频', '粘贴', '播放头', '片段'],
+    docsAnchor: 'guide/video-editing',
+    enabled: () => useProjectStore.getState().visualClipboard !== null,
+    disabledReason: () => '视觉剪贴板没有片段，请先复制',
+    run: () => {
+      const store = useProjectStore.getState()
+      const clipboard = store.visualClipboard
+      if (!clipboard) return
+      const fps = store.project.canvas.frameRate || 30
+      const result = store.runVisualTimelineOp(
+        (timeline) =>
+          pasteVisualClips(timeline, clipboard, { atFrame: frameOf(store.currentTime, fps) }),
+        { selectCreated: true },
+      )
+      if (result.changed) notifySuccess('已粘贴视觉片段到播放头')
+      else if (result.warning) notifyWarning('无法粘贴视觉片段', result.warning)
+    },
+  })
+  commandBus.register({
+    id: CMD.VIDEO_DUPLICATE_SELECTED,
+    label: 'Video · Duplicate Selected Clips',
+    description: '复制选中的视觉片段（自动偏移到后续位置，可撤销）',
+    keywords: ['video', 'duplicate', 'copy', '视频', '重复', '复制', '片段'],
+    docsAnchor: 'guide/video-editing',
+    enabled: () => useProjectStore.getState().visualSelection.clipIds.length > 0,
+    disabledReason: () => '请先选择视觉片段',
+    run: () => {
+      const store = useProjectStore.getState()
+      const ids = store.visualSelection.clipIds
+      if (ids.length === 0) return
+      const result = store.runVisualTimelineOp((timeline) => duplicateVisualClips(timeline, ids), {
+        selectCreated: true,
+      })
+      if (result.changed) notifySuccess(`已重复 ${ids.length} 个视觉片段`)
+      else if (result.warning) notifyWarning('无法重复视觉片段', result.warning)
+    },
+  })
+  commandBus.register({
+    id: CMD.VIDEO_RESET_TRANSFORM,
+    label: 'Video · Reset Selected Clip Transform',
+    description: '将选中视频/图片片段的位置/缩放/旋转/不透明度/裁剪/翻转恢复默认（可撤销）',
+    keywords: ['video', 'reset', 'transform', '视频', '重置', '画面', '变换'],
+    docsAnchor: 'guide/video-editing',
+    enabled: () => {
+      const state = useProjectStore.getState()
+      const clipId = state.visualSelection.currentClipId ?? state.visualSelection.clipIds[0]
+      const clip = clipId ? state.project.visualClips.find((item) => item.id === clipId) : undefined
+      return Boolean(clip && clip.locked !== true)
+    },
+    disabledReason: () => '请先选择一个未锁定的视觉片段',
+    run: () => {
+      const store = useProjectStore.getState()
+      const clipId =
+        store.visualSelection.currentClipId ?? store.visualSelection.clipIds[0] ?? null
+      if (!clipId) return
+      const result = store.runVisualTimelineOp((timeline) =>
+        resetVisualClipTransform(timeline, clipId),
+      )
+      if (result.changed) notifySuccess('已重置片段画面变换')
+      else if (result.warning) notifyWarning('无法重置画面变换', result.warning)
+    },
+  })
+  commandBus.register({
+    id: CMD.VIDEO_EXTRACT_AUDIO,
+    label: 'Video · Extract Embedded Audio',
+    description: '将选中视频片段的内嵌音频提取到独立音频轨（默认静音原视频，可撤销）',
+    keywords: ['video', 'audio', 'extract', '视频', '提取', '音频'],
+    docsAnchor: 'guide/video-editing',
+    enabled: () => {
+      const state = useProjectStore.getState()
+      const clipId = state.visualSelection.currentClipId ?? state.visualSelection.clipIds[0]
+      const clip = clipId ? state.project.visualClips.find((item) => item.id === clipId) : null
+      return (
+        getVisualAudioExtractability(state.project, clip).ok &&
+        !useVisualAudioExtractionStore.getState().busy
+      )
+    },
+    disabledReason: () => {
+      const state = useProjectStore.getState()
+      const clipId = state.visualSelection.currentClipId ?? state.visualSelection.clipIds[0]
+      const clip = clipId ? state.project.visualClips.find((item) => item.id === clipId) : null
+      return (
+        getVisualAudioExtractability(state.project, clip).reason ??
+        (useVisualAudioExtractionStore.getState().busy ? '正在提取音频，请稍候' : '请先选择一个视频片段')
+      )
+    },
+    run: async () => {
+      const state = useProjectStore.getState()
+      const clipId = state.visualSelection.currentClipId ?? state.visualSelection.clipIds[0]
+      if (!clipId) return
+      const result = await useVisualAudioExtractionStore.getState().start(clipId)
+      if (!result.ok) {
+        notifyWarning('无法提取音频', result.error ?? '未知错误')
+      } else if (result.mutedOriginal) {
+        notifySuccess('已提取音频到独立音频轨', '原视频已静音（可在检查器调整/撤销）')
+      } else {
+        notifyWarning('已复制音频到独立音频轨', '原视频声音保留，导出时可能双声')
+      }
+    },
+  })
+  commandBus.register({
+    id: CMD.VIDEO_ADD_KEYFRAME,
+    label: 'Video · Add Opacity Keyframe at Playhead',
+    description: '在播放头位置为选中视觉片段添加不透明度关键帧（片段内局部时间，可撤销）',
+    keywords: ['video', 'keyframe', 'animation', 'opacity', '视频', '关键帧', '动画'],
+    docsAnchor: 'guide/video-editing',
+    enabled: () => {
+      const state = useProjectStore.getState()
+      const clipId = state.visualSelection.currentClipId ?? state.visualSelection.clipIds[0]
+      const clip = clipId ? state.project.visualClips.find((item) => item.id === clipId) : undefined
+      const track = clip ? state.project.visualTracks.find((item) => item.id === clip.trackId) : undefined
+      return Boolean(clip && clip.locked !== true && track?.locked !== true)
+    },
+    disabledReason: () => '请先选择一个未锁定的视觉片段',
+    run: () => {
+      const store = useProjectStore.getState()
+      const clipId = store.visualSelection.currentClipId ?? store.visualSelection.clipIds[0] ?? null
+      const clip = clipId ? store.project.visualClips.find((item) => item.id === clipId) : null
+      if (!clip) return
+      const localTime = Math.max(0, Math.min(clip.duration, store.currentTime - clip.startTime))
+      const value = resolveVisualClipAtTime(clip, localTime).transform.opacity
+      const result = store.runVisualTimelineOp((timeline) =>
+        upsertVisualKeyframe(timeline, clip.id, {
+          property: 'transform.opacity',
+          timeSec: localTime,
+          value,
+          interpolation: 'linear',
+        }),
+      )
+      if (result.changed) notifySuccess('已添加不透明度关键帧', `${localTime.toFixed(2)}s · ${value.toFixed(2)}`)
+      else if (result.warning) notifyWarning('无法添加关键帧', result.warning)
+    },
+  })
+  commandBus.register({
+    id: CMD.VIDEO_REMOVE_KEYFRAME,
+    label: 'Video · Remove Nearest Opacity Keyframe',
+    description: '删除选中视觉片段在播放头附近最近的不透明度关键帧（可撤销）',
+    keywords: ['video', 'keyframe', 'remove', '视频', '关键帧', '删除'],
+    docsAnchor: 'guide/video-editing',
+    enabled: () => {
+      const state = useProjectStore.getState()
+      const clipId = state.visualSelection.currentClipId ?? state.visualSelection.clipIds[0]
+      const clip = clipId ? state.project.visualClips.find((item) => item.id === clipId) : undefined
+      return Boolean(clip?.animations?.some((track) => track.keyframes.length > 0))
+    },
+    disabledReason: () => '选中片段没有可删除的关键帧',
+    run: () => {
+      const store = useProjectStore.getState()
+      const clipId = store.visualSelection.currentClipId ?? store.visualSelection.clipIds[0] ?? null
+      const clip = clipId ? store.project.visualClips.find((item) => item.id === clipId) : null
+      if (!clip) return
+      const localTime = Math.max(0, Math.min(clip.duration, store.currentTime - clip.startTime))
+      let nearest: { property: string; timeSec: number; distance: number } | null = null
+      for (const track of clip.animations ?? []) {
+        for (const kf of track.keyframes) {
+          const distance = Math.abs(kf.timeSec - localTime)
+          if (!nearest || distance < nearest.distance) {
+            nearest = { property: track.property, timeSec: kf.timeSec, distance }
+          }
+        }
+      }
+      if (!nearest) return
+      const result = store.runVisualTimelineOp((timeline) =>
+        removeVisualKeyframe(timeline, clip.id, {
+          property: nearest!.property,
+          timeSec: nearest!.timeSec,
+        }),
+      )
+      if (result.changed) notifySuccess('已删除关键帧', `${nearest.property} @ ${nearest.timeSec.toFixed(2)}s`)
+      else if (result.warning) notifyWarning('无法删除关键帧', result.warning)
+    },
+  })
+  commandBus.register({
+    id: CMD.VIDEO_TOGGLE_DUCKING,
+    label: 'Video · Toggle Audio Ducking',
+    description: '切换选中视频片段的自动闪避配置（可撤销）',
+    keywords: ['video', 'ducking', 'audio', '视频', '闪避', '音频'],
+    docsAnchor: 'guide/video-editing',
+    enabled: () => {
+      const state = useProjectStore.getState()
+      const clipId = state.visualSelection.currentClipId ?? state.visualSelection.clipIds[0]
+      const clip = clipId ? state.project.visualClips.find((item) => item.id === clipId) : undefined
+      return Boolean(clip && clip.kind === 'video' && clip.locked !== true)
+    },
+    disabledReason: () => '请先选择一个未锁定的视频片段',
+    run: () => {
+      const store = useProjectStore.getState()
+      const clipId = store.visualSelection.currentClipId ?? store.visualSelection.clipIds[0] ?? null
+      const clip = clipId ? store.project.visualClips.find((item) => item.id === clipId) : null
+      if (!clip) return
+      const enable = clip.audioDucking?.enabled !== true
+      const result = store.runVisualTimelineOp((timeline) =>
+        setVisualClipAudioDucking(timeline, clip.id, { enabled: enable }),
+      )
+      if (result.changed) {
+        notifySuccess(enable ? '已启用自动闪避（基础）' : '已停用自动闪避')
+      } else if (result.warning) {
+        notifyWarning('无法切换自动闪避', result.warning)
+      }
+    },
+  })
+  commandBus.register({
+    id: CMD.VIDEO_APPLY_DUCKING,
+    label: 'Video · Apply Ducking to Extracted Audio',
+    description: '按未静音视频/MIDI 区间为选中视频的提取音频轨写入可撤销音量自动化',
+    keywords: ['video', 'ducking', 'automation', '视频', '闪避', '提取音频'],
+    docsAnchor: 'guide/video-editing',
+    enabled: () => {
+      const state = useProjectStore.getState()
+      const clipId = state.visualSelection.currentClipId ?? state.visualSelection.clipIds[0]
+      const clip = clipId ? state.project.visualClips.find((item) => item.id === clipId) : undefined
+      return Boolean(
+        clip?.linkedAudioClipId &&
+          state.project.clips.some((item) => item.id === clip.linkedAudioClipId && item.kind === 'audio'),
+      )
+    },
+    disabledReason: () => '请先选择一个已提取音频的视频片段',
+    run: () => {
+      const store = useProjectStore.getState()
+      const clipId = store.visualSelection.currentClipId ?? store.visualSelection.clipIds[0] ?? null
+      const clip = clipId ? store.project.visualClips.find((item) => item.id === clipId) : null
+      if (!clip?.linkedAudioClipId) return
+      const result = store.applyDuckingToAudioClip(clip.linkedAudioClipId)
+      if (result.ok) notifySuccess('已应用自动闪避', `写入 ${result.points ?? 0} 个音量自动化点（可撤销）`)
+      else notifyWarning('无法应用自动闪避', result.error ?? '未知错误')
+    },
+  })
+  commandBus.register({
+    id: CMD.VIDEO_ADD_BEAT_MARKER,
+    label: 'Video · Add Beat Marker at Playhead',
+    description: '在播放头添加手动节拍点（参与时间线吸附与保存，可撤销）',
+    keywords: ['video', 'beat', 'marker', 'snap', '视频', '节拍', '吸附'],
+    docsAnchor: 'guide/video-editing',
+    enabled: () => {
+      const state = useProjectStore.getState()
+      const markers = state.project.beatMarkers ?? []
+      return !markers.some((time) => Math.abs(time - state.currentTime) < 0.04)
+    },
+    disabledReason: () => '当前位置已有节拍点，请先移动播放头',
+    run: () => {
+      const store = useProjectStore.getState()
+      const added = store.addBeatMarker(store.currentTime)
+      if (added) notifySuccess('已添加节拍点', `${store.currentTime.toFixed(2)}s`)
+    },
+  })
+  commandBus.register({
+    id: CMD.VIDEO_TOGGLE_SNAP,
+    label: 'Video · Toggle Timeline Snap',
+    description: '切换视频时间线拖动/裁剪吸附',
+    keywords: ['video', 'snap', '视频', '吸附'],
+    docsAnchor: 'guide/video-editing',
+    run: () => {
+      useProjectStore.getState().setView('video')
+      window.dispatchEvent(new CustomEvent('mondo:toggleVideoTimelineSnap'))
+    },
   })
   commandBus.register({
     id: CMD.REVERB_BUS_TOGGLE,

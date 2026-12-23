@@ -188,6 +188,94 @@ describe('userStore (~/.mondo/state.json)', () => {
     expect(state.settings.disabledAudioOutputIds).toEqual([])
     expect(state.settings.audioLatencyMode).toBe('interactive')
     expect(state.settings.audioInputChannelMap).toBe('auto')
+    expect(state.settings.videoExportHeight).toBe(1080)
+    expect(state.settings.videoExportFps).toBe(30)
+    expect(state.settings.videoExportCrf).toBe(18)
+    expect(state.settings.videoImageDurationSec).toBe(4)
+    expect(state.settings.videoProxyEnabled).toBe(true)
+    expect(state.settings.videoProxyHeight).toBe(720)
+    expect(state.settings.videoLongSourceThresholdSec).toBe(120)
+    expect(state.settings.videoStoragePolicy).toBe('managed')
+    expect(state.settings.mediaCacheLimitMb).toBe(2048)
+    expect(state.settings.videoCanvasWidth).toBe(1920)
+    expect(state.settings.videoCanvasHeight).toBe(1080)
+    expect(state.settings.videoCanvasFps).toBe(30)
+  })
+
+  it('persists video export/image defaults and normalizes invalid values', async () => {
+    await setUserSettings({
+      videoExportHeight: 720,
+      videoExportFps: 60,
+      videoExportCrf: 23,
+      videoImageDurationSec: 2.5,
+    })
+    _resetUserStoreForTests()
+    let state = await getUserState()
+    expect(state.settings.videoExportHeight).toBe(720)
+    expect(state.settings.videoExportFps).toBe(60)
+    expect(state.settings.videoExportCrf).toBe(23)
+    expect(state.settings.videoImageDurationSec).toBe(2.5)
+
+    await setUserSettings({
+      videoExportHeight: 999 as unknown as 1080,
+      videoExportFps: 999 as unknown as 30,
+      videoExportCrf: 999,
+      videoImageDurationSec: 500,
+    })
+    _resetUserStoreForTests()
+    state = await getUserState()
+    expect(state.settings.videoExportHeight).toBe(1080)
+    expect(state.settings.videoExportFps).toBe(30)
+    expect(state.settings.videoExportCrf).toBe(51)
+    expect(state.settings.videoImageDurationSec).toBe(60)
+
+    await setUserSettings({
+      videoProxyEnabled: false,
+      videoProxyHeight: 540,
+      videoLongSourceThresholdSec: 180,
+      videoStoragePolicy: 'linked',
+      mediaCacheLimitMb: 4096,
+    })
+    _resetUserStoreForTests()
+    state = await getUserState()
+    expect(state.settings.videoProxyEnabled).toBe(false)
+    expect(state.settings.videoProxyHeight).toBe(540)
+    expect(state.settings.videoLongSourceThresholdSec).toBe(180)
+    expect(state.settings.videoStoragePolicy).toBe('linked')
+    expect(state.settings.mediaCacheLimitMb).toBe(4096)
+    await setUserSettings({
+      videoProxyHeight: 1234 as unknown as 720,
+      videoLongSourceThresholdSec: 99999,
+      videoStoragePolicy: 'cloud' as unknown as 'managed',
+      mediaCacheLimitMb: 1,
+    })
+    _resetUserStoreForTests()
+    state = await getUserState()
+    expect(state.settings.videoProxyHeight).toBe(720)
+    expect(state.settings.videoLongSourceThresholdSec).toBe(3600)
+    expect(state.settings.videoStoragePolicy).toBe('managed')
+    expect(state.settings.mediaCacheLimitMb).toBe(32)
+    await setUserSettings({ videoLongSourceThresholdSec: 1 })
+    _resetUserStoreForTests()
+    state = await getUserState()
+    expect(state.settings.videoLongSourceThresholdSec).toBe(10)
+
+    await setUserSettings({
+      videoCanvasWidth: 1279,
+      videoCanvasHeight: 719,
+      videoCanvasFps: 60,
+    })
+    _resetUserStoreForTests()
+    state = await getUserState()
+    expect(state.settings.videoCanvasWidth).toBe(1280)
+    expect(state.settings.videoCanvasHeight).toBe(720)
+    expect(state.settings.videoCanvasFps).toBe(60)
+    await setUserSettings({ videoCanvasWidth: 99999, videoCanvasHeight: 1, videoCanvasFps: 999 })
+    _resetUserStoreForTests()
+    state = await getUserState()
+    expect(state.settings.videoCanvasWidth).toBe(7680)
+    expect(state.settings.videoCanvasHeight).toBe(16)
+    expect(state.settings.videoCanvasFps).toBe(240)
   })
 
   it('clears recents without touching the last project', async () => {

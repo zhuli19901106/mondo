@@ -91,8 +91,9 @@ describe('R0-AA Help > shortcuts from CapabilityRegistry', () => {
   it('renders Help documentation capability directory with search and AI preview badge', () => {
     registerAllCommands()
     const html = renderToStaticMarkup(<DocumentationContent />)
-    expect(html.match(/data-help-guide="/g)?.length).toBe(5)
+    expect(html.match(/data-help-guide="/g)?.length).toBe(6)
     expect(html).toContain('id="guide/quick-start"')
+    expect(html).toContain('id="guide/video-editing"')
     expect(html).toContain('data-help-guide-apply="effects"')
     expect(html).toContain('使用指南')
     expect(html).toContain('data-help-capabilities')

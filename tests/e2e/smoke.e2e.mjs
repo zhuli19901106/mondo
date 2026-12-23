@@ -121,8 +121,9 @@ test('启动：十个顶层菜单、菜单悬停自动切换、离开关闭与�
     assert.match(aiToolRowText, /需预览/)
     assert.match(aiToolRowText, /片段右键或命令面板/)
     // R0-BE：帮助指南卡片 + 稳定锚点 + 一键筛选能力目录
-    assert.equal(await page.locator('[data-help-guides] [data-help-guide]').count(), 5)
+    assert.equal(await page.locator('[data-help-guides] [data-help-guide]').count(), 6)
     assert.equal(await page.locator('[id="guide/quick-start"]').count(), 1)
+    assert.equal(await page.locator('[id="guide/video-editing"]').count(), 1)
     assert.match(await page.locator('[id="guide/effects"]').innerText(), /噪声门/)
     await page.locator('[data-help-guide-apply="effects"]').click()
     await page.waitForFunction(
@@ -849,7 +850,7 @@ test('工程：保存/新建/打开经主进程对话框与 project.json 往返'
     const projectJson = join(env.project, 'project.json')
     await waitFor(() => jsonReady(projectJson), 15000, 'saved project.json')
     const persisted = JSON.parse(readFileSync(projectJson, 'utf8'))
-    assert.equal(persisted.version, 11)
+    assert.equal(persisted.version, 14)
     assert.equal(persisted.tempo, 138)
     // R0-AJ：新工程默认采样率与引擎/Bounce/录音统一为 48kHz
     assert.equal(persisted.sampleRate, 48000)

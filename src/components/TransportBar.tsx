@@ -641,6 +641,14 @@ export function TransportBar() {
         >
           演奏
         </button>
+        <button
+          className={view === 'video' ? 'active' : ''}
+          data-view-video
+          title="视频剪辑工作区"
+          onClick={() => setView('video')}
+        >
+          视频
+        </button>
         <button className={view === 'detail' ? 'active' : ''} onClick={() => setView('detail')}>
           编辑器
         </button>

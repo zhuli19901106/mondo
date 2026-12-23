@@ -30,3 +30,18 @@ describe('R0-AJ unified default sample rate', () => {
     expect(createProject().sampleRate).toBe(48000)
   })
 })
+
+describe('R2-A default canvas overrides', () => {
+  it('normalizes width/height/fps overrides when creating a new project', () => {
+    const project = createProject({ width: 1280, height: 720, frameRate: 25 })
+    expect(project.canvas).toMatchObject({
+      width: 1280,
+      height: 720,
+      frameRate: 25,
+      background: '#000000',
+      sampleRate: 48000,
+    })
+    const clamped = createProject({ width: 99999, height: 1, frameRate: 999 })
+    expect(clamped.canvas).toMatchObject({ width: 7680, height: 16, frameRate: 240 })
+  })
+})

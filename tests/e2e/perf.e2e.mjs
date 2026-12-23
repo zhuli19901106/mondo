@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { createTestEnv, launchMondo, waitFor } from './helpers/mondo-app.mjs'
 import { analyzeWav } from './helpers/audio.mjs'
 import { LARGE_PROJECT_COUNTS, writeLargeProjectFixture } from './helpers/large-project.mjs'
+import { VISUAL_PERF_COUNTS, writeVisualPerfProjectFixture } from './helpers/visual-project.mjs'
 
 function wavReady(filePath) {
   try {
@@ -318,7 +319,7 @@ test('性能基线：冷启动、大工程打开/保存、交互帧与延迟、B
     await waitFor(() => jsonReady(projectJsonPath), 10000, 'saved large project JSON')
     const largeProjectSaveMs = performance.now() - saveStart
     const saved = JSON.parse(readFileSync(projectJsonPath, 'utf8'))
-    assert.equal(saved.version, 11)
+    assert.equal(saved.version, 14)
     assert.equal(saved.tracks.length, LARGE_PROJECT_COUNTS.totalTracks)
     assert.equal(saved.midiClips.length, LARGE_PROJECT_COUNTS.midiClips)
     assert.equal(saved.tracks.find((track) => track.kind === 'audio').clips.length, 8)
@@ -401,6 +402,87 @@ test('性能基线：冷启动、大工程打开/保存、交互帧与延迟、B
       fixture: LARGE_PROJECT_COUNTS,
     }
     console.log(`MONDO_PERF ${JSON.stringify(metrics)}`)
+    assert.deepEqual(runtimeErrors(mondo), [])
+  } finally {
+    if (mondo) await mondo.close()
+    env.cleanup()
+  }
+})
+
+test('R2-G2 视觉合成性能：多轨/蒙版/字幕/调色/复合片段预览帧率基线', async () => {
+  const env = createTestEnv()
+  let mondo = null
+  try {
+    const fixtureDir = join(env.base, '视觉性能工程')
+    writeVisualPerfProjectFixture(fixtureDir)
+    mondo = await launchMondo(env)
+    const { page } = mondo
+    await mondo.setOpenDialogPath(fixtureDir)
+    await page.evaluate(() => {
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
+    })
+    await page.keyboard.press('Control+o')
+    await page.waitForSelector('[data-video-workspace]', { timeout: 20000 })
+    await page.waitForSelector('[data-video-preview-canvas]', { timeout: 20000 })
+    await page.waitForFunction(
+      () => /图层 6\/6/.test(document.querySelector('[data-video-preview-status]')?.textContent ?? ''),
+      undefined,
+      { timeout: 30000 },
+    )
+    await page.waitForTimeout(600)
+
+    // 播放期间采样 60 帧 rAF 间隔（覆盖时钟推进 + Canvas2D 同源重绘）
+    await page.locator('[data-video-play]').click({ noWaitAfter: true })
+    const frameStats = await page.evaluate(async () => {
+      const gaps = []
+      await new Promise((resolve) => {
+        let frames = 0
+        let last = performance.now()
+        const step = (now) => {
+          gaps.push(now - last)
+          last = now
+          frames += 1
+          if (frames < 60) requestAnimationFrame(step)
+          else resolve(null)
+        }
+        requestAnimationFrame(step)
+      })
+      const sorted = [...gaps].sort((a, b) => a - b)
+      const avg = gaps.reduce((sum, value) => sum + value, 0) / Math.max(1, gaps.length)
+      const p95 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))] ?? 0
+      return {
+        frames: gaps.length,
+        avgFrameMs: Number(avg.toFixed(2)),
+        p95FrameMs: Number(p95.toFixed(2)),
+        maxFrameMs: Number(Math.max(...gaps).toFixed(2)),
+        longFrames50: gaps.filter((gap) => gap > 50).length,
+        avgFps: Number((1000 / avg).toFixed(1)),
+      }
+    })
+    await page.locator('[data-video-play]').click({ noWaitAfter: true })
+    await page.locator('[data-video-preview-home]').click()
+    await page.waitForFunction(
+      () => /图层 6\/6/.test(document.querySelector('[data-video-preview-status]')?.textContent ?? ''),
+      undefined,
+      { timeout: 10000 },
+    )
+    assert.ok(frameStats.frames >= 40, `too few frames: ${frameStats.frames}`)
+    assert.ok(
+      frameStats.avgFps > 3,
+      `visual preview avgFps out of budget: ${frameStats.avgFps} (${frameStats.avgFrameMs}ms)`,
+    )
+    assert.ok(
+      frameStats.maxFrameMs < 2500,
+      `visual preview maxFrameMs out of budget: ${frameStats.maxFrameMs}`,
+    )
+    const backend = await page.locator('[data-video-preview-status]').innerText()
+    assert.match(backend, /6\/6/)
+    console.log(
+      `MONDO_VISUAL_PERF ${JSON.stringify({
+        frameStats,
+        fixture: VISUAL_PERF_COUNTS,
+      })}`,
+    )
     assert.deepEqual(runtimeErrors(mondo), [])
   } finally {
     if (mondo) await mondo.close()

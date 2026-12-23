@@ -20,6 +20,7 @@ import {
 } from '../audio/Clip'
 import {
   computeMediaChecksum,
+  normalizeSourceMediaEntry,
   normalizeSourceMediaTable,
   parseWavMetadata,
 } from './mediaModel'
@@ -30,6 +31,21 @@ import {
   type MetronomeSoundId,
 } from '../audio/Metronome'
 import { normalizeTrackAutomation } from '../audio/automation'
+import { normalizeAudioClipRate } from '../audio/playback'
+import type { CanvasSettings, PersistedVisualTrack } from '../video/model'
+import {
+  groupVisualClipsIntoTracks,
+  normalizeCanvasSettings,
+  normalizePersistedVisualTracks,
+  normalizePrecomps,
+  unpackPersistedVisualTracks,
+  type VisualSequence,
+} from '../video/model'
+import {
+  normalizeTranscriptDocuments,
+  type TranscriptDocument,
+} from '../video/transcriptModel'
+import { normalizeColorLuts, type ColorLut3D } from '../video/colorGrading'
 
 // L8 schema v7：加拍号 / 调号 / 节拍器开关
 // M1 schema v8：加 masterGain / clip fade
@@ -37,7 +53,22 @@ import { normalizeTrackAutomation } from '../audio/automation'
 // 录音输入设备 schema v10：加 track inputDeviceId（可选；旧工程默认跟随系统默认输入设备）
 // R1-B schema v11：媒体提升为显式 SourceMedia（id/name/file/duration/sampleRate/channels/bitDepth/checksum），
 // clip 持久化仍只引用 mediaId；旧 v1–v10 media 元数据迁移补全。
-export const PROJECT_SCHEMA_VERSION = 11
+// R2-A schema v12：独立视觉域 canvas/visualTracks（持久化嵌套 clips）/Project.visualClips（运行时扁平）；
+// SourceMedia 增加 kind/video/image/storage/origin；旧音频/MIDI tracks/clips 结构不变。
+// R2-B schema v13：视觉片段可选扩展字段（非等比缩放/混合模式/滤镜/转场/蒙版/色度键/关键帧/变速/ducking）。
+// R2-C schema v14：文本/字幕轨与文本片段样式（VisualTrack kind subtitle / VisualClip kind text + text 数据）。
+export const PROJECT_SCHEMA_VERSION = 14
+
+function normalizeBeatMarkers(raw: unknown): number[] {
+  if (!Array.isArray(raw)) return []
+  const out: number[] = []
+  for (const item of raw) {
+    if (typeof item !== 'number' || !Number.isFinite(item) || item < 0) continue
+    const rounded = Math.round(item * 1000) / 1000
+    if (out.length === 0 || Math.abs(out[out.length - 1]! - rounded) > 1e-6) out.push(rounded)
+  }
+  return out.sort((a, b) => a - b)
+}
 
 function normalizePersistedInputDeviceId(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined
@@ -55,7 +86,7 @@ export interface PersistedInstrument {
 export interface PersistedUi {
   trackHeight?: 'S' | 'M' | 'L'
   /** L7 */
-  view?: 'arrange' | 'detail' | 'score' | 'performance' | 'mixer'
+  view?: 'arrange' | 'detail' | 'score' | 'performance' | 'mixer' | 'video'
   reverbBusEnabled?: boolean
   reverbBusLevel?: number
 }
@@ -92,6 +123,11 @@ export interface PersistedClip {
   /** M1 v8 */
   fadeIn?: number
   fadeOut?: number
+  /** R2-B v13：提取/映射音频播放速率与倒放（可选） */
+  playbackRate?: number
+  reverse?: boolean
+  /** R2-B：变速保持音调（基础 WSOLA） */
+  preservePitch?: boolean
 }
 
 export interface PersistedMidiClip {
@@ -139,6 +175,23 @@ export interface PersistedGroup {
   color?: string
 }
 
+export interface PersistedVisualSequence {
+  id: string
+  name: string
+  canvas?: CanvasSettings
+  visualTracks?: PersistedVisualTrack[]
+  /** R2-F/G：序列独立音频/MIDI 轨与片段（可选；旧序列缺省为空） */
+  audioTracks?: PersistedTrack[]
+  midiClips?: { trackId: string; clip: PersistedMidiClip }[]
+}
+
+export interface PersistedPrecomp {
+  id: string
+  name: string
+  canvas?: CanvasSettings
+  visualTracks?: PersistedVisualTrack[]
+}
+
 export interface PersistedProject {
   version: number
   name: string
@@ -168,6 +221,22 @@ export interface PersistedProject {
   /** 创作工作流：种子卡与和弦轨（可选，向后兼容） */
   seeds?: SeedCard[]
   chords?: ChordEvent[]
+  // v12 新增：独立视觉域（旧 v1–v11 缺省迁移为默认画布 / 空视觉轨）
+  canvas?: CanvasSettings
+  /** 持久化形状：视觉片段嵌套在各自轨道的 clips 内（运行时扁平化为 Project.visualClips） */
+  visualTracks?: PersistedVisualTrack[]
+  /** R2-B v13：手动/基础节拍标记（工程时间线秒，升序） */
+  beatMarkers?: number[]
+  /** R2-C v14：ASR 转写文档（可选；接受识别结果时写入） */
+  transcripts?: TranscriptDocument[]
+  /** R2-D：工程级 3D LUT 库（可选） */
+  colorLuts?: ColorLut3D[]
+  /** R2-D：复合片段/预合成（可选；旧工程缺省为空） */
+  precomps?: PersistedPrecomp[]
+  /** R2-D：多视觉序列（可选；当前活动序列仍在 canvas/visualTracks） */
+  visualSequences?: PersistedVisualSequence[]
+  activeSequenceId?: string
+  activeSequenceName?: string
 }
 
 export interface MediaBufferEntry {
@@ -219,6 +288,10 @@ export function toPersisted(
   },
 ): PersistedProject {
   const mediaOut: Record<string, PersistedMedia> = {}
+  const persistedVisualTracks = groupVisualClipsIntoTracks(
+    project.visualTracks ?? [],
+    project.visualClips ?? [],
+  )
   let maxEnd = 0
   for (const id of Object.keys(mediaEntries)) {
     const entry = mediaEntries[id]
@@ -242,7 +315,13 @@ export function toPersisted(
     const checksum =
       entry.checksum ??
       (entry.buffer.byteLength > 0 ? computeMediaChecksum(entry.buffer) : undefined)
+    const meta = normalizeSourceMediaEntry(
+      { ...(project.media?.[mediaId] ?? {}), id: mediaId },
+      mediaId,
+      project.sampleRate,
+    )
     mediaOut[mediaId] = {
+      ...meta,
       id: mediaId,
       file: `media/${mediaId}.wav`,
       name: entry.name || mediaId,
@@ -250,10 +329,16 @@ export function toPersisted(
       sampleRate,
       channels,
       bitDepth,
+      kind: 'audio',
+      checksumAlgo: 'fnv1a32x2',
       ...(checksum ? { checksum } : {}),
     }
   }
   for (const clip of project.clips) {
+    const end = clip.startTime + clip.duration
+    if (end > maxEnd) maxEnd = end
+  }
+  for (const clip of project.visualClips ?? []) {
     const end = clip.startTime + clip.duration
     if (end > maxEnd) maxEnd = end
   }
@@ -320,6 +405,13 @@ export function toPersisted(
         locked: c.locked,
         fadeIn: c.fadeIn,
         fadeOut: c.fadeOut,
+        ...(typeof c.playbackRate === 'number' &&
+        Number.isFinite(c.playbackRate) &&
+        Math.abs(normalizeAudioClipRate(c.playbackRate) - 1) > 1e-6
+          ? { playbackRate: normalizeAudioClipRate(c.playbackRate) }
+          : {}),
+        ...(c.reverse === true ? { reverse: true } : {}),
+        ...(c.preservePitch === true ? { preservePitch: true } : {}),
       })),
     }
   })
@@ -350,16 +442,11 @@ export function toPersisted(
   for (const [runtimeId, media] of Object.entries(project.media ?? {})) {
     const persistedId = opts?.mediaIdMap?.[runtimeId] ?? runtimeId
     if (mediaOut[persistedId]) continue
-    mediaOut[persistedId] = {
-      id: persistedId,
-      file: media.file || `media/${persistedId}.wav`,
-      name: media.name || persistedId,
-      duration: media.duration,
-      sampleRate: media.sampleRate,
-      channels: media.channels,
-      ...(media.bitDepth ? { bitDepth: media.bitDepth } : {}),
-      ...(media.checksum ? { checksum: media.checksum } : {}),
-    }
+    mediaOut[persistedId] = normalizeSourceMediaEntry(
+      { ...media, id: persistedId },
+      persistedId,
+      project.sampleRate,
+    )
   }
   const referencedPersistedMedia = new Set<string>()
   for (const track of persistedTracks) {
@@ -368,6 +455,29 @@ export function toPersisted(
     }
     const samplerId = track.sampler?.sampleMediaId
     if (samplerId) referencedPersistedMedia.add(samplerId)
+  }
+  for (const track of persistedVisualTracks) {
+    for (const clip of track.clips) {
+      if (clip.mediaId) referencedPersistedMedia.add(clip.mediaId)
+    }
+  }
+  for (const precomp of project.precomps ?? []) {
+    for (const clip of precomp.clips ?? []) {
+      if (clip.mediaId) referencedPersistedMedia.add(clip.mediaId)
+    }
+  }
+  for (const sequence of project.visualSequences ?? []) {
+    for (const clip of sequence.clips ?? []) {
+      if (clip.mediaId) referencedPersistedMedia.add(clip.mediaId)
+    }
+    for (const track of sequence.audioTracks ?? []) {
+      if (track.sampler?.sampleMediaId) referencedPersistedMedia.add(track.sampler.sampleMediaId)
+    }
+    for (const clip of sequence.audioClips ?? []) {
+      if (isAudioClip(clip) && clip.filePath) {
+        referencedPersistedMedia.add(opts?.mediaIdMap?.[clip.filePath] ?? clip.filePath)
+      }
+    }
   }
   for (const id of Object.keys(mediaOut)) {
     if (!referencedPersistedMedia.has(id)) delete mediaOut[id]
@@ -395,13 +505,156 @@ export function toPersisted(
     masterGain: project.masterGain,
     seeds: project.seeds ?? [],
     chords: project.chords ?? [],
+    canvas: normalizeCanvasSettings(project.canvas),
+    visualTracks: persistedVisualTracks,
+    ...(normalizeBeatMarkers(project.beatMarkers).length > 0
+      ? { beatMarkers: normalizeBeatMarkers(project.beatMarkers) }
+      : {}),
+    ...(normalizeTranscriptDocuments(project.transcripts).length > 0
+      ? { transcripts: normalizeTranscriptDocuments(project.transcripts) }
+      : {}),
+    ...(normalizeColorLuts(project.colorLuts).length > 0
+      ? { colorLuts: normalizeColorLuts(project.colorLuts) }
+      : {}),
+    ...(project.precomps && project.precomps.length > 0
+      ? {
+          precomps: project.precomps.slice(0, 32).map((precomp) => ({
+            id: precomp.id,
+            name: precomp.name,
+            canvas: normalizeCanvasSettings(precomp.canvas),
+            visualTracks: groupVisualClipsIntoTracks(precomp.tracks, precomp.clips),
+          })),
+        }
+      : {}),
+    ...(project.visualSequences && project.visualSequences.length > 0
+      ? {
+          visualSequences: project.visualSequences.slice(0, 8).map((sequence) => {
+            const seqProject: Project = {
+              ...project,
+              canvas: normalizeCanvasSettings(sequence.canvas),
+              tracks: sequence.audioTracks ?? [],
+              clips: sequence.audioClips ?? [],
+              visualTracks: sequence.tracks ?? [],
+              visualClips: sequence.clips ?? [],
+              visualSequences: undefined,
+              activeSequenceId: undefined,
+              activeSequenceName: undefined,
+            }
+            const inner = toPersisted(seqProject, {}, { mediaIdMap: opts?.mediaIdMap })
+            return {
+              id: sequence.id,
+              name: sequence.name,
+              canvas: normalizeCanvasSettings(sequence.canvas),
+              visualTracks: groupVisualClipsIntoTracks(sequence.tracks, sequence.clips),
+              ...(inner.tracks.length > 0 ? { audioTracks: inner.tracks } : {}),
+              ...(inner.midiClips.length > 0 ? { midiClips: inner.midiClips } : {}),
+            }
+          }),
+        }
+      : {}),
+    ...(project.activeSequenceId ? { activeSequenceId: project.activeSequenceId } : {}),
+    ...(project.activeSequenceName ? { activeSequenceName: project.activeSequenceName } : {}),
   }
+}
+
+function normalizePersistedVisualSequences(raw: unknown): PersistedVisualSequence[] {
+  if (!Array.isArray(raw)) return []
+  const out: PersistedVisualSequence[] = []
+  const seen = new Set<string>()
+  raw.forEach((item, index) => {
+    if (out.length >= 8) return
+    const record = item && typeof item === 'object' ? (item as Record<string, unknown>) : {}
+    let id = typeof record.id === 'string' && record.id.trim() ? record.id.trim() : `seq_${index + 1}`
+    let suffix = 2
+    while (seen.has(id)) {
+      id = `${id}_${suffix}`
+      suffix += 1
+    }
+    seen.add(id)
+    const name =
+      typeof record.name === 'string' && record.name.trim() ? record.name.trim() : `序列 ${index + 2}`
+    out.push({
+      id,
+      name,
+      canvas: normalizeCanvasSettings(record.canvas),
+      visualTracks: normalizePersistedVisualTracks(record.visualTracks),
+      ...(Array.isArray(record.audioTracks)
+        ? { audioTracks: record.audioTracks as PersistedTrack[] }
+        : {}),
+      ...(Array.isArray(record.midiClips)
+        ? { midiClips: record.midiClips as { trackId: string; clip: PersistedMidiClip }[] }
+        : {}),
+    })
+  })
+  return out
+}
+
+function persistedVisualSequencesToRuntime(
+  raw: readonly PersistedVisualSequence[] | undefined,
+  base: PersistedProject,
+  mediaBuffers: Record<string, AudioBuffer>,
+): VisualSequence[] {
+  if (!raw || raw.length === 0) return []
+  return raw.slice(0, 8).map((sequence) => {
+    const synthetic: PersistedProject = {
+      ...base,
+      canvas: normalizeCanvasSettings(sequence.canvas),
+      visualTracks: sequence.visualTracks,
+      tracks: sequence.audioTracks ?? [],
+      midiClips: sequence.midiClips ?? [],
+      visualSequences: undefined,
+      precomps: undefined,
+      activeSequenceId: undefined,
+      activeSequenceName: undefined,
+    }
+    const loaded = fromPersisted(synthetic, mediaBuffers).project
+    return {
+      id: sequence.id,
+      name: sequence.name,
+      canvas: normalizeCanvasSettings(sequence.canvas),
+      tracks: loaded.visualTracks,
+      clips: loaded.visualClips,
+      audioTracks: loaded.tracks,
+      audioClips: loaded.clips,
+    }
+  })
+}
+
+function normalizePersistedPrecomps(raw: unknown): PersistedPrecomp[] {
+  if (!Array.isArray(raw)) return []
+  const out: PersistedPrecomp[] = []
+  const seen = new Set<string>()
+  raw.forEach((item, index) => {
+    if (out.length >= 32) return
+    const record = item && typeof item === 'object' ? (item as Record<string, unknown>) : {}
+    let id = typeof record.id === 'string' && record.id.trim() ? record.id.trim() : `precomp_${index + 1}`
+    let suffix = 2
+    while (seen.has(id)) {
+      id = `${id}_${suffix}`
+      suffix += 1
+    }
+    seen.add(id)
+    const name =
+      typeof record.name === 'string' && record.name.trim() ? record.name.trim() : `复合片段 ${index + 1}`
+    const rawTracks = Array.isArray(record.visualTracks)
+      ? record.visualTracks
+      : Array.isArray(record.tracks)
+        ? record.tracks
+        : []
+    out.push({
+      id,
+      name,
+      canvas: normalizeCanvasSettings(record.canvas),
+      visualTracks: normalizePersistedVisualTracks(rawTracks),
+    })
+  })
+  return out
 }
 
 export function fromPersisted(
   persisted: PersistedProject,
   mediaBuffers: Record<string, AudioBuffer>,
-): { project: Project; ui: { trackHeight: 'S' | 'M' | 'L'; view: 'arrange' | 'detail' | 'score' | 'performance' | 'mixer'; reverbBusEnabled: boolean; reverbBusLevel: number }; snapping: { enabled: boolean; grid: boolean; clipEdges: boolean; playhead: boolean; gridDivision: 'bar' | 'beat' | 'half' | 'sixteenth' }; favorites: string[] } {
+): { project: Project; ui: { trackHeight: 'S' | 'M' | 'L'; view: 'arrange' | 'detail' | 'score' | 'performance' | 'mixer' | 'video'; reverbBusEnabled: boolean; reverbBusLevel: number }; snapping: { enabled: boolean; grid: boolean; clipEdges: boolean; playhead: boolean; gridDivision: 'bar' | 'beat' | 'half' | 'sixteenth' }; favorites: string[] } {
   // v1 → v2 → v3 → v4 → v5 → v6 → v7 → v8 → v9 迁移
   const m1 = migrateV1ToV2(persisted)
   const m2 = migrateV2ToV3(m1)
@@ -412,9 +665,18 @@ export function fromPersisted(
   const m7 = migrateV7ToV8(m6)
   const m8 = migrateV8ToV9(m7)
   const m9 = migrateV10ToV11(migrateV9ToV10(m8))
+  const m10 = migrateV11ToV12(m9)
+  const m11 = migrateV12ToV13(m10)
+  const m12 = migrateV13ToV14(m11)
+  const visualState = unpackPersistedVisualTracks(m12.visualTracks)
+  const visualSequencesRuntime = persistedVisualSequencesToRuntime(
+    m12.visualSequences,
+    m12,
+    mediaBuffers,
+  )
   const tracks: AudioTrack[] = []
   const clips: AnyClip[] = []
-  for (const pt of m9.tracks) {
+  for (const pt of m12.tracks) {
     const instrument: InstrumentRef | undefined = pt.instrument
       ? {
           source: pt.instrument.source,
@@ -426,7 +688,7 @@ export function fromPersisted(
       ? {
           ...pt.sampler,
           sampleMediaId:
-            pt.sampler.sampleMediaId ?? findSamplerMediaId(pt.sampler, m9.media),
+            pt.sampler.sampleMediaId ?? findSamplerMediaId(pt.sampler, m12.media),
         }
       : undefined
     tracks.push({
@@ -467,11 +729,16 @@ export function fromPersisted(
         locked: pc.locked,
         fadeIn: pc.fadeIn,
         fadeOut: pc.fadeOut,
+        ...(typeof pc.playbackRate === 'number' && Number.isFinite(pc.playbackRate)
+          ? { playbackRate: normalizeAudioClipRate(pc.playbackRate) }
+          : {}),
+        ...(pc.reverse === true ? { reverse: true } : {}),
+        ...(pc.preservePitch === true ? { preservePitch: true } : {}),
       }
       clips.push(clip)
     }
   }
-  for (const { trackId, clip: mc } of m9.midiClips) {
+  for (const { trackId, clip: mc } of m12.midiClips) {
     clips.push({
       kind: 'midi',
       id: mc.id,
@@ -484,7 +751,7 @@ export function fromPersisted(
       locked: mc.locked,
     })
   }
-  const groups: ClipGroup[] = (m9.groups ?? []).map((g) => ({
+  const groups: ClipGroup[] = (m12.groups ?? []).map((g) => ({
     id: g.id,
     name: g.name,
     clipIds: g.clipIds,
@@ -492,44 +759,68 @@ export function fromPersisted(
   }))
   return {
     project: {
-      name: m9.name,
-      sampleRate: m9.sampleRate,
-      tempo: m9.tempo,
-      masterGain: m9.masterGain ?? 1,
-      timeSignature: m9.timeSignature ?? '4/4',
-      key: m9.key ?? { root: 'C', mode: 'major' },
-      metronomeEnabled: m9.metronomeEnabled ?? false,
-      metronomeMuted: m9.metronomeMuted ?? false,
+      name: m12.name,
+      sampleRate: m12.sampleRate,
+      tempo: m12.tempo,
+      masterGain: m12.masterGain ?? 1,
+      timeSignature: m12.timeSignature ?? '4/4',
+      key: m12.key ?? { root: 'C', mode: 'major' },
+      metronomeEnabled: m12.metronomeEnabled ?? false,
+      metronomeMuted: m12.metronomeMuted ?? false,
       metronomePattern: normalizeMetronomePattern(
-        m9.metronomePattern,
-        m9.timeSignature ?? '4/4',
+        m12.metronomePattern,
+        m12.timeSignature ?? '4/4',
       ),
-      metronomeSound: isMetronomeSoundId(m9.metronomeSound) ? m9.metronomeSound : 'beep',
+      metronomeSound: isMetronomeSoundId(m12.metronomeSound) ? m12.metronomeSound : 'beep',
       metronomeGain:
-        typeof m9.metronomeGain === 'number'
-          ? Math.max(0, Math.min(1.5, m9.metronomeGain))
+        typeof m12.metronomeGain === 'number'
+          ? Math.max(0, Math.min(1.5, m12.metronomeGain))
           : 0.6,
       tracks,
       clips,
-      media: { ...m9.media },
+      media: { ...m12.media },
+      canvas: normalizeCanvasSettings(m12.canvas),
+      visualTracks: visualState.tracks,
+      visualClips: visualState.clips,
       groups,
-      seeds: m9.seeds ?? [],
-      chords: m9.chords ?? [],
+      seeds: m12.seeds ?? [],
+      chords: m12.chords ?? [],
+      ...(normalizeBeatMarkers(m12.beatMarkers).length > 0
+        ? { beatMarkers: normalizeBeatMarkers(m12.beatMarkers) }
+        : {}),
+      ...(normalizeTranscriptDocuments(m12.transcripts).length > 0
+        ? { transcripts: normalizeTranscriptDocuments(m12.transcripts) }
+        : {}),
+      ...(normalizeColorLuts(m12.colorLuts).length > 0
+        ? { colorLuts: normalizeColorLuts(m12.colorLuts) }
+        : {}),
+      ...(normalizePrecomps(m12.precomps).length > 0
+        ? { precomps: normalizePrecomps(m12.precomps) }
+        : {}),
+      ...(visualSequencesRuntime.length > 0
+        ? { visualSequences: visualSequencesRuntime }
+        : {}),
+      ...(typeof m12.activeSequenceId === 'string' && m12.activeSequenceId.trim()
+        ? { activeSequenceId: m12.activeSequenceId.trim() }
+        : {}),
+      ...(typeof m12.activeSequenceName === 'string' && m12.activeSequenceName.trim()
+        ? { activeSequenceName: m12.activeSequenceName.trim() }
+        : {}),
     },
     ui: {
-      trackHeight: m9.ui?.trackHeight ?? 'M',
-      view: m9.ui?.view ?? 'arrange',
-      reverbBusEnabled: m9.ui?.reverbBusEnabled ?? true,
-      reverbBusLevel: m9.ui?.reverbBusLevel ?? 0.5,
+      trackHeight: m12.ui?.trackHeight ?? 'M',
+      view: m12.ui?.view ?? 'arrange',
+      reverbBusEnabled: m12.ui?.reverbBusEnabled ?? true,
+      reverbBusLevel: m12.ui?.reverbBusLevel ?? 0.5,
     },
     snapping: {
-      enabled: m9.snapping?.enabled ?? true,
-      grid: m9.snapping?.grid ?? true,
-      clipEdges: m9.snapping?.clipEdges ?? true,
-      playhead: m9.snapping?.playhead ?? false,
-      gridDivision: m9.snapping?.gridDivision ?? 'sixteenth',
+      enabled: m12.snapping?.enabled ?? true,
+      grid: m12.snapping?.grid ?? true,
+      clipEdges: m12.snapping?.clipEdges ?? true,
+      playhead: m12.snapping?.playhead ?? false,
+      gridDivision: m12.snapping?.gridDivision ?? 'sixteenth',
     },
-    favorites: m9.favorites ?? [],
+    favorites: m12.favorites ?? [],
   }
 }
 
@@ -643,6 +934,55 @@ function migrateV10ToV11(p: PersistedProject): PersistedProject {
         mediaId: typeof c.mediaId === 'string' ? c.mediaId : '',
       })),
     })),
+  }
+}
+
+// v11 → v12: SourceMedia 增加 kind/checksumAlgo（旧音频为 audio/fnv1a32x2）；新增默认 canvas 与空视觉轨；
+// 旧音频/MIDI tracks/clips 结构保持不变。v12 数据再次规范化以容错缺失字段。
+function migrateV11ToV12(p: PersistedProject): PersistedProject {
+  const sampleRate = typeof p.sampleRate === 'number' && p.sampleRate > 0 ? p.sampleRate : 48000
+  return {
+    ...p,
+    version: 12,
+    media: normalizeSourceMediaTable(p.media, sampleRate),
+    canvas: normalizeCanvasSettings(p.canvas),
+    visualTracks: normalizePersistedVisualTracks(p.visualTracks),
+  }
+}
+
+// v12 → v13: 视觉片段可选扩展字段规范化（缺省保持不写入以兼容 v12 数据）。
+function migrateV12ToV13(p: PersistedProject): PersistedProject {
+  const sampleRate = typeof p.sampleRate === 'number' && p.sampleRate > 0 ? p.sampleRate : 48000
+  const beatMarkers = normalizeBeatMarkers(p.beatMarkers)
+  return {
+    ...p,
+    version: 13,
+    media: normalizeSourceMediaTable(p.media, sampleRate),
+    canvas: normalizeCanvasSettings(p.canvas),
+    visualTracks: normalizePersistedVisualTracks(p.visualTracks),
+    ...(beatMarkers.length > 0 ? { beatMarkers } : {}),
+  }
+}
+
+// v13 → v14: 新增文本/字幕轨与文本片段数据（visualTracks/visualClips 规范化；旧 v13 无文本片段兼容）
+function migrateV13ToV14(p: PersistedProject): PersistedProject {
+  const sampleRate = typeof p.sampleRate === 'number' && p.sampleRate > 0 ? p.sampleRate : 48000
+  const beatMarkers = normalizeBeatMarkers(p.beatMarkers)
+  const transcripts = normalizeTranscriptDocuments(p.transcripts)
+  const colorLuts = normalizeColorLuts(p.colorLuts)
+  const precomps = normalizePersistedPrecomps(p.precomps)
+  const visualSequences = normalizePersistedVisualSequences(p.visualSequences)
+  return {
+    ...p,
+    version: 14,
+    media: normalizeSourceMediaTable(p.media, sampleRate),
+    canvas: normalizeCanvasSettings(p.canvas),
+    visualTracks: normalizePersistedVisualTracks(p.visualTracks),
+    ...(beatMarkers.length > 0 ? { beatMarkers } : {}),
+    ...(transcripts.length > 0 ? { transcripts } : {}),
+    ...(colorLuts.length > 0 ? { colorLuts } : {}),
+    ...(precomps.length > 0 ? { precomps } : {}),
+    ...(visualSequences.length > 0 ? { visualSequences } : {}),
   }
 }
 

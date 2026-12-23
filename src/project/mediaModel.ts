@@ -7,11 +7,22 @@ import {
   type AudioTrack,
   type SourceMedia,
 } from '../audio/Clip'
+import type {
+  ImageMediaInfo,
+  MediaChecksumAlgo,
+  MediaKind,
+  MediaOrigin,
+  MediaStorage,
+  VideoMediaInfo,
+  VisualClip,
+} from '../video/model'
 
 export interface MediaRefSummary {
   mediaId: string
   name: string
   clipIds: string[]
+  /** R2-A：缺失视觉媒体时为 video/image；旧音频条目保持 undefined 兼容 */
+  kind?: MediaKind
 }
 
 export interface WavMetadata {
@@ -108,6 +119,8 @@ export function createSourceMediaEntry(
     sampleRate: buffer.sampleRate,
     channels: buffer.numberOfChannels,
     bitDepth,
+    kind: 'audio',
+    checksumAlgo: 'fnv1a32x2',
     ...(checksum ? { checksum } : {}),
   }
 }
@@ -167,23 +180,185 @@ function positiveNumber(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined
 }
 
-/** 规范化任意历史/当前媒体条目为 v11 SourceMedia（保留可推导元数据）。 */
+function asObject(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' ? (value as Record<string, unknown>) : {}
+}
+
+function trimmedString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value.trim() : undefined
+}
+
+function normalizeChecksumAlgo(value: unknown, kind: MediaKind): MediaChecksumAlgo {
+  if (value === 'fnv1a32x2' || value === 'sha256') return value
+  return kind === 'audio' ? 'fnv1a32x2' : 'sha256'
+}
+
+function normalizeStorageFields(record: Record<string, unknown>): {
+  storage?: MediaStorage
+  linkedPath?: string
+} {
+  if (record.storage === 'linked') {
+    const linkedPath = trimmedString(record.linkedPath)
+    return { storage: 'linked', ...(linkedPath ? { linkedPath } : {}) }
+  }
+  if (record.storage === 'managed') return { storage: 'managed' }
+  return {}
+}
+
+const ORIGIN_KINDS: ReadonlyArray<MediaOrigin['kind']> = [
+  'imported',
+  'recorded',
+  'generated',
+  'extracted',
+]
+
+function normalizeOrigin(value: unknown): MediaOrigin | undefined {
+  const record = asObject(value)
+  const kind = record.kind
+  if (typeof kind !== 'string' || !ORIGIN_KINDS.includes(kind as MediaOrigin['kind'])) {
+    return undefined
+  }
+  const provider = trimmedString(record.provider)
+  const model = trimmedString(record.model)
+  const createdAtRaw = record.createdAt
+  const createdAt =
+    typeof createdAtRaw === 'number' && Number.isFinite(createdAtRaw) && createdAtRaw >= 0
+      ? createdAtRaw
+      : undefined
+  return {
+    kind: kind as MediaOrigin['kind'],
+    ...(provider ? { provider } : {}),
+    ...(model ? { model } : {}),
+    ...(createdAt !== undefined ? { createdAt } : {}),
+  }
+}
+
+function normalizeVideoMediaInfo(record: Record<string, unknown>): VideoMediaInfo {
+  const info = asObject(record.video)
+  const widthRaw = positiveNumber(info.width) ?? positiveNumber(record.width) ?? 0
+  const heightRaw = positiveNumber(info.height) ?? positiveNumber(record.height) ?? 0
+  const rotationRaw = Number(info.rotation)
+  const rotation =
+    rotationRaw === 0 || rotationRaw === 90 || rotationRaw === 180 || rotationRaw === 270
+      ? (rotationRaw as 0 | 90 | 180 | 270)
+      : undefined
+  const pixelAspectRatio = positiveNumber(info.pixelAspectRatio)
+  const frameRate = positiveNumber(info.frameRate)
+  const bitDepthRaw = positiveNumber(info.bitDepth)
+  const durationSec =
+    positiveNumber(info.durationSec) ?? positiveNumber(record.duration) ?? 0
+  const container = trimmedString(info.container)
+  const videoCodec = trimmedString(info.videoCodec)
+  const audioCodec = trimmedString(info.audioCodec)
+  const channels = positiveNumber(record.channels)
+  const hasAudio =
+    typeof info.hasAudio === 'boolean'
+      ? info.hasAudio
+      : Boolean(audioCodec) || (channels !== undefined && channels > 0)
+  const colorPrimaries = trimmedString(info.colorPrimaries)
+  const colorTransfer = trimmedString(info.colorTransfer)
+  const colorMatrix = trimmedString(info.colorMatrix)
+  return {
+    width: Math.round(widthRaw),
+    height: Math.round(heightRaw),
+    ...(rotation !== undefined ? { rotation } : {}),
+    ...(pixelAspectRatio !== undefined ? { pixelAspectRatio } : {}),
+    ...(frameRate !== undefined ? { frameRate } : {}),
+    ...(info.variableFrameRate === true ? { variableFrameRate: true } : {}),
+    ...(container ? { container } : {}),
+    ...(videoCodec ? { videoCodec } : {}),
+    ...(audioCodec ? { audioCodec } : {}),
+    hasAudio,
+    durationSec,
+    ...(bitDepthRaw !== undefined ? { bitDepth: Math.round(bitDepthRaw) } : {}),
+    ...(colorPrimaries ? { colorPrimaries } : {}),
+    ...(colorTransfer ? { colorTransfer } : {}),
+    ...(colorMatrix ? { colorMatrix } : {}),
+  }
+}
+
+function normalizeImageMediaInfo(record: Record<string, unknown>): ImageMediaInfo {
+  const info = asObject(record.image)
+  const widthRaw = positiveNumber(info.width) ?? positiveNumber(record.width) ?? 0
+  const heightRaw = positiveNumber(info.height) ?? positiveNumber(record.height) ?? 0
+  const format = trimmedString(info.format)
+  return {
+    width: Math.round(widthRaw),
+    height: Math.round(heightRaw),
+    ...(format ? { format } : {}),
+    ...(typeof info.hasAlpha === 'boolean' ? { hasAlpha: info.hasAlpha } : {}),
+  }
+}
+
+/**
+ * 规范化任意历史/当前媒体条目为 v12 SourceMedia（保留可推导元数据）。
+ * 旧 v1–v11 音频条目补 kind='audio' 与 checksumAlgo='fnv1a32x2'；视频/图片保持自身元数据。
+ */
 export function normalizeSourceMediaEntry(
   raw: unknown,
   key: string,
   fallbackSampleRate: number,
 ): SourceMedia {
-  const record = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}
-  const id = typeof record.id === 'string' && record.id.trim() ? record.id.trim() : key
-  const file =
-    typeof record.file === 'string' && record.file.trim()
-      ? record.file.trim()
-      : `media/${id}.wav`
+  const record = asObject(raw)
+  const id = trimmedString(record.id) ?? key
+  const rawKind = record.kind
+  const kind: MediaKind =
+    rawKind === 'audio' || rawKind === 'video' || rawKind === 'image'
+      ? rawKind
+      : record.video && typeof record.video === 'object'
+        ? 'video'
+        : record.image && typeof record.image === 'object'
+          ? 'image'
+          : 'audio'
+  const defaultFile = kind === 'audio' ? `media/${id}.wav` : `media/${id}`
+  const file = trimmedString(record.file) ?? defaultFile
   const fileName = file.split(/[\\/]/).pop() ?? file
-  const name =
-    typeof record.name === 'string' && record.name.trim()
-      ? record.name.trim()
-      : fileName || id
+  const name = trimmedString(record.name) ?? (fileName || id)
+  const checksum = trimmedString(record.checksum)
+  const checksumAlgo = normalizeChecksumAlgo(record.checksumAlgo, kind)
+  const storage = normalizeStorageFields(record)
+  const origin = normalizeOrigin(record.origin)
+
+  if (kind === 'image') {
+    return {
+      id,
+      name,
+      file,
+      kind,
+      duration: 0,
+      sampleRate: 0,
+      channels: 0,
+      ...(checksum ? { checksum } : {}),
+      checksumAlgo,
+      image: normalizeImageMediaInfo(record),
+      ...storage,
+      ...(origin ? { origin } : {}),
+    }
+  }
+
+  if (kind === 'video') {
+    const video = normalizeVideoMediaInfo(record)
+    const sampleRate = positiveNumber(record.sampleRate) ?? 0
+    const channelsRaw = positiveNumber(record.channels)
+    const bitDepthRaw = positiveNumber(record.bitDepth) ?? video.bitDepth
+    const duration = positiveNumber(record.duration) ?? video.durationSec ?? 0
+    return {
+      id,
+      name,
+      file,
+      kind,
+      duration,
+      sampleRate,
+      channels: channelsRaw !== undefined ? Math.round(channelsRaw) : 0,
+      ...(bitDepthRaw !== undefined ? { bitDepth: Math.round(bitDepthRaw) } : {}),
+      ...(checksum ? { checksum } : {}),
+      checksumAlgo,
+      video,
+      ...storage,
+      ...(origin ? { origin } : {}),
+    }
+  }
+
   const sampleRate =
     positiveNumber(record.sampleRate) ??
     (positiveNumber(fallbackSampleRate) ? fallbackSampleRate : 48000)
@@ -199,19 +374,19 @@ export function normalizeSourceMediaEntry(
       duration = Math.max(0, (legacyLength - 44) / (sampleRate * channels * 2))
     }
   }
-  const checksum =
-    typeof record.checksum === 'string' && record.checksum.trim()
-      ? record.checksum.trim()
-      : undefined
   return {
     id,
     name,
     file,
+    kind,
     duration,
     sampleRate,
     channels: Math.round(channels),
     bitDepth,
     ...(checksum ? { checksum } : {}),
+    checksumAlgo,
+    ...storage,
+    ...(origin ? { origin } : {}),
   }
 }
 
@@ -232,6 +407,7 @@ export function normalizeSourceMediaTable(
 export function collectReferencedMediaIds(
   clips: readonly AnyClip[],
   tracks: readonly AudioTrack[] = [],
+  visualClips: readonly VisualClip[] = [],
 ): Set<string> {
   const ids = new Set<string>()
   for (const clip of clips) {
@@ -241,6 +417,9 @@ export function collectReferencedMediaIds(
     const samplerId = track.sampler?.sampleMediaId ?? track.sampler?.sampleFile
     if (samplerId && samplerId.trim()) ids.add(samplerId.trim())
   }
+  for (const clip of visualClips) {
+    if (clip.mediaId.trim()) ids.add(clip.mediaId.trim())
+  }
   return ids
 }
 
@@ -248,9 +427,10 @@ export function collectUnreferencedSourceMedia(
   media: Record<string, SourceMedia> | undefined,
   clips: readonly AnyClip[],
   tracks: readonly AudioTrack[] = [],
+  visualClips: readonly VisualClip[] = [],
 ): SourceMedia[] {
   if (!media) return []
-  const referenced = collectReferencedMediaIds(clips, tracks)
+  const referenced = collectReferencedMediaIds(clips, tracks, visualClips)
   return Object.entries(media)
     .filter(([id]) => !referenced.has(id))
     .map(([, entry]) => entry)
@@ -261,9 +441,10 @@ export function pruneUnreferencedMedia(
   media: Record<string, SourceMedia> | undefined,
   clips: readonly AnyClip[],
   tracks: readonly AudioTrack[] = [],
+  visualClips: readonly VisualClip[] = [],
 ): Record<string, SourceMedia> {
   if (!media) return {}
-  const referenced = collectReferencedMediaIds(clips, tracks)
+  const referenced = collectReferencedMediaIds(clips, tracks, visualClips)
   const next: Record<string, SourceMedia> = {}
   for (const [id, entry] of Object.entries(media)) {
     if (referenced.has(id)) next[id] = entry
@@ -302,6 +483,34 @@ export function findMissingMediaRefs(
     (clip): clip is AudioClip => isAudioClip(clip) && !hasBuffer(clip),
   )
   return collectAudioMediaRefs(missing)
+}
+
+/** R2-A：找出视觉片段引用但媒体表缺失或运行时不可用的视觉媒体引用（按 mediaId 聚合） */
+export function findMissingVisualMediaRefs(
+  clips: readonly VisualClip[],
+  mediaTable: Record<string, SourceMedia> | undefined,
+  isRuntimeAvailable: (media: SourceMedia) => boolean,
+): MediaRefSummary[] {
+  const map = new Map<string, MediaRefSummary>()
+  for (const clip of clips) {
+    const mediaId = typeof clip.mediaId === 'string' ? clip.mediaId.trim() : ''
+    if (!mediaId) continue
+    const media = mediaTable?.[mediaId]
+    const available = !!media && (media.kind === 'video' || media.kind === 'image') && isRuntimeAvailable(media)
+    if (available) continue
+    const existing = map.get(mediaId)
+    if (existing) {
+      if (!existing.clipIds.includes(clip.id)) existing.clipIds.push(clip.id)
+    } else {
+      map.set(mediaId, {
+        mediaId,
+        name: media?.name || clip.name,
+        clipIds: [clip.id],
+        kind: clip.kind === 'image' ? 'image' : 'video',
+      })
+    }
+  }
+  return Array.from(map.values())
 }
 
 /**

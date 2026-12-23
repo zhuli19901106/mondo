@@ -485,7 +485,7 @@ test('golden WAV：MIDI 片段真实渲染为音频轨 → 单步撤销/重做 �
     const projectJson = join(env.project, 'project.json')
     await waitFor(() => jsonReady(projectJson), 15000, 'rendered project.json saved')
     const persisted = JSON.parse(readFileSync(projectJson, 'utf8'))
-    assert.equal(persisted.version, 11)
+    assert.equal(persisted.version, 14)
     const audioTrack = persisted.tracks.find((track) => track.kind === 'audio')
     assert.ok(audioTrack, 'rendered project should contain new audio track')
     const audioClip = audioTrack.clips[0]
@@ -1581,7 +1581,7 @@ test('golden WAV：采样器工程真实打开/编辑器换源与 Root note → 
       'saved sampler project',
     )
     const saved = JSON.parse(readFileSync(projectJsonPath, 'utf8'))
-    assert.equal(saved.version, 11)
+    assert.equal(saved.version, 14)
     const savedSampler = saved.tracks.find((t) => t.id === 't_sampler').sampler
     assert.equal(savedSampler.sampleName, 'Tone B 880')
     assert.equal(savedSampler.rootNote, 72)
@@ -1902,7 +1902,7 @@ test('golden WAV：真实 .sf2 载入/Program 切换/生成器 pan/attenuation/p
       'saved SF2 project',
     )
     const saved = JSON.parse(readFileSync(projectJsonPath, 'utf8'))
-    assert.equal(saved.version, 11)
+    assert.equal(saved.version, 14)
     const savedInstrument = saved.tracks.find((t) => t.id === 't_sf2').instrument
     assert.equal(savedInstrument.source, 'file:golden.sf2')
     assert.equal(savedInstrument.program, 2)
@@ -3752,16 +3752,13 @@ test('R1-B SourceMedia：schema v11 元数据/查重复用/撤销重做引用稳
     await mondo.setOpenDialogPath(env.project)
     const jsonPath = join(env.project, 'project.json')
     const saveProject = async (expectedClips) => {
-      await page.evaluate(() => {
-        if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
-      })
-      await page.keyboard.press('Control+s')
+      await paletteRun(page, 'file:save')
       await waitFor(
         () => {
           try {
             const p = JSON.parse(readFileSync(jsonPath, 'utf8'))
             const count = p.tracks.reduce((sum, t) => sum + t.clips.length, 0)
-            return p.version === 11 && count === expectedClips
+            return p.version === 14 && count === expectedClips
           } catch {
             return false
           }
@@ -3773,7 +3770,7 @@ test('R1-B SourceMedia：schema v11 元数据/查重复用/撤销重做引用稳
       return JSON.parse(readFileSync(jsonPath, 'utf8'))
     }
     const saved = await saveProject(2)
-    assert.equal(saved.version, 11)
+    assert.equal(saved.version, 14)
     const mediaIds = Object.keys(saved.media)
     assert.equal(mediaIds.length, 1, 'same content should reuse one SourceMedia entry')
     const mediaId = mediaIds[0]
@@ -3826,16 +3823,13 @@ test('R1-B SourceMedia：schema v11 元数据/查重复用/撤销重做引用稳
     await page.waitForFunction(() => document.querySelectorAll('.clip-block').length === 0, undefined, {
       timeout: 10000,
     })
-    await page.evaluate(() => {
-      if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
-    })
-    await page.keyboard.press('Control+s')
+    await paletteRun(page, 'file:save')
     await waitFor(
       () => {
         try {
           const p = JSON.parse(readFileSync(jsonPath, 'utf8'))
           const count = p.tracks.reduce((sum, t) => sum + t.clips.length, 0)
-          return p.version === 11 && count === 0 && Object.keys(p.media).length === 0
+          return p.version === 14 && count === 0 && Object.keys(p.media).length === 0
         } catch {
           return false
         }

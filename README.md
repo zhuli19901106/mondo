@@ -13,6 +13,11 @@
 |---|---|---|
 | L1-L8 | 早期 DAW 基础（音频 clip、多轨、持久化、PianoRoll、混音、乐器） | 历史完成，持续加固 |
 | **M1** | **手工可用：传输 / 录音 / 编辑 / 混音 / 工程 / 导出** | **进行中** |
+| **R2-A** | **传统视频剪辑底座：媒体库 / 视觉时间线 / WebGL2·Canvas2D 预览 / MP4 导出 / 保存恢复 / 视频→音频提取** | **自动验收通过（待人工体验/真实素材验收关闭）；含离线媒体服务、代理与 LRU 缓存、拖拽导入/滚轮平移、默认画布偏好、视频命令与帮助、GPLv3 全文随包** |
+| **R2-B** | **传统剪辑工具箱 + 视频→音频桥：滤镜/调色/混合/变速/曲线变速/倒放/定格/转场/蒙版/色度键/关键帧/ducking/响度/节拍/导出预设（schema v13）** | **自动验收通过（待人工体验统一验收）；含保持音调 WSOLA、速度曲线 SVG 编辑、关键帧复制粘贴/多选拖拽** |
+| **R2-C** | **文本/字幕 + 专用语音服务：字幕轨/样式/SRT·VTT/Canvas2D 同源渲染/动画/双语/关键词高亮/模板包/本地规则 CutPlan，独立语音服务（mock/OpenAI 兼容/腾讯云/阿里云百炼），ASR 校对接受、TTS 试听配音入轨（schema v14）** | **R2-C1–C5 自动验收通过；真实云 opt-in / 自动翻译 / 人工验收保持开放** |
+| **R2-D** | **专业传统画面与调色：完整调色/RGB曲线/三向色轮/HSL/3D LUT/调整层、蒙版关键帧/多蒙版/钢笔路径关键帧、转场预设、源入点滑移、调色工作区/示波器（含 RGB Parade/矢量）、效果预置包、多机位基础手动、复合片段/预合成、字幕包装（schema v14）** | **自动验收通过（149 文件/677 单测、57/57 真实 Electron E2E、安装版 smoke）；运动跟踪/稳定评估暂缓、人工验收开放** |
+| **传统增强 / R2-G 长素材·性能·发布加固** | **完整多序列（视觉+音频/MIDI 轨与片段独立切换/Bounce/持久化）、批量导出、本地模板包、本地字体资源库、本地字幕/转写搜索（含时间范围）、长素材阈值偏好/自动代理不放大、预览代理状态、长音频提取缓存清理、代理取消清理、工程性能诊断、Canvas2D 临时画布/复合片段画布池优化、视觉性能基线、`pnpm test:stress` 压力脚本、`pnpm verify:release`、安装版生命周期检查与发布说明** | **自动验收通过（149 文件/677 单测、57/57 真实 Electron E2E、stress 通过、安装生命周期检查通过）；R2-E +AI 助手与媒体生成未开工；真实 10 分钟+/4K 硬件矩阵与人工验收开放** |
 | M2+ | 音乐时间模型、引擎 v2、感知层、AI Patch 协议 | 规划中 |
 
 M1 的具体范围、验收脚本与设计取舍见：
@@ -51,6 +56,15 @@ M1 的具体范围、验收脚本与设计取舍见：
 - [音频轨输入设备执行记录：每轨独立选择真实输入设备与 deviceId（2026-12-20）](docs/discuss/20261220-音频轨输入设备-每轨选择执行记录.md)
 - [Mondo 产品设计总纲与下一轮大规划（2026-12-20）](docs/discuss/20261220-产品设计总纲与下一轮大规划.md)
 - [产品规划包（上下文包/需求/设计契约/决策/完整 Audition 菜单映射）](docs/specs/261220-product-master-plan/README.md)
+- [R2 传统音视频剪辑核心 + 专用媒体服务 +（+AI）助手总体规划（剪映/CapCut 调研 + 需求/技术设计/语音服务设计/研发计划）](docs/specs/261222-r2-ai-video-studio-master-plan/requirements.md)
+- [R2 第 1 大块：传统视频剪辑底座（R2-0 + R2-A 详细需求/技术设计/工作包拆分）](docs/specs/261223-r2-block1-video-foundation/requirements.md)
+- [R2 第 2 大块：传统剪辑工具箱 + 视频→音频桥（R2-B / schema v13 需求/设计/任务）](docs/specs/261223-r2-block2-editing-toolkit/requirements.md)
+- [R2 第 3 大块：文本/字幕 + 专用 ASR/TTS 服务（R2-C / schema v14 需求/设计/任务）](docs/specs/261223-r2-block3-subtitles-speech/requirements.md)
+- [R2 第 4 大块：专业传统画面/调色/高级剪辑（R2-D / schema v14 需求/设计/任务）](docs/specs/261223-r2-block4-pro-color-editing/requirements.md)
+- [R2 第 5 大块：传统补全 + 多序列/批量/模板/搜索 + R2-G 首切片（需求/设计/任务）](docs/specs/261223-r2-block5-traditional-advanced-r2g/requirements.md)
+- [发布说明 / 已知限制（0.1.0 传统音视频基线）](docs/RELEASE-NOTES.md)
+- [发布检查单（自动门禁/安装版/已知开放项）](docs/RELEASE-CHECKLIST.md)
+- [20261223 R2-0 可行性基准与 schema v12 冻结执行记录（含后续 B1-5/B1-6/B1-7/B1-8 实施）](docs/discuss/20261223-R2-0可行性基准与schema-v12冻结执行记录.md)
 - [R0-A 质量地基首切片执行记录（2026-12-21）](docs/discuss/20261221-R0-A质量地基首切片执行记录.md)
 - [R0-B 命令面板、快捷键冲突与弹窗基础执行记录（2026-12-21）](docs/discuss/20261221-R0-B命令面板与快捷键与弹窗基础执行记录.md)
 - [R0-C 统一事务基础与 schema 历史 fixture 迁移测试执行记录（2026-12-21）](docs/discuss/20261221-R0-C统一事务与schema历史fixture执行记录.md)
@@ -99,6 +113,7 @@ mondo/
 │   │   ├── transportMath.ts    # 循环 / 节拍器纯函数
 │   │   └── __tests__/          # Vitest 单测
 │   ├── project/                # 工程 schema / 迁移
+│   ├── video/                  # 视觉时间线纯函数、求值/合成/预览时钟、导出计划/帧/音频、预览音频
 │   ├── state/                  # Zustand store
 │   ├── components/ views/      # UI
 │   └── commands/               # 命令 / 快捷键
@@ -114,9 +129,17 @@ mondo/
 pnpm install
 pnpm dev         # Electron + Vite HMR
 pnpm build       # 生产构建到 out/
+pnpm build:installer:stage  # 编译并暂存运行时，执行源码守卫
+pnpm build:installer        # 生成 Windows NSIS 安装包，输出 release/Mondo-Setup-<version>.exe
 pnpm typecheck   # 主进程 + 渲染进程类型检查
 pnpm test        # Vitest 单测
 ```
+
+### Windows 安装包
+
+- 参考 `trade-game` 的 electron-builder + NSIS 流程：`scripts/build-installer.cjs` 编译 `out/main`、`out/preload`、`out/renderer`，只把编译后的运行时和最小 `package.json` 放进 `app.asar`；`lamejs` 作为运行时资源放到 `resources/lamejs/`，应用图标放到 `resources/icon.png`。R2-A 起同时打包 FFmpeg/ffprobe 侧车二进制到 `resources/media-tools/win32-x64/` 并附带 `LICENSE-NOTICE.txt`（GPLv3 构建说明与替换方式）；也可通过 `MONDO_FFMPEG_PATH`/`MONDO_FFPROBE_PATH` 覆盖外部工具链。
+- 产物：`release/Mondo-Setup-<version>.exe`（x64，未签名）与 `release/win-unpacked/`；详细验证见 [打包执行记录](docs/discuss/20261222-打包Windows-NSIS安装包执行记录.md)。
+- 安装向导支持选择目录、桌面/开始菜单快捷方式；卸载不删除应用数据（`~/.mondo` 与 Electron `userData`）。当前不配置代码签名和在线自动更新；首次构建可设置 `ELECTRON_MIRROR` / `ELECTRON_BUILDER_BINARIES_MIRROR` 覆盖默认镜像。
 
 ## M1 已落地的关键修复
 

@@ -13,10 +13,10 @@
 ## A. 自动回归基线（每次提交/里程碑必须通过）
 
 - [x] A1 `pnpm typecheck`：主进程 + 渲染进程类型检查通过。
-- [x] A2 `pnpm test`：Vitest 全量通过（当前 114 文件 / 504 项；含 schema v1–v11 历史 fixture 迁移矩阵、TransactionService 5 项、transactionExport 2 项、transactionLogPersistence 2 项、toolPreview 2 项、assistantToolPreview 3 项、AssistantToolPreviewCard 1 项、toolCatalog 3 项、runtimeRegistry 4 项、effectRegistry 8 项、processChain 5 项、processTemplateStore 5 项、processScope 2 项、mediaModel 7 项、recoveryOptions 1 项、exportScope 5 项、wavEncoder 2 项、HelpDialogs 4 项、guideCatalog 2 项、arrangeScrollStore 2 项、clip 4 项、deviceManager 4 项、effects 15 项、effectPresets 3 项、effectPresetStore 4 项、effectBatch 3 项、sampler 3 项、liveInstrumentRuntime 15 项、soundFontLoader 9 项、soundFontModulators 3 项、sf2Envelope 2 项、timeTransform 4 项、batchProcess 3 项、recorder 3 项、recordingPreview 4 项、errorLog 2 项、userStore 11 项、qualityContract 3 项、modalEscapeContract 3 项、projectTransaction 5 项、toolsTransaction 2 项、repeatLast 3 项、TransactionHistoryDialog 2 项、notificationStore 4 项、NotificationHost 1 项、confirmStore 2 项、ConfirmDialog 2 项、ErrorBoundary 3 项、contextCommands 2 项；新增测试需同步更新此数字或改由 CI 读取）。
-- [x] A2b `pnpm test:coverage`：Vitest V8 覆盖率通过全局阈值 40/70/50/40（仅统计 `src` + `electron` 产品源码，排除测试与产物；当前 46.79% / 77.64% / 62.73% / 46.79%）。
-- [x] A3 `pnpm test:e2e`：生产构建真实 Electron E2E 35 项通过（9 项 smoke + 25 项 golden WAV + 1 项性能基线；`pnpm test:perf` 可单独运行性能基线）：
-  - E2E-1 启动：10 个顶层菜单、效果菜单包含“开关混响总线”入口、菜单点击后悬停自动切换/离开关闭、视图菜单切换项来自 CommandSummary 且禁用原因 tooltip 正确、首选项打开关闭（R0-AK/AL/AM/AN 音频硬件页：设备/引擎诊断块、440Hz 测试音后采样率 48000Hz、刷新、左右声道测试消息、运行自检列表含 media-devices/clock/engine 48000Hz/自检完成消息、默认输入回环选择后重开首选项仍持久化、不可用已保存输出回显“已保存设备（不可用）”、禁用回环输入→重开仍禁用→重新启用）、工程设置弹窗 Esc 关闭、帮助 > 快捷键来自 CapabilityRegistry（`edit:commandPalette` 行与 `Ctrl+Shift+P`、总数、搜索收敛到 1 行、Esc 关闭）、帮助 > 文档统一能力目录（`clip:renderMidiToAudio` 与 `ai:render_midi_to_audio` 行、AI 行“需预览”+手动路径、搜索 `renderMidiToAudio` 命中 2 行、Esc 关闭）；R0-BE 帮助指南 5 卡/`guide/quick-start` 锚点/`#guide/effects` 含“噪声门”→ 点击 effects 指南筛选 → 搜索框值 `效果` 且出现 effects 分组；R0-BK 硬件页 `data-hw-clock-source` 含 Web Audio、`data-hw-calibrate-latency` 生成含“合计/非声学往返测量”的 `data-hw-latency-calibration`、延迟模式 interactive→playback 后 `data-hw-latency-mode-current` 含“播放”、声道映射 auto→swap 保存，重开首选项两项偏好持久化。
+- [x] A2 `pnpm test`：Vitest 全量通过（当前 **143 文件 / 659 项**；含 schema v1–v14 历史 fixture 迁移矩阵与 v14 文本/字幕/转写文档往返、R2-C `r2cSubtitles` 8 项、`speechWorkflow` 2 项、`speechService` 4 项（mock/OpenAI 兼容/腾讯 TC3/阿里 DashScope 本地 HTTP 合同、密钥脱敏与降级）、R2-B 既有单测、schema/媒体/视觉/音频/事务/助手/AI 工具/质量合同等；新增测试需同步更新此数字或改由 CI 读取）。
+- [x] A2b `pnpm test:coverage`：Vitest V8 覆盖率通过全局阈值 40/70/50/40（仅统计 `src` + `electron` 产品源码，排除测试与产物；当前 Statements **49.14%** / Branches **75.24%** / Functions **69.61%** / Lines **49.14%**）。
+- [x] A3 `pnpm test:e2e`：生产构建真实 Electron E2E **50 项通过（279.4s）**（9 项 smoke + 25 项 golden WAV + 1 项性能基线 + 1 项媒体服务 + 14 项视频，含 R2-C1 字幕核心与 R2-C2/C3/C4 语音服务全链路；`pnpm test:perf` 可单独运行性能基线）：
+  - E2E-1 启动：10 个顶层菜单、效果菜单包含“开关混响总线”入口、菜单点击后悬停自动切换/离开关闭、视图菜单切换项来自 CommandSummary 且禁用原因 tooltip 正确、首选项打开关闭（R0-AK/AL/AM/AN 音频硬件页：设备/引擎诊断块、440Hz 测试音后采样率 48000Hz、刷新、左右声道测试消息、运行自检列表含 media-devices/clock/engine 48000Hz/自检完成消息、默认输入回环选择后重开首选项仍持久化、不可用已保存输出回显“已保存设备（不可用）”、禁用回环输入→重开仍禁用→重新启用）、工程设置弹窗 Esc 关闭、帮助 > 快捷键来自 CapabilityRegistry（`edit:commandPalette` 行与 `Ctrl+Shift+P`、总数、搜索收敛到 1 行、Esc 关闭）、帮助 > 文档统一能力目录（`clip:renderMidiToAudio` 与 `ai:render_midi_to_audio` 行、AI 行“需预览”+手动路径、搜索 `renderMidiToAudio` 命中 2 行、Esc 关闭）；R0-BE 帮助指南 6 卡/`guide/quick-start` 锚点/`guide/video-editing` 视频指南/`#guide/effects` 含“噪声门”→ 点击 effects 指南筛选 → 搜索框值 `效果` 且出现 effects 分组；R0-BK 硬件页 `data-hw-clock-source` 含 Web Audio、`data-hw-calibrate-latency` 生成含“合计/非声学往返测量”的 `data-hw-latency-calibration`、延迟模式 interactive→playback 后 `data-hw-latency-mode-current` 含“播放”、声道映射 auto→swap 保存，重开首选项两项偏好持久化。
   - E2E-2 多轨交互：空白右键新增音频/MIDI 轨（CommandSummary 命令项）、轨道头自适应、音量/声像弹层、BPM 清空校验回退；右键音频轨道头菜单显示 `multitrack:duplicateTrack`/`multitrack:delete` 命令项与描述 tooltip，点击“复制轨道”真实新增第 2 条音频轨；R0-BC 首条音频轨 FX 添加增益 → “复制到全部轨道” → 点击第 2 条音频轨轨名（selected）显示“增益”卡 → Ctrl+Z 单次撤销卡片归 0 → Ctrl+Y 恢复 1；R0-BF 第二音频轨“全部旁路”→ 卡片 `.off` 且按钮变“全部启用”→ 再点恢复 → “清空效果”出现 ConfirmDialog 含“清空当前轨道效果”→ 确认后卡片归 0 → Ctrl+Z 单步恢复 1 → 关闭效果器架。
   - E2E-3 命令面板：`Ctrl+Shift+P` 打开/自动聚焦、搜索 `Redo` 显示禁用原因且 Enter 不执行、`repeatLast` 初始禁用原因与动态标签“重复 新增音频轨”并真实新增第二轨、搜索 `addAudio` 执行新增音频轨、Esc 关闭、首选项弹窗 Esc 关闭。
   - E2E-4 工程设置事务：修改名称与速度确定生效、`Ctrl+Z` 一次同时恢复两者；操作记录审计视图显示 `manual/accepted` 条目与描述，点击“导出 JSON…”经真实保存对话框写出 `transaction-history.json`（schema/version/ISO 时间/来源/状态/diff 断言）并可 Esc 关闭；空工程导出触发非阻塞 warning toast（“当前工程为空”，原生 dialog 数为 0）并可关闭。
@@ -51,9 +51,33 @@
   - E2E-33 音频导出（R1-D）：导入 440Hz/1.0s WAV → `exportAudio` 对话框默认预览整个会话 3.00s/48000Hz/16-bit/目标文件名 → 切时间选区无选区显示“没有时间选区”且导出禁用 → 设 44100Hz/24-bit 导出并校验 WAV 头与 24-bit 峰值/3.0s → MP3 320kbps 导出校验 MP3 头 → 所选片段导出 1.0s/440Hz → 所选轨导出 3.0s/440Hz → 详情页拖拽 10%–90% 选区后按选区导出约 0.8s/440Hz，源 WAV 未改写。
   - E2E-34 分轨与 MIDI/MusicXML 导出（R1-D）：导入 440Hz/1.0s 与 880Hz/0.5s 两条音频轨并命名工程“导出测试” → 整曲分轨 WAV 输出 `导出测试_01_stem-440.wav`/`导出测试_02_stem-880.wav`（共用 3.0s 会话长度；分别 440Hz/880Hz、峰值可闻）→ 分轨 MP3 输出同名 `.mp3` 且通过 MP3 头校验 → 选第二片段所在轨导出 selectedTracks 为 2.50s/880Hz（排除第一轨）→ 导入 A4 MIDI 后导出 SMF（MThd/MTrk + 0x90/69 note-on）与 MusicXML（`score-partwise` + `<step>A</step>` + `<octave>4</octave>`）。
   - E2E-35 SourceMedia/schema v11（R1-B）：复制同内容 WAV 为 dup-a/dup-b 并先后导入 → 通知“复用已有媒体” → 保存断言 `project.json` version 11、media 仅 1 条（id/name/file/duration≈0.5/sampleRate=48000/channels=1/bitDepth=16/checksum 16hex）、两 clip 同 mediaId、磁盘仅 1 个 media WAV 且 440Hz/0.5s/16bit/单声道可解析 → 撤销到 1 clip 保存仍为同 mediaId → 重做到 2 clip 保存引用不变 → 清空片段保存后 `project.json` media 为空且磁盘旧文件保留 → 无 console/pageerror。
+  - E2E-36 R2-A 媒体服务（`media.e2e.mjs`）：真实对话框 `openVisualFiles` → preload IPC `importVisualMedia` 流式复制 staging/工程 media（sha256/进度/源文件只读）→ 同内容改名校验复用 → `mondo-media://media/<token>` `<video>` 加载/Range 206/缩略图 → 图片/链接导入 → 540p 代理（960×540 无音轨）→ 内嵌音频提取并转正受管音频 SourceMedia；无 console/pageerror。
+  - E2E-37 R2-A 视频工作区（`video.e2e.mjs`）：真实导入视频/图片 → 手动代理切换 → 预览 WebGL2/Canvas2D 像素 → 播放/暂停时间推进与内嵌音频 → 检查器 X/不透明度/翻转/重置 → 标尺 seek/分割/删除/撤销/缩放/多选/右键菜单 → 提取音频默认静音并切音频工作区；无 console/pageerror。
+  - E2E-38 R2-A 保存/另存/重开/缺失重链：保存 A/另存 B（A 原目录字节不变、B 复制媒体）→ 重开恢复 `video` 视图/参数 → 删除视频媒体后重开 warning+占位 → 重链替换→预览恢复→保存写回；移除图片媒体确认/Esc/撤销；无 console/pageerror。
+  - E2E-39 R2-A MP4 导出/取消：360p/30fps/CRF30 1.5s 视频 → 真实保存对话框 → MP4 ffprobe h264/yuv420p/640×360/45 帧/AAC 48k stereo/红色抽帧/440Hz；对已有目标文件导出→取消→旧目标 `OLD-CONTENT` 保持且无 `.tmp.mp4` 残留；无 console/pageerror。
+  - E2E-40 R2-A 提取后无双声：提取 880Hz 视频→默认静音原视频→切音频工作区删除独立 AudioClip→回视频导出无音频流/30 帧/蓝色抽帧；无 console/pageerror。
+  - E2E-41 R2-A 视频崩溃恢复：未保存视频导入并加时间线→恢复快照 schema v13→异常退出→同 userData 重启恢复→`video` 视图/staging 媒体预览红帧；无 console/pageerror。
+  - E2E-42 R2-A 交互/偏好：首选项默认画布 1280×720@25 → `file:new` 后视频工作区显示对应画布；导入视频/`video:addTrack`/媒体卡拖入轨道/`video:duplicateSelected` 后撤销/`video:deleteSelected` 后 `edit:undo`；最大缩放 `Shift+滚轮` 横向平移 `scrollLeft > 0`；无 console/pageerror。
+  - E2E-43 R2-A 提取音频入口/目标轨/进度取消控件：加入时间线两个视频片段 → 命令面板新增空音频轨 `音频 1` → 检查器目标音频轨下拉选择 `音频 1` → 提取时 MutationObserver 断言共享进度/取消控件可见、默认静音/链接、结果消息、切音频工作区出现 `音频 1` 与提取片段 → 返回视频工作区右键第二片段出现「提取音频」并执行（再次捕获进度/取消控件）→ 切音频工作区共 2 个非 MIDI 片段且出现新轨 `extract-context.mp4 音频`；无 console/pageerror。
+  - E2E-44 R2-B 视觉编辑：红图亮度滤镜走 WebGL2 基础调色 shader 且像素变暗→混合模式/关键帧增设、数值修改、SVG 曲线圆点拖拽、加第二点、删除→色度键抠红（切 Canvas2D）→椭圆蒙版→滤镜+蒙版导出 360p/30fps 1s MP4 并 ffprobe/抽帧断言中心红偏暗与角落近黑；无 console/pageerror。
+  - E2E-45 R2-B3/B4 音频桥增强：主视频速度 2×+倒放+速度曲线启用提取→检查器响度（RMS/峰值/近似 LUFS 非认证）→自动闪避应用→节拍点添加 + 本地节拍检测按钮反馈/时间线标线→保存 schema v13 断言视觉 speedCurve 2 点/linked audio `playbackRate=2/reverse=true`/轨道 volume 自动化/beatMarkers→导出对话框 `small360` 预设与响度提示；无 console/pageerror。
+  - E2E-46 R2-C1 字幕传统核心：导入红色图片与 SRT（2 条）→自动创建字幕轨/文本片段→预览 CPU Canvas2D 黄色字幕像素→编辑文本/应用字幕样式预设/字号→批量应用到全部字幕→添加手动文本片段→保存 v14 断言字幕轨/文本/样式→导出 SRT 与 VTT 检查时间戳和内容→导出 360p/30fps MP4（144 帧）抽帧断言黄色字幕像素；无 console/pageerror。
+  - E2E-47 R2-C2/C3/C4 语音服务：首选项独立语音页显示离线 mock 并测试连接成功→导入含 440Hz 音频的视频→ASR 选择来源/服务，发送范围/离线提示可见→识别预览可编辑文本/起止/删行→校对后接受写入字幕轨+转写文档→保存 v14 断言 transcripts/provider/字幕文本→undo/redo 验证单事务→从字幕检查器打开 TTS 预选文本→刷新音色列表→试听合成不写工程→接受生成音频轨/片段（保存断言 `origin.kind=generated`）→导出 360p/30fps MP4（45 帧）含 AAC 音轨且提取音频 RMS 非静音；无 console/pageerror。
+  - E2E-48 R2-D1 完整调色：导入红图→新增调整层（最上层轨道）→HSL 去饱和变灰→重置→导入 `.cube` 反转 LUT 预览变青→保存 v14 断言 `colorLuts`/adjustment/colorGrading.lutId→导出 360p/30fps 5s MP4（150 帧）抽帧中心像素一致；无 console/pageerror。
+  - E2E-49 R2-D2/D3 转场预设与源入点滑移：导入视频→拖右裁剪缩短片段→转场预设 zoom-in 断言类型/位置/时长→滑移源入点 0.4s 保持时间线起点→保存断言 transition/sourceIn→undo 两次恢复；无 console/pageerror。
+  - E2E-50 R2-C1/C5 字幕增强：导入红图与含填充词/长停顿/重复的 SRT→不存在的字体提示回退→关键词高亮绿色像素→动画预设/手动双语→样式模板包导出/改字号/导入恢复→取消烧录导出 MP4+SRT sidecar（sidecar 含双语、画面无字幕像素）→打开字幕校对工作区，本地规则生成候选/CutPlan 预览→接受单事务波纹删减→仅剩首条字幕且 undo 恢复；无 console/pageerror。
+  - E2E-51 R2-D 复合片段/预合成：导入红图→打包为复合片段（原片段移除）→嵌套预览红色→打开内部编辑器把内部图片不透明度改 0.5→预览变暗→保存 v14 断言 `precomps` 嵌套轨道/片段与 compound `precompId`→导出 360p/30fps 2s MP4（60 帧）中心像素与预览一致；无 console/pageerror。
+  - E2E-52 R2-D 批量导出：导入 1s 红图→批量导出对话框多选 `small360` + `fast720`→选择输出目录→顺序导出 2 文件→ffprobe 断言 640×360/30 帧与 1280×720/30 帧及文件名后缀；无 console/pageerror。
+  - E2E-53 R2-D 多序列/本地搜索/模板包/诊断：导入红图与 SRT→本地搜索命中并定位→字幕样式捕获/改字号/应用恢复→效果预设捕获（zoom-in）/导出本地模板包/删除/导入恢复/应用→多序列新建空白切换（时间线清空）→切回主序列恢复片段→工程诊断模态断言活动序列/片段数/Canvas2D 后端/原因/缓存统计→保存 v14 断言 `activeSequenceName` 与 `visualSequences`；无 console/pageerror。
+  - E2E-54 R2-D 高级传统：导入两个视频→多机位切点 0.5s 切机位 2 生成新视频轨并撤销→钢笔蒙版路径关键帧计数 + 追加组合蒙版 subtract；无 console/pageerror。
+  - E2E-55 R2-G 长素材与 4K：导入 125s/720p 长素材与 4K 视频→自动生成预览代理（720p）且长素材低分辨率不放大、预览代理标记/长素材提示消失；125s 内嵌音频提取为 48k stereo PCM WAV（>20MB）并验证缓存统计与按桶清理；代理生成取消无 `.tmp`/目标残留；无 console/pageerror。
+  - E2E-56 R2-G2 视觉合成性能：打开 schema v14 视觉性能夹具（5 轨/6 片段：蒙版/滤镜/字幕/调整层/复合片段）→ 进入视频工作区/预览→播放 60 帧 rAF 采样断言预算（avgFps > 5、maxFrameMs < 800）并输出 `MONDO_VISUAL_PERF`；无 console/pageerror。
+  - E2E-57 R2-F/G 完整多序列（视觉+音频/MIDI）：主序列导入 440Hz 音频→新建空白序列→导入 880Hz 音频并 Bounce 断言 880Hz→切回主序列恢复音频并 Bounce 断言 440Hz→保存 v14 断言活动 tracks 音频片段与后台序列 audioTracks/midiClips 及媒体保留；无 console/pageerror。
 - [x] A4 `pnpm build`：生产构建通过（允许既有 Bounce 动态导入警告）。
-- [x] A5 `pnpm audit:capabilities`：生成 `docs/audit/command-inventory.md` 与 `tests` 中 CMD 注册审计一致（174 命令 / 14 分类 / 29 AI 工具 / 0 未注册常量 / 运行期统一能力 `capabilityRuntime` 203 项 = 174 命令 + 29 AI 工具；AI 工具表含暴露/需预览/文档锚点/手动路径）。
+- [x] A5 `pnpm audit:capabilities`：生成 `docs/audit/command-inventory.md` 与 `tests` 中 CMD 注册审计一致（198 命令 / 15 分类 / 29 AI 工具 / 0 未注册常量 / 运行期统一能力 `capabilityRuntime` 227 项 = 198 命令 + 29 AI 工具；AI 工具表含暴露/需预览/文档锚点/手动路径）。
 - [x] A6 `qualityContract`（随 `pnpm test`）：`src`+`electron` 产品源码无空 catch / 空块注释 catch；无 `.catch(() => undefined/null/false/true/0/''/{})` 静默拒绝；扫描 >100 个按钮中图标按钮均有 `title`/`aria-label`/`aria-labelledby` 或 `data-command-id`。
+- [x] A7 Windows 安装包（2026-12-22；2026-12-23 R2-A/R2-B/R2-C 更新）：`pnpm build:installer:stage` 暂存守卫通过（app.asar 仅编译运行时条目，无源码/map；extraResources 含 `lamejs`、`media-tools` 二进制与 `LICENSE-NOTICE.txt`/`COPYING-GPL-3.0.txt`）；`pnpm build:installer` 产出最新 `release/Mondo-Setup-0.1.0.exe`（**118.1 MB / 123,831,097 bytes**，含 FFmpeg/ffprobe 侧车；R1 为 81.2 MB）；解包版与静默安装版均成功启动并完成主进程 MP3 编码与媒体工具链加载/视频工作区进入；R2-C 安装版 smoke 重新执行通过（输出 MP4 17,114 bytes，h264/640×360/30 帧/AAC 48k stereo）；静默卸载退出码 0 且隔离安装目录移除；详见 `docs/discuss/20261222-打包Windows-NSIS安装包执行记录.md` 与 R2-A/R2-B/R2-C 执行记录。未签名/无自动更新限制延续。
+- [x] A7 后续更新（2026-12-23）：最新 `release/Mondo-Setup-0.1.0.exe` **118.1 MB / 123,856,321 bytes**；`node scripts/check-installer-lifecycle.mjs` 通过（隔离安装→覆盖升级→安装版 smoke→静默卸载；安装目录移除、独立用户数据目录标记保留；`nsis.deleteAppDataOnUninstall=false`）；安装版 smoke 含诊断/多序列/批量导出。
 
 ## B. 启动、菜单、窗口与可发现性（人工为主）
 
@@ -155,6 +179,28 @@
 | J1 | 帮助菜单与快捷键/关于/日志 | 快捷键表可查看；关于显示版本/Electron/Node/构建；日志目录可打开；反馈信息可复制 | 人工 | [ ] 占位弹窗存在；反馈/日志流程待 R8.3 |
 | J2 | 帮助文档站点与应用内帮助 | F1/搜索/上下文帮助/命令锚点/示例工程教程/离线可用；命令↔帮助页覆盖测试 | 自动+人工 | [ ] 待 R8.1/R8.2 |
 | J3 | 验收与发布质量门 | `pnpm verify`（typecheck+unit+E2E+build）全绿；人工验收清单逐项记录证据；已知问题/版本说明发布 | 自动+人工 | [ ] R0-A 已建立 `pnpm verify` 与 E2E smoke；后续里程碑持续补 |
+
+## K. R2-A 传统视频剪辑底座（2026-12-23）
+
+| ID | 验收项 | 操作/预期 | 类型 | 状态/证据 |
+|---|---|---|---|---|
+| K1 | R2-A 自动回归 | `pnpm typecheck`、`pnpm test`（当前 149 文件/677 项）、`pnpm build`、`pnpm audit:capabilities`（198 命令/15 分类/227 运行期能力/0 未注册）、`pnpm test:coverage`（48.53/74.75/70.22/48.53）、真实 Electron E2E（video 19 + media 2 + perf 2 + smoke 9 + golden 25，总计 57 项）通过；可选 `pnpm test:stress` 通过 | 自动 | [x] R2-A 自动证据保留；后续传统切片新增后全量通过；R2-A 人工项（K2–K4）仍 pending，不因后续块开工关闭 |
+| K2 | 工作区布局与交互走查 | 在 1920×1080 与较小窗口检查视频工作区四面板、时间线缩略图/拖动裁剪、检查器、预览画布、首选项视频页不溢出/遮挡；鼠标/键盘符合现有习惯 | 人工 | [ ] 待真人走查；自动 E2E 已覆盖核心 DOM 可见性与操作 |
+| K3 | 真实手机/相机素材矩阵 | 真实 H.264/AAC 1080p 手机/相机 MP4 导入、预览、抽帧代理、裁剪、导出可播放；4K/长素材代理与限制说明 | 人工 | [ ] 待真实素材与设备记录；当前自动夹具为合成 MP4/PNG |
+| K4 | 新用户手动闭环 | 新用户无需教程完成导入视频/图片 → 时间线剪辑 → 基础画面调整 → 预览 → 提取音频/DAW → 导出 MP4；能从画面/命令面板/帮助找到入口 | 人工 | [ ] 待真实用户走查；入口/帮助视频指南/命令面板与确认焦点合同已自动覆盖 |
+| K5 | 安装版完整视频闭环 smoke | 在隔离安装目录用安装版真实完成工具链/许可校验→导入视频→加时间线→预览→导出→卸载 | 自动（+人工可选） | [x] `node scripts/smoke-installed.mjs <安装目录/Mondo.exe>` 通过：`source=resources`、`LICENSE-NOTICE.txt` 1706 + `COPYING-GPL-3.0.txt` 35149 bytes、WebGL2 红帧、导出 h264/yuv420p/640×360/30 帧/AAC 48k stereo MP4、无 console/pageerror，静默卸载目录移除；人工升级保数据抽检可选 |
+| K6 | 性能基准与无假入口 | 代理/导出/预览性能基准归档；无假入口/不可用按钮均显示原因 | 自动+人工 | [x] R2-0 ADR、`MONDO_PERF`、E2E-17/全量运行（最新：coldStart 745ms / Bounce 899ms / 125.9fps / 内存 704→743MB）与 `video.e2e.mjs` 已归档；UI 视觉走查并入 K2 |
+| K7 | R2-B 自动验收（schema v13） | 类型检查、全量单测（137/634）、coverage（49.09/76.84/68.2/49.09）、build、audit（193/15/29/222/0 未注册）、真实 Electron E2E 45/45、schema v1–v13 fixture/往返、安装包与安装版 smoke | 自动 | [x] `docs/specs/261223-r2-block2-editing-toolkit/` 自动项勾选；E2E-44/45 覆盖视觉高级效果（WebGL 基础调色/关键帧曲线拖动/蒙版/色度键/MP4 导出像素）与音频桥增强（曲线变速/倒放映射/响度/ducking/节拍检测/导出预设）；后续增强保持音调/速度曲线 SVG/关键帧复制粘贴已并入 R2-C 最终全量回归；人工体验/真实素材留统一人工验收 |
+| K8 | R2-C 自动验收（schema v14） | 类型检查、全量单测（143/659，含 r2cSubtitles 8、speechWorkflow 2、speechService 4）、coverage（49.14/75.24/69.61/49.14）、build、audit（198/15/29/227/0 未注册）、真实 Electron E2E 50/50、schema v1–v14 fixture/往返、安装包与安装版 smoke | 自动 | [x] `docs/specs/261223-r2-block3-subtitles-speech/`；E2E-46/47/50 覆盖 R2-C1 字幕核心、语音全链路（含动态音色刷新）、文本动画/双语/字体提示/关键词高亮/模板包/无烧录 sidecar/本地规则 CutPlan 波纹联动；腾讯异步任务轮询/取消/重试与本地 HTTP 合同测试；真实云 opt-in、自动翻译 provider、阿里异步文件转写、动态音色克隆仍待后续 |
+| K9 | R2-D 自动验收（schema v14） | 类型检查、全量单测（149/677，含 colorGrading 3、r2dEditing 6、precomp 5、sequences 3、localTemplatePack 2、transcriptSearch 2、localFonts 2、projectDiagnostics 2、transcriptEdit 3）、coverage（48.53/74.75/70.22/48.53）、build、audit（198/15/29/227/0）、真实 Electron E2E 57/57、schema v1–v14 fixture/往返、安装包与安装版 smoke | 自动 | [x] `docs/specs/261223-r2-block4-pro-color-editing/` 与 `docs/specs/261223-r2-block5-traditional-advanced-r2g/`；E2E-48–57 覆盖调色/示波器 RGB Parade/矢量、复合片段、批量、多序列（视觉+音频/MIDI）、搜索时间范围、本地字体库、多蒙版/多机位等；跟踪/稳定评估暂缓且无假入口；人工体验待统一验收 |
+| K10 | R2-G 长素材/性能/发布自动验收（schema v14） | 类型检查、149/677 单测、coverage 48.53/74.75/70.22/48.53、audit 198/15/29/227/0、真实 Electron E2E 57/57、`pnpm test:stress`（MONDO_STRESS：600s/1080p 自动代理 7.3s、4K 30fps 自动代理 1.7s、多轨视觉采样通过、内存 646→603MB）、长素材阈值首选项、`pnpm verify:release` 预检通过、安装包 118.1 MB/123,856,321 bytes、安装版 smoke（诊断/多序列含音频/批量导出）、`check:installer-lifecycle`（安装/覆盖升级/卸载/用户数据保留）与发布说明/检查单 | 自动 | [x] E2E-55/56/57 与执行记录 §10/§11；真实 10 分钟+/4K 30fps 设备压力、GPU 硬件矩阵、真实手机相机素材与 R2-A–D 人工体验验收保持 pending |
+
+## L. R2-C 字幕与语音服务人工/真实云验收（2026-12-23）
+
+| ID | 验收项 | 操作/预期 | 类型 | 状态/证据 |
+|---|---|---|---|---|
+| L1 | 真实云 ASR/TTS opt-in | 使用用户自有腾讯云/阿里云百炼账号配置凭证，测试连接并完成一次短音频识别与一次短文本合成；记录区域/模型/时间/费用/限制，不提交真实密钥/音频 | 人工（需账号/网络） | [ ] 未执行；adapter 合同已由本地 HTTP 测试覆盖，不伪造真实云结果 |
+| L2 | 语音工作流体验走查 | 真人检查语音服务首选项表单/滚动/掩码、ASR 结果校对可读性、TTS 试听与入轨、错误/取消/无服务提示 | 人工 | [ ] 待真人走查；自动 E2E 已覆盖核心 DOM 与完整链路 |
 
 ---
 

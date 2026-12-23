@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from 'electron'
+import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type {
   MondoApi,
   MediaBufferPayload,
@@ -24,11 +24,85 @@ import type {
   SkillContent,
   AiSessionsPayload,
 } from '../../src/api/mondoApi'
+import type { ExportFfmpegPlan } from '../../src/video/exportContract'
+import type {
+  SpeechAsrRequest,
+  SpeechAsrResult,
+  SpeechProviderInput,
+  SpeechProviderPublic,
+  SpeechProviderTestResult,
+  SpeechTtsRequest,
+  SpeechTtsResult,
+  SpeechVoiceListResult,
+} from '../../src/api/speechApi'
+import type { SourceMedia } from '../../src/video/model'
+import type {
+  VideoExportStartRequest,
+  VideoExportStartResult,
+  VideoExportFrameResult,
+  VideoExportFinishResult,
+} from '../../src/api/videoExportApi'
+import type {
+  AdoptExtractedAudioOptions,
+  AdoptExtractedAudioResult,
+  ExtractEmbeddedAudioOptions,
+  ExtractedAudioCacheResult,
+  MediaCacheClearResult,
+  MediaCacheStats,
+  MediaCacheTarget,
+  MediaToolchainInfo,
+  ImportVisualMediaRequest,
+  ImportVisualMediaResult,
+  MediaJobProgressEvent,
+  MediaProxyOptions,
+  MediaProxyResult,
+  MediaThumbnailOptions,
+  MediaThumbnailResult,
+  ProjectMediaAsset,
+  ResolveProjectMediaResult,
+  VisualImportKind,
+} from '../../src/api/mediaApi'
 
 const api: MondoApi = {
   openWav: (): Promise<OpenFileResult | null> => ipcRenderer.invoke('dialog:openWav'),
   openAudioFiles: (): Promise<OpenFileResult[]> =>
     ipcRenderer.invoke('dialog:openAudioFiles'),
+  openVisualFiles: (kind: VisualImportKind): Promise<OpenFileResult[]> =>
+    ipcRenderer.invoke('dialog:openVisualFiles', kind),
+  getPathForFile: (file: File): string => webUtils.getPathForFile(file),
+  importVisualMedia: (request: ImportVisualMediaRequest): Promise<ImportVisualMediaResult> =>
+    ipcRenderer.invoke('media:importVisual', request),
+  cancelMediaJob: (jobId: string): Promise<boolean> =>
+    ipcRenderer.invoke('media:cancelJob', jobId),
+  onMediaJobProgress: (cb: (event: MediaJobProgressEvent) => void): (() => void) => {
+    const listener = (_e: unknown, event: MediaJobProgressEvent) => cb(event)
+    ipcRenderer.on('media:jobProgress', listener)
+    return () => ipcRenderer.removeListener('media:jobProgress', listener)
+  },
+  generateMediaThumbnail: (
+    media: SourceMedia,
+    runtimePath: string,
+    options?: MediaThumbnailOptions,
+  ): Promise<MediaThumbnailResult> =>
+    ipcRenderer.invoke('media:generateThumbnail', media, runtimePath, options ?? {}),
+  generateMediaProxy: (
+    media: SourceMedia,
+    runtimePath: string,
+    options?: MediaProxyOptions,
+  ): Promise<MediaProxyResult> =>
+    ipcRenderer.invoke('media:generateProxy', media, runtimePath, options ?? {}),
+  extractEmbeddedAudio: (
+    media: SourceMedia,
+    runtimePath: string,
+    options?: ExtractEmbeddedAudioOptions,
+  ): Promise<ExtractedAudioCacheResult> =>
+    ipcRenderer.invoke('media:extractEmbeddedAudio', media, runtimePath, options ?? {}),
+  adoptExtractedAudio: (
+    videoMedia: SourceMedia,
+    extracted: ExtractedAudioCacheResult,
+    options?: AdoptExtractedAudioOptions,
+  ): Promise<AdoptExtractedAudioResult> =>
+    ipcRenderer.invoke('media:adoptExtractedAudio', videoMedia, extracted, options ?? {}),
   pickOutputDirectory: (): Promise<string | null> =>
     ipcRenderer.invoke('dialog:pickOutputDirectory'),
   readFile: (filePath: string): Promise<ArrayBuffer> =>
@@ -40,8 +114,42 @@ const api: MondoApi = {
     projectJson: string,
     mediaBuffers: MediaBufferPayload[],
     sf2Files?: Sf2BufferPayload[],
-  ): Promise<{ ok: boolean; dirPath: string }> =>
-    ipcRenderer.invoke('project:save', dirPath, projectJson, mediaBuffers, sf2Files ?? []),
+    visualAssets?: ProjectMediaAsset[],
+  ): Promise<{ ok: boolean; dirPath: string; missingVisualMedia?: string[] }> =>
+    ipcRenderer.invoke(
+      'project:save',
+      dirPath,
+      projectJson,
+      mediaBuffers,
+      sf2Files ?? [],
+      visualAssets ?? [],
+    ),
+  resolveProjectMedia: (
+    dirPath: string | null,
+    mediaList: SourceMedia[],
+  ): Promise<ResolveProjectMediaResult> =>
+    ipcRenderer.invoke('media:resolveProjectMedia', dirPath, mediaList),
+  getMediaCacheStats: (): Promise<MediaCacheStats> => ipcRenderer.invoke('media:cacheStats'),
+  clearMediaCache: (targets: MediaCacheTarget[]): Promise<MediaCacheClearResult> =>
+    ipcRenderer.invoke('media:clearCache', targets),
+  getMediaToolchainInfo: (): Promise<MediaToolchainInfo> =>
+    ipcRenderer.invoke('media:toolchainInfo'),
+  setMediaCacheLimit: (limitMb: number): Promise<MediaCacheStats> =>
+    ipcRenderer.invoke('media:setCacheLimit', limitMb),
+  saveVideoDialog: (defaultName: string): Promise<string | null> =>
+    ipcRenderer.invoke('dialog:saveVideo', defaultName),
+  exportVideoStart: (
+    jobId: string,
+    plan: ExportFfmpegPlan,
+    request: VideoExportStartRequest,
+  ): Promise<VideoExportStartResult> =>
+    ipcRenderer.invoke('video:exportStart', jobId, plan, request),
+  exportVideoFrame: (jobId: string, rgba: ArrayBuffer): Promise<VideoExportFrameResult> =>
+    ipcRenderer.invoke('video:exportFrame', jobId, rgba),
+  exportVideoFinish: (jobId: string): Promise<VideoExportFinishResult> =>
+    ipcRenderer.invoke('video:exportFinish', jobId),
+  exportVideoCancel: (jobId: string): Promise<boolean> =>
+    ipcRenderer.invoke('video:exportCancel', jobId),
   loadProject: (dirPath: string): Promise<LoadResult> =>
     ipcRenderer.invoke('project:load', dirPath),
   writeRecovery: (
@@ -98,6 +206,14 @@ const api: MondoApi = {
     ipcRenderer.invoke('dialog:saveJson', defaultName),
   openJsonDialog: (): Promise<{ filePath: string; fileName: string; content: string } | null> =>
     ipcRenderer.invoke('dialog:openJson'),
+  openSubtitleDialog: (): Promise<{ filePath: string; fileName: string; content: string } | null> =>
+    ipcRenderer.invoke('dialog:openSubtitle'),
+  openLutDialog: (): Promise<{ filePath: string; fileName: string; content: string } | null> =>
+    ipcRenderer.invoke('dialog:openLut'),
+  openFontFile: (): Promise<{ filePath: string; fileName: string; bytes: ArrayBuffer } | null> =>
+    ipcRenderer.invoke('dialog:openFontFile'),
+  saveSubtitleDialog: (defaultName: string, extension: 'srt' | 'vtt'): Promise<string | null> =>
+    ipcRenderer.invoke('dialog:saveSubtitle', defaultName, extension),
   writeFile: (filePath: string, contents: string | ArrayBuffer): Promise<boolean> =>
     ipcRenderer.invoke('fs:writeFile', filePath, contents),
   readFileBytes: (filePath: string): Promise<ArrayBuffer> =>
@@ -145,6 +261,24 @@ const api: MondoApi = {
     ipcRenderer.on('midi:permission-changed', listener)
     return () => ipcRenderer.removeListener('midi:permission-changed', listener)
   },
+
+  // R2-C2 语音服务（ASR/TTS）
+  speechListProviders: (): Promise<SpeechProviderPublic[]> =>
+    ipcRenderer.invoke('speech:list'),
+  speechSaveProvider: (input: SpeechProviderInput): Promise<SpeechProviderPublic> =>
+    ipcRenderer.invoke('speech:save', input),
+  speechDeleteProvider: (id: string): Promise<SpeechProviderPublic[]> =>
+    ipcRenderer.invoke('speech:delete', id),
+  speechTestProvider: (id: string): Promise<SpeechProviderTestResult> =>
+    ipcRenderer.invoke('speech:test', id),
+  speechListVoices: (providerId?: string): Promise<SpeechVoiceListResult> =>
+    ipcRenderer.invoke('speech:listVoices', providerId),
+  speechAsr: (request: SpeechAsrRequest): Promise<SpeechAsrResult> =>
+    ipcRenderer.invoke('speech:asr', request),
+  speechTts: (request: SpeechTtsRequest): Promise<SpeechTtsResult> =>
+    ipcRenderer.invoke('speech:tts', request),
+  speechCancel: (jobId: string): Promise<boolean> =>
+    ipcRenderer.invoke('speech:cancel', jobId),
 
   // 内置 AI 助手
   aiGetConfig: () => ipcRenderer.invoke('ai:getConfig'),

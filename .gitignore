@@ -3,6 +3,8 @@ tmp/**
 # Build output
 out/
 dist/
+release/
+build/pack/
 coverage/
 *.tsbuildinfo
 

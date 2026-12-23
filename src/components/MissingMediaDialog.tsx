@@ -33,7 +33,10 @@ export function MissingMediaDialog() {
 
   const relink = async (entry: MediaRefSummary) => {
     if (busyId) return
-    const meta = await window.mondo.openWav()
+    const isVisual = entry.kind === 'video' || entry.kind === 'image'
+    const meta = isVisual
+      ? (await window.mondo.openVisualFiles(entry.kind as 'video' | 'image'))[0] ?? null
+      : await window.mondo.openWav()
     if (!meta) return
     setBusyId(entry.mediaId)
     setError(null)
@@ -48,7 +51,9 @@ export function MissingMediaDialog() {
     useNotificationStore.getState().notify({
       kind: 'success',
       message: `已重新链接媒体：${mediaDisplayName(entry)}`,
-      detail: `${result.clipIds?.length ?? 0} 个片段已恢复声音（保存工程写回媒体）`,
+      detail: isVisual
+        ? `${result.clipIds?.length ?? 0} 个视觉片段已恢复画面（保存工程时写回工程 media）`
+        : `${result.clipIds?.length ?? 0} 个片段已恢复声音（保存工程写回媒体）`,
     })
   }
 
@@ -76,7 +81,10 @@ export function MissingMediaDialog() {
         ) : (
           <>
             <p className="pref-hint">
-              以下媒体文件缺失；选择替换音频后，所有引用片段将恢复声音（保留片段位置与偏移）。
+              以下媒体文件缺失；选择替换文件后，所有引用片段将恢复画面/声音（音频保留片段位置与偏移，视觉保留画面变换）。
+              {missingMedia.some((entry) => entry.kind === 'video' || entry.kind === 'image')
+                ? ' 视觉媒体重链后请保存工程以写回工程 media 目录。'
+                : ''}
             </p>
             <ul className="missing-media-list" data-missing-media-list>
               {missingMedia.map((entry) => (
@@ -87,9 +95,14 @@ export function MissingMediaDialog() {
                 >
                   <div>
                     <strong data-missing-media-name>{mediaDisplayName(entry)}</strong>
-                    <span className="pref-hint">
+                    <span className="pref-hint" data-missing-media-kind={entry.kind ?? 'audio'}>
                       {' '}
                       {entry.mediaId} · {entry.clipIds.length} 个片段
+                      {entry.kind === 'video'
+                        ? ' · 视频'
+                        : entry.kind === 'image'
+                          ? ' · 图片'
+                          : ' · 音频'}
                     </span>
                   </div>
                   <button
